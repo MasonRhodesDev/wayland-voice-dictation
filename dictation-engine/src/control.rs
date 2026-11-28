@@ -74,22 +74,27 @@ pub struct ControlContext {
     pub state: watch::Receiver<DaemonState>,
     pub health: Arc<HealthState>,
     pub missing_permissions: fn() -> Vec<Permission>,
+    pub model_problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+fn start_blocker(ctx: &ControlContext) -> Option<String> {
+    let missing = (ctx.missing_permissions)();
+    if !missing.is_empty() {
+        return Some(missing.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
+    }
+    (ctx.model_problem)()
 }
 
 pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
     info!("Control request: {:?}", req);
     match req {
-        ControlRequest::StartRecording => {
-            let missing = (ctx.missing_permissions)();
-            if missing.is_empty() {
-                forward(ctx, DaemonCommand::StartRecording).await
-            } else {
-                let message =
-                    missing.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+        ControlRequest::StartRecording => match start_blocker(ctx) {
+            None => forward(ctx, DaemonCommand::StartRecording).await,
+            Some(message) => {
                 error!("Cannot start recording: {}", message);
                 ControlReply::Error(message)
             }
-        }
+        },
         ControlRequest::StopRecording => forward(ctx, DaemonCommand::StopRecording).await,
         ControlRequest::Confirm => forward(ctx, DaemonCommand::Confirm).await,
         ControlRequest::SnapshotCorrection => forward(ctx, DaemonCommand::SnapshotCorrection).await,
@@ -112,8 +117,13 @@ async fn forward(ctx: &ControlContext, command: DaemonCommand) -> ControlReply {
 fn health(ctx: &ControlContext) -> ControlReply {
     let gui =
         if ctx.health.gui_healthy.load(Ordering::Relaxed) { "healthy" } else { "unavailable" };
-    let engine =
-        if ctx.health.engine_healthy.load(Ordering::Relaxed) { "healthy" } else { "not loaded" };
+    let engine = if let Some(problem) = (ctx.model_problem)() {
+        format!("unavailable: {problem}")
+    } else if ctx.health.engine_healthy.load(Ordering::Relaxed) {
+        "healthy".into()
+    } else {
+        "not loaded".into()
+    };
     let audio = if ctx.health.audio_healthy.load(Ordering::Relaxed) {
         "healthy"
     } else if *ctx.state.borrow() == DaemonState::Recording {
@@ -121,7 +131,7 @@ fn health(ctx: &ControlContext) -> ControlReply {
     } else {
         "idle"
     };
-    ControlReply::Health { gui: gui.into(), engine: engine.into(), audio: audio.into() }
+    ControlReply::Health { gui: gui.into(), engine, audio: audio.into() }
 }
 
 #[cfg(test)]
@@ -138,6 +148,7 @@ pub(crate) mod tests {
             state,
             health: Arc::new(HealthState::new()),
             missing_permissions,
+            model_problem: Arc::new(|| None),
         };
         (ctx, command_rx, state_tx)
     }
@@ -166,6 +177,23 @@ pub(crate) mod tests {
         };
         assert!(message.contains("Microphone"), "{message}");
         assert!(rx.try_recv().is_err(), "nothing may be queued");
+    }
+
+    #[tokio::test]
+    async fn start_is_refused_with_the_model_problem_and_health_names_it() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        ctx.model_problem = Arc::new(|| Some("needs OPENAI_API_KEY".into()));
+        let ControlReply::Error(message) = handle(ControlRequest::StartRecording, &ctx).await
+        else {
+            panic!("expected an error reply");
+        };
+        assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        assert!(rx.try_recv().is_err(), "nothing may be queued");
+        let ControlReply::Health { engine, .. } = handle(ControlRequest::HealthCheck, &ctx).await
+        else {
+            panic!("expected a health reply");
+        };
+        assert_eq!(engine, "unavailable: needs OPENAI_API_KEY");
     }
 
     #[tokio::test]

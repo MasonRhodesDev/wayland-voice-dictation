@@ -755,12 +755,8 @@ async fn daemon() -> Result<()> {
 
     info!("Model: {}", model_spec);
 
-    if !model_spec.is_available() {
-        return Err(anyhow::anyhow!(
-            "Model '{}' not found at {:?}. Check that the model is installed.",
-            config.daemon.model,
-            model_spec.model_path()
-        ));
+    if let Some(problem) = model_spec.unavailable_reason() {
+        error!("Dictation is unavailable until this is fixed: {}", problem);
     }
 
     let health_state = Arc::new(HealthState::new());
@@ -878,20 +874,29 @@ async fn daemon() -> Result<()> {
         });
     }
 
-    info!("Pre-loading Parakeet engine (blocking call before D-Bus)...");
     let mut preview_engine: Option<Arc<dyn StreamingEngine>> =
-        Some(model_spec.create_streaming_engine(sample_rate, &config.engine_options(&user_dict))?);
-    if let Some(engine) = preview_engine.as_ref() {
-        info!(
-            "Post-processing stages for {}: {}",
-            model_spec,
-            describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
-        );
-    }
+        if model_spec.unavailable_reason().is_none() {
+            match model_spec.create_streaming_engine(sample_rate, &config.engine_options(&user_dict))
+            {
+                Ok(engine) => {
+                    info!(
+                        "Post-processing stages for {}: {}",
+                        model_spec,
+                        describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
+                    );
+                    info!("Engine {} loaded and ready", model_spec);
+                    health_state.engine_healthy.store(true, Ordering::Relaxed);
+                    Some(engine)
+                }
+                Err(e) => {
+                    error!("Failed to load engine {}: {:#}", model_spec, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let mut engine_stopped_at: Option<Instant> = None;
-    info!("Parakeet engine loaded and ready");
-
-    health_state.engine_healthy.store(true, Ordering::Relaxed);
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
     let (command_tx, mut command_rx) = mpsc::channel::<DaemonCommand>(10);
@@ -901,6 +906,10 @@ async fn daemon() -> Result<()> {
         state: state_rx,
         health: Arc::clone(&health_state),
         missing_permissions: platform::missing_permissions,
+        model_problem: {
+            let spec = model_spec.clone();
+            Arc::new(move || spec.unavailable_reason())
+        },
     })
     .await?;
 
@@ -958,6 +967,44 @@ async fn daemon() -> Result<()> {
                             if let Some(ref target) = focus_target {
                                 info!("Captured focus target: class={}", target.class());
                             }
+
+                            if preview_engine.is_none() {
+                                match model_spec.create_streaming_engine(
+                                    sample_rate,
+                                    &config.engine_options(&user_dict),
+                                ) {
+                                    Ok(engine) => {
+                                        preview_engine = Some(engine);
+                                        health_state.engine_healthy.store(true, Ordering::Relaxed);
+                                        info!("Engine {} loaded and ready", model_spec);
+                                    }
+                                    Err(e) => {
+                                        error!(
+                                            "Cannot start recording, engine {} failed to load: {:#}",
+                                            model_spec, e
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            {
+                                let mut rx = audio_rx_shared.lock().await;
+                                let mut drained = 0;
+                                while rx.try_recv().is_ok() {
+                                    drained += 1;
+                                }
+                                if drained > 0 {
+                                    info!("Drained {} stale audio chunks from channel", drained);
+                                }
+                            }
+
+                            if let Err(e) = device_manager.start() {
+                                error!("Cannot start recording, audio capture failed: {:#}", e);
+                                continue;
+                            }
+                            info!("Audio capture started (pre-loaded streams)");
+
                             media_pause =
                                 Some(tokio::task::spawn_blocking(platform::pause_media_if_playing));
 
@@ -973,31 +1020,7 @@ async fn daemon() -> Result<()> {
                                 }
                             };
 
-                            {
-                                let mut rx = audio_rx_shared.lock().await;
-                                let mut drained = 0;
-                                while rx.try_recv().is_ok() {
-                                    drained += 1;
-                                }
-                                if drained > 0 {
-                                    info!("Drained {} stale audio chunks from channel", drained);
-                                }
-                            }
-
-                            device_manager.start()?;
-                            info!("Audio capture started (pre-loaded streams)");
-
                             health_state.audio_healthy.store(true, Ordering::Relaxed);
-
-                            if preview_engine.is_none() {
-                                info!("Recreating transcription engine (was released for idle memory savings)...");
-                                preview_engine = Some(model_spec.create_streaming_engine(
-                                    sample_rate,
-                                    &config.engine_options(&user_dict),
-                                )?);
-                                health_state.engine_healthy.store(true, Ordering::Relaxed);
-                                info!("Engine recreated and ready");
-                            }
                             engine_stopped_at = None;
 
                             let engine = preview_engine.as_ref().unwrap();
@@ -1461,7 +1484,10 @@ async fn daemon() -> Result<()> {
 
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
                 } else {
-                    info!("No text to type");
+                    warn!(
+                        "No audio was captured from input '{}'; it is silent, muted or not delivering",
+                        audio_device_name.as_deref().unwrap_or("default")
+                    );
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
                 }

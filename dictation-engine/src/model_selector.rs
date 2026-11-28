@@ -91,18 +91,27 @@ impl ModelSpec {
         }
     }
 
-    pub fn is_available(&self) -> bool {
+    pub fn unavailable_reason(&self) -> Option<String> {
         if self.provider == Provider::OpenAi {
-            return std::env::var("OPENAI_API_KEY").map(|k| !k.is_empty()).unwrap_or(false);
+            let key_set = std::env::var("OPENAI_API_KEY").map(|k| !k.is_empty()).unwrap_or(false);
+            return (!key_set).then(|| {
+                format!("model '{self}' needs OPENAI_API_KEY, which is not set for the daemon")
+            });
         }
         let path = self.model_path();
-        if self.is_ctc() || self.is_ctc_direct() {
+        let installed = if self.is_ctc() || self.is_ctc_direct() {
             has_onnx_model(&path) && path.join("tokenizer.json").exists()
         } else {
             path.join("encoder-model.onnx").exists()
                 && path.join("decoder_joint-model.onnx").exists()
                 && path.join("vocab.txt").exists()
-        }
+        };
+        (!installed).then(|| {
+            format!(
+                "model '{self}' is not installed at {}; run voice-dictation download-model",
+                path.display()
+            )
+        })
     }
 
     pub fn create_engine(&self, sample_rate: u32) -> Result<Arc<dyn TranscriptionEngine>> {
