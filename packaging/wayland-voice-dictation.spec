@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.8.3
+Version:        0.8.4
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -79,6 +79,12 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Sat Nov 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.4-1
+- The daemon no longer exits in a restart loop when its model is missing,
+  OPENAI_API_KEY is unset, or audio fails to start. It stays up, refuses
+  start with the reason and reports it in status. A session that captures
+  no audio now logs a warning naming the input.
+
 * Tue Nov 24 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.3-1
 - Ending a dictation no longer crashes the daemon on Linux. The idle
   inhibitor's blocking D-Bus connection was dropped on the async runtime,
