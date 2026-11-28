@@ -874,28 +874,29 @@ async fn daemon() -> Result<()> {
         });
     }
 
-    let mut preview_engine: Option<Arc<dyn StreamingEngine>> =
-        if model_spec.unavailable_reason().is_none() {
-            match model_spec.create_streaming_engine(sample_rate, &config.engine_options(&user_dict))
-            {
-                Ok(engine) => {
-                    info!(
-                        "Post-processing stages for {}: {}",
-                        model_spec,
-                        describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
-                    );
-                    info!("Engine {} loaded and ready", model_spec);
-                    health_state.engine_healthy.store(true, Ordering::Relaxed);
-                    Some(engine)
-                }
-                Err(e) => {
-                    error!("Failed to load engine {}: {:#}", model_spec, e);
-                    None
-                }
+    let mut preview_engine: Option<Arc<dyn StreamingEngine>> = if model_spec
+        .unavailable_reason()
+        .is_none()
+    {
+        match model_spec.create_streaming_engine(sample_rate, &config.engine_options(&user_dict)) {
+            Ok(engine) => {
+                info!(
+                    "Post-processing stages for {}: {}",
+                    model_spec,
+                    describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
+                );
+                info!("Engine {} loaded and ready", model_spec);
+                health_state.engine_healthy.store(true, Ordering::Relaxed);
+                Some(engine)
             }
-        } else {
-            None
-        };
+            Err(e) => {
+                error!("Failed to load engine {}: {:#}", model_spec, e);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut engine_stopped_at: Option<Instant> = None;
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
