@@ -27,6 +27,7 @@ pub use tray::spawn_tray;
 pub use ui::{run_daemon, spawn_overlay};
 pub use wezterm::wezterm_install;
 
+pub const TERMINAL_WORD_DELAY_MS: u64 = 50;
 pub const SERVICE_STATUS_HINT: &str =
     "launchctl print gui/$(id -u)/com.voicedictation.daemon (log: ~/Library/Logs/voice-dictation.log)";
 pub const SERVICE_START_HINT: &str = "launchctl kickstart gui/$(id -u)/com.voicedictation.daemon";

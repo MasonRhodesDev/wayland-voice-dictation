@@ -1447,8 +1447,8 @@ async fn daemon() -> Result<()> {
                         target.refocus().await.ok();
                     }
 
-                    let expected_typing_secs =
-                        (sanitized_result.len() as u64 * profile.word_delay_ms) / 1000;
+                    let word_count = sanitized_result.split_whitespace().count() as u64;
+                    let expected_typing_secs = (word_count * profile.word_delay_ms) / 1000;
                     if expected_typing_secs > 15 {
                         let fallback = if copied {
                             "; text is already in clipboard if interrupted"
@@ -1456,11 +1456,8 @@ async fn daemon() -> Result<()> {
                             ""
                         };
                         warn!(
-                            "Typing will take ~{}s ({} chars at {}ms/char){}",
-                            expected_typing_secs,
-                            sanitized_result.len(),
-                            profile.word_delay_ms,
-                            fallback
+                            "Typing will take ~{}s ({} words at {}ms/word){}",
+                            expected_typing_secs, word_count, profile.word_delay_ms, fallback
                         );
                     }
                     info!(

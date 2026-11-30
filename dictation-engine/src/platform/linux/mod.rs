@@ -28,6 +28,7 @@ pub use keyboard::type_text_with_progress;
 pub use tray::spawn_tray;
 
 pub const SERVICE_STATUS_HINT: &str = "systemctl --user status voice-dictation";
+pub const TERMINAL_WORD_DELAY_MS: u64 = 0;
 pub const SERVICE_START_HINT: &str = "systemctl --user start voice-dictation";
 pub const SERVICE_RESTART_HINT: &str = "systemctl --user restart voice-dictation";
 
