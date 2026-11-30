@@ -9,11 +9,11 @@ pub struct AppProfile {
 
 impl AppProfile {
     pub fn for_category(category: AppCategory) -> Self {
-        let (word_delay_ms, sanitization) = match category {
-            AppCategory::Terminal => (50, SanitizationRules::for_category(category)),
-            _ => (0, SanitizationRules::for_category(category)),
+        let word_delay_ms = match category {
+            AppCategory::Terminal => crate::platform::TERMINAL_WORD_DELAY_MS,
+            _ => 0,
         };
-        Self { category, word_delay_ms, sanitization }
+        Self { category, word_delay_ms, sanitization: SanitizationRules::for_category(category) }
     }
 
     pub fn from_window_class(class: &str) -> Self {
@@ -57,7 +57,11 @@ mod tests {
         ] {
             let profile = AppProfile::from_window_class(bundle_id);
             assert_eq!(profile.category, AppCategory::Terminal, "{bundle_id}");
-            assert!(profile.word_delay_ms > 0, "{bundle_id}");
+            assert_eq!(
+                profile.word_delay_ms,
+                crate::platform::TERMINAL_WORD_DELAY_MS,
+                "{bundle_id}"
+            );
         }
         assert_eq!(
             AppProfile::from_window_class("com.apple.Safari").category,

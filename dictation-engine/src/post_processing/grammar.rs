@@ -1,5 +1,4 @@
 use super::TextProcessor;
-use crate::user_dictionary::UserDictionary;
 use anyhow::Result;
 use harper_core::linting::{Lint, LintGroup, LintKind, Linter, Suggestion};
 use harper_core::parsers::PlainEnglish;
@@ -9,18 +8,11 @@ use std::sync::Arc;
 
 pub struct GrammarProcessor {
     dictionary: Arc<MutableDictionary>,
-    user_dict: Option<Arc<UserDictionary>>,
 }
 
 impl GrammarProcessor {
     pub fn new() -> Self {
-        let dictionary = MutableDictionary::curated();
-        Self { dictionary, user_dict: None }
-    }
-
-    pub fn new_with_user_dictionary(user_dict: Arc<UserDictionary>) -> Self {
-        let dictionary = MutableDictionary::curated();
-        Self { dictionary, user_dict: Some(user_dict) }
+        Self { dictionary: MutableDictionary::curated() }
     }
 }
 
@@ -44,16 +36,10 @@ impl TextProcessor for GrammarProcessor {
 
         for lint in sorted_lints {
             if matches!(lint.lint_kind, LintKind::Spelling) {
-                if let Some(user_dict) = &self.user_dict {
-                    let span = lint.span;
-                    let word = &text[span.start..span.end];
-                    if user_dict.contains(word) {
-                        continue;
-                    }
-                }
+                continue;
             }
 
-            if let Some(suggestion) = get_best_suggestion(&lint) {
+            if let Some(suggestion) = lint.suggestions.first().map(suggestion_to_string) {
                 let span = lint.span;
                 let start = span.start;
                 let end = span.end;
@@ -65,13 +51,6 @@ impl TextProcessor for GrammarProcessor {
         }
 
         Ok(result)
-    }
-}
-
-fn get_best_suggestion(lint: &Lint) -> Option<String> {
-    match &lint.lint_kind {
-        LintKind::Spelling => lint.suggestions.first().map(suggestion_to_string),
-        _ => lint.suggestions.first().map(suggestion_to_string),
     }
 }
 
@@ -123,6 +102,13 @@ mod tests {
         let result = processor.process(input).unwrap();
         assert!(result.contains("API"));
         assert!(result.contains("JSON"));
+    }
+
+    #[test]
+    fn real_words_missing_from_the_dictionary_are_kept() {
+        let processor = GrammarProcessor::new();
+        let input = "Yeah, let's do the shaper.";
+        assert_eq!(processor.process(input).unwrap(), input);
     }
 
     #[test]

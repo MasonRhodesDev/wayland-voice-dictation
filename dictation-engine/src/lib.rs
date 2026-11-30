@@ -386,17 +386,28 @@ struct DeviceManager {
 }
 
 impl DeviceManager {
-    fn new(config: DeviceManagerConfig, audio_tx: mpsc::UnboundedSender<Vec<i16>>) -> Result<Self> {
-        info!("DeviceManager: Pre-creating audio backend ({:?})...", config.backend_type);
-        let backend = Self::create_backend(&config, audio_tx.clone())?;
-
-        Ok(Self {
+    fn new(config: DeviceManagerConfig, audio_tx: mpsc::UnboundedSender<Vec<i16>>) -> Self {
+        Self {
             config,
-            backend: Some(backend),
+            backend: None,
             audio_tx,
             needs_recreate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopped_at: None,
-        })
+        }
+    }
+
+    fn preload(&mut self) {
+        info!("DeviceManager: Pre-creating audio backend ({:?})...", self.config.backend_type);
+        match Self::create_backend(&self.config, self.audio_tx.clone()) {
+            Ok(backend) => {
+                self.backend = Some(backend);
+                info!("Audio streams pre-loaded and ready (fast startup enabled)");
+            }
+            Err(e) => warn!(
+                "Audio input is not ready yet, it will be opened when dictation starts: {:#}",
+                e
+            ),
+        }
     }
 
     fn create_backend(
@@ -800,10 +811,8 @@ async fn daemon() -> Result<()> {
         },
         idle_release_timeout_secs: config.daemon.idle_release_timeout_secs,
     };
-    let mut device_manager = DeviceManager::new(device_manager_config, audio_tx)?;
-
+    let mut device_manager = DeviceManager::new(device_manager_config, audio_tx);
     device_manager.spawn_device_watcher();
-    info!("Audio streams pre-loaded and ready (fast startup enabled)");
 
     info!("Spawning integrated GUI...");
     let overlay =
@@ -917,6 +926,8 @@ async fn daemon() -> Result<()> {
     for permission in platform::request_permissions() {
         error!("{}", permission);
     }
+
+    device_manager.preload();
 
     let _tray_handle = platform::spawn_tray(
         state_tx.subscribe(),
@@ -1436,8 +1447,8 @@ async fn daemon() -> Result<()> {
                         target.refocus().await.ok();
                     }
 
-                    let expected_typing_secs =
-                        (sanitized_result.len() as u64 * profile.word_delay_ms) / 1000;
+                    let word_count = sanitized_result.split_whitespace().count() as u64;
+                    let expected_typing_secs = (word_count * profile.word_delay_ms) / 1000;
                     if expected_typing_secs > 15 {
                         let fallback = if copied {
                             "; text is already in clipboard if interrupted"
@@ -1445,11 +1456,8 @@ async fn daemon() -> Result<()> {
                             ""
                         };
                         warn!(
-                            "Typing will take ~{}s ({} chars at {}ms/char){}",
-                            expected_typing_secs,
-                            sanitized_result.len(),
-                            profile.word_delay_ms,
-                            fallback
+                            "Typing will take ~{}s ({} words at {}ms/word){}",
+                            expected_typing_secs, word_count, profile.word_delay_ms, fallback
                         );
                     }
                     info!(

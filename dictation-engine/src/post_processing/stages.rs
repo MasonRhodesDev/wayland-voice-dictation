@@ -164,12 +164,7 @@ impl Pipeline {
                         .add_processor(Box::new(FuzzyVocabularyProcessor::new(Arc::clone(d)))),
                     None => debug!("pipeline: fuzzy_vocab listed but no user dictionary"),
                 },
-                Stage::Grammar => match &ctx.user_dict {
-                    Some(d) => pipeline.add_processor(Box::new(
-                        GrammarProcessor::new_with_user_dictionary(Arc::clone(d)),
-                    )),
-                    None => pipeline.add_processor(Box::new(GrammarProcessor::new())),
-                },
+                Stage::Grammar => pipeline.add_processor(Box::new(GrammarProcessor::new())),
                 Stage::LlmCorrection => match &ctx.llm {
                     Some(cfg) if cfg.is_configured() => pipeline.add_processor(Box::new(
                         LlmCorrectionProcessor::new(cfg.clone(), ctx.user_dict.clone()),

@@ -40,6 +40,7 @@ pub use imp::{
     request_permissions, resume_media, run_daemon, run_ime_probe, send_request, serve_control,
     spawn_overlay, spawn_tray, type_text_with_progress, wezterm_install, ControlServer,
     FocusTarget, PausedMedia, SERVICE_RESTART_HINT, SERVICE_START_HINT, SERVICE_STATUS_HINT,
+    TERMINAL_WORD_DELAY_MS,
 };
 #[cfg(not(feature = "correction"))]
 pub use no_correction::CorrectionLearning;
