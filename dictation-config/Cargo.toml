@@ -1,0 +1,17 @@
+[package]
+publish = false
+name = "dictation-config"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+toml = "0.8"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lib]
+name = "dictation_config"
+path = "src/lib.rs"

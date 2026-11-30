@@ -22,7 +22,6 @@ serde_json = { workspace = true }
 dictation-types = { path = "../dictation-types" }
 shellexpand = "3"
 cpal = "0.15"
-toml = "0.8"
 harper-core = "0.68"
 dirs = "5"
 notify = "6"
@@ -45,6 +44,7 @@ futures-util = "0.3"
 libc = "0.2"
 keepawake = "0.6"
 correction-engine = { path = "../correction-engine", optional = true }
+dictation-config = { path = "../dictation-config" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 slint-gui = { path = "../slint-gui" }

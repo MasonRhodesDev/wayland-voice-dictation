@@ -25,6 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 members = [
     "dictation-engine",
     "dictation-types",
+    "dictation-config",
     "slint-gui",
     "test-loop-ui",
     "correction-engine",
