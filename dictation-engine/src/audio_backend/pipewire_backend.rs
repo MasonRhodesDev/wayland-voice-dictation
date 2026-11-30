@@ -33,7 +33,6 @@ struct AudioSourceInfo {
 pub struct PipewireBackend {
     control_tx: std::sync::mpsc::Sender<PwCommand>,
     _thread: thread::JoinHandle<()>,
-    #[allow(dead_code)]
     is_running: Arc<AtomicBool>,
 }
 
@@ -147,6 +146,7 @@ impl AudioBackendFactory for PipewireBackend {
 
 impl AudioBackend for PipewireBackend {
     fn start(&self) -> Result<()> {
+        self.is_running.store(true, Ordering::Relaxed);
         self.control_tx
             .send(PwCommand::Start)
             .map_err(|_| anyhow!("PipeWire thread not responding"))?;
@@ -155,6 +155,7 @@ impl AudioBackend for PipewireBackend {
     }
 
     fn stop(&self) -> Result<()> {
+        self.is_running.store(false, Ordering::Relaxed);
         self.control_tx
             .send(PwCommand::Stop)
             .map_err(|_| anyhow!("PipeWire thread not responding"))?;

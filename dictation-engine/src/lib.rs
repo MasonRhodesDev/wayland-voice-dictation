@@ -936,7 +936,7 @@ async fn daemon() -> Result<()> {
     let mut audio_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut preview_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
-    let mut _idle_inhibit: Option<platform::IdleInhibitor> = None;
+    let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
@@ -964,6 +964,25 @@ async fn daemon() -> Result<()> {
                     Ok(Some(cmd)) => match cmd {
                         DaemonCommand::StartRecording => {
                             info!("Received StartRecording command");
+
+                            {
+                                let mut rx = audio_rx_shared.lock().await;
+                                let mut drained = 0;
+                                while rx.try_recv().is_ok() {
+                                    drained += 1;
+                                }
+                                if drained > 0 {
+                                    info!("Drained {} stale audio chunks from channel", drained);
+                                }
+                            }
+
+                            if let Err(e) = device_manager.start() {
+                                error!("Cannot start recording, audio capture failed: {:#}", e);
+                                continue;
+                            }
+                            info!("Audio capture started (pre-loaded streams)");
+                            let _ = gui_control_tx.send(GuiControl::SetListening);
+
                             focus_target = platform::FocusTarget::capture().await;
                             if let Some(ref target) = focus_target {
                                 info!("Captured focus target: class={}", target.class());
@@ -984,42 +1003,22 @@ async fn daemon() -> Result<()> {
                                             "Cannot start recording, engine {} failed to load: {:#}",
                                             model_spec, e
                                         );
+                                        let _ = device_manager.stop();
+                                        let _ = gui_control_tx.send(GuiControl::SetHidden);
                                         continue;
                                     }
                                 }
                             }
 
-                            {
-                                let mut rx = audio_rx_shared.lock().await;
-                                let mut drained = 0;
-                                while rx.try_recv().is_ok() {
-                                    drained += 1;
-                                }
-                                if drained > 0 {
-                                    info!("Drained {} stale audio chunks from channel", drained);
-                                }
-                            }
-
-                            if let Err(e) = device_manager.start() {
-                                error!("Cannot start recording, audio capture failed: {:#}", e);
-                                continue;
-                            }
-                            info!("Audio capture started (pre-loaded streams)");
-
                             media_pause =
                                 Some(tokio::task::spawn_blocking(platform::pause_media_if_playing));
 
-                            _idle_inhibit = match platform::inhibit_idle(
-                                "Active voice dictation session",
-                            )
-                            .await
-                            {
-                                Ok(i) => Some(i),
-                                Err(e) => {
-                                    warn!("Failed to acquire idle inhibit: {}", e);
-                                    None
-                                }
-                            };
+                            _idle_inhibit = Some(tokio::spawn(async {
+                                platform::inhibit_idle("Active voice dictation session")
+                                    .await
+                                    .inspect_err(|e| warn!("Failed to acquire idle inhibit: {}", e))
+                                    .ok()
+                            }));
 
                             health_state.audio_healthy.store(true, Ordering::Relaxed);
                             engine_stopped_at = None;
@@ -1027,8 +1026,6 @@ async fn daemon() -> Result<()> {
                             let engine = preview_engine.as_ref().unwrap();
                             engine.reset();
                             let session_engine = Arc::clone(engine);
-
-                            let _ = gui_control_tx.send(GuiControl::SetListening);
 
                             session = Some(RecordingSession {
                                 start_time: Instant::now(),
