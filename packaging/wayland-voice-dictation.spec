@@ -83,6 +83,9 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 - The daemon no longer exits when the audio input cannot be opened at
   startup, such as while the macOS Microphone grant is pending. It serves
   status and opens the input when dictation starts.
+- Real words missing from the spelling dictionary are no longer replaced,
+  and dictation into Linux terminals is typed in one call instead of word
+  by word with a 50 ms pause.
 
 * Mon Nov 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.5-1
 - Dictation starts capturing within about 6 ms of the shortcut. Audio is
