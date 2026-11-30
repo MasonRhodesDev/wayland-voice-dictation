@@ -222,7 +222,7 @@ enum DebugCommands {
 }
 
 fn block_on<T>(future: impl Future<Output = T>) -> Result<T, Box<dyn std::error::Error>> {
-    Ok(tokio::runtime::Runtime::new()?.block_on(future))
+    Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(future))
 }
 
 fn request(req: ControlRequest) -> Result<ControlReply, Box<dyn std::error::Error>> {
@@ -261,17 +261,8 @@ fn require_daemon() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn start_recording() -> Result<(), Box<dyn std::error::Error>> {
-    require_daemon()?;
-
-    let state = get_state()?;
-    if state == DaemonState::Recording {
-        println!("Already recording");
-        return Ok(());
-    }
-
     send(ControlRequest::StartRecording)?;
-    println!("Voice dictation started - recording");
-
+    println!("Recording");
     Ok(())
 }
 
@@ -313,16 +304,13 @@ fn confirm_recording() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
-    require_daemon()?;
-
-    match get_state()? {
-        DaemonState::Idle => start_recording(),
-        DaemonState::Recording => confirm_recording(),
-        state @ DaemonState::Processing => {
-            eprintln!("Unknown state: {}", state);
-            Err("Unknown state".into())
-        }
+    match request(ControlRequest::Toggle)? {
+        ControlReply::Toggled { from: DaemonState::Idle } => println!("Recording"),
+        ControlReply::Toggled { .. } => println!("Confirming transcription"),
+        ControlReply::Error(message) => return Err(message.into()),
+        other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
     }
+    Ok(())
 }
 
 fn show_status() {
@@ -1057,7 +1045,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dictation_engine::run()?;
         }
         Commands::Start => {
-            platform::check_runtime_dependencies(true, false)?;
             start_recording()?;
         }
         Commands::Stop => {
@@ -1068,7 +1055,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             confirm_recording()?;
         }
         Commands::Toggle => {
-            platform::check_runtime_dependencies(true, false)?;
             toggle_recording()?;
         }
         Commands::Status => {

@@ -52,6 +52,7 @@ pub enum DaemonCommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlRequest {
+    Toggle,
     StartRecording,
     StopRecording,
     Confirm,
@@ -65,6 +66,7 @@ pub enum ControlRequest {
 pub enum ControlReply {
     Ok,
     Status { state: DaemonState, session_active: bool },
+    Toggled { from: DaemonState },
     Health { gui: String, engine: String, audio: String },
     Error(String),
 }
@@ -88,13 +90,27 @@ fn start_blocker(ctx: &ControlContext) -> Option<String> {
 pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
     info!("Control request: {:?}", req);
     match req {
-        ControlRequest::StartRecording => match start_blocker(ctx) {
-            None => forward(ctx, DaemonCommand::StartRecording).await,
-            Some(message) => {
-                error!("Cannot start recording: {}", message);
-                ControlReply::Error(message)
+        ControlRequest::Toggle => {
+            let from = *ctx.state.borrow();
+            let reply = match from {
+                DaemonState::Idle => start(ctx).await,
+                DaemonState::Recording => forward(ctx, DaemonCommand::Confirm).await,
+                DaemonState::Processing => {
+                    ControlReply::Error("still processing the last dictation".into())
+                }
+            };
+            match reply {
+                ControlReply::Ok => ControlReply::Toggled { from },
+                other => other,
             }
-        },
+        }
+        ControlRequest::StartRecording => {
+            let state = *ctx.state.borrow();
+            match state {
+                DaemonState::Idle => start(ctx).await,
+                _ => ControlReply::Ok,
+            }
+        }
         ControlRequest::StopRecording => forward(ctx, DaemonCommand::StopRecording).await,
         ControlRequest::Confirm => forward(ctx, DaemonCommand::Confirm).await,
         ControlRequest::SnapshotCorrection => forward(ctx, DaemonCommand::SnapshotCorrection).await,
@@ -104,6 +120,16 @@ pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
             ControlReply::Status { state, session_active: state != DaemonState::Idle }
         }
         ControlRequest::HealthCheck => health(ctx),
+    }
+}
+
+async fn start(ctx: &ControlContext) -> ControlReply {
+    match start_blocker(ctx) {
+        None => forward(ctx, DaemonCommand::StartRecording).await,
+        Some(message) => {
+            error!("Cannot start recording: {}", message);
+            ControlReply::Error(message)
+        }
     }
 }
 
@@ -194,6 +220,40 @@ pub(crate) mod tests {
             panic!("expected a health reply");
         };
         assert_eq!(engine, "unavailable: needs OPENAI_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn toggle_starts_from_idle_and_confirms_while_recording() {
+        let (ctx, mut rx, state) = context(granted);
+        assert_eq!(
+            handle(ControlRequest::Toggle, &ctx).await,
+            ControlReply::Toggled { from: DaemonState::Idle }
+        );
+        assert!(matches!(rx.try_recv(), Ok(DaemonCommand::StartRecording)));
+        state.send(DaemonState::Recording).unwrap();
+        assert_eq!(
+            handle(ControlRequest::Toggle, &ctx).await,
+            ControlReply::Toggled { from: DaemonState::Recording }
+        );
+        assert!(matches!(rx.try_recv(), Ok(DaemonCommand::Confirm)));
+        state.send(DaemonState::Processing).unwrap();
+        assert!(matches!(handle(ControlRequest::Toggle, &ctx).await, ControlReply::Error(_)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn toggle_from_idle_is_refused_when_start_is_blocked() {
+        let (ctx, mut rx, _state) = context(microphone_denied);
+        assert!(matches!(handle(ControlRequest::Toggle, &ctx).await, ControlReply::Error(_)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn start_while_recording_queues_nothing() {
+        let (ctx, mut rx, state) = context(granted);
+        state.send(DaemonState::Recording).unwrap();
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

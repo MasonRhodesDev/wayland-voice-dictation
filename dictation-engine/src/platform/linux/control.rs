@@ -32,6 +32,14 @@ fn unexpected(reply: ControlReply) -> zbus::fdo::Error {
 
 #[interface(name = "com.voicedictation.Control")]
 impl VoiceDictationService {
+    async fn toggle(&self) -> zbus::fdo::Result<String> {
+        match handle(ControlRequest::Toggle, &self.ctx).await {
+            ControlReply::Toggled { from } => Ok(from.to_string()),
+            ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
+            other => Err(unexpected(other)),
+        }
+    }
+
     async fn start_recording(&self) -> zbus::fdo::Result<()> {
         self.unit(ControlRequest::StartRecording).await
     }
@@ -83,6 +91,7 @@ pub async fn serve_control(ctx: ControlContext) -> Result<ControlServer> {
 
 fn method_name(req: ControlRequest) -> &'static str {
     match req {
+        ControlRequest::Toggle => "Toggle",
         ControlRequest::StartRecording => "StartRecording",
         ControlRequest::StopRecording => "StopRecording",
         ControlRequest::Confirm => "Confirm",
@@ -105,6 +114,15 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
     let proxy = proxy(connection).await?;
     let reply = match proxy.call_method(method_name(req), &()).await {
         Ok(reply) => reply,
+        Err(zbus::Error::MethodError(name, _, _))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ) =>
+        {
+            anyhow::bail!("the voice-dictation daemon is not running");
+        }
         Err(zbus::Error::MethodError(_, Some(detail), _)) => {
             return Ok(ControlReply::Error(detail));
         }
@@ -118,6 +136,10 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
         ControlRequest::HealthCheck => {
             let (gui, engine, audio) = reply.body().deserialize()?;
             ControlReply::Health { gui, engine, audio }
+        }
+        ControlRequest::Toggle => {
+            let from: String = reply.body().deserialize()?;
+            ControlReply::Toggled { from: from.parse()? }
         }
         _ => ControlReply::Ok,
     })

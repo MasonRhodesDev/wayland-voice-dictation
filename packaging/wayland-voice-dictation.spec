@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.8.4
+Version:        0.8.5
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -79,6 +79,11 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Mon Nov 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.5-1
+- Dictation starts capturing within about 6 ms of the shortcut. Audio is
+  armed before focus capture, engine reload and idle inhibit, so the first
+  words after a pause are no longer lost, and toggle is a single request.
+
 * Sat Nov 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.4-1
 - The daemon no longer exits in a restart loop when its model is missing,
   OPENAI_API_KEY is unset, or audio fails to start. It stays up, refuses
