@@ -13,6 +13,7 @@ hypr-slint-runtime = { git = "https://github.com/MasonRhodesDev/hypr-slint-runti
 tokio = { version = "1", features = ["sync", "rt", "net", "time", "io-util"] }
 tracing = "0.1"
 dictation-types = { path = "../dictation-types" }
+dictation-config = { path = "../dictation-config" }
 notify = "6"
 
 [dev-dependencies]
@@ -22,9 +23,11 @@ tempfile = "3"
 layer-shika = "0.2"
 hypr-ipc = "0.1.0"
 serde_json = "1"
+zbus = "5"
+futures-util = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 slint = { version = "=1.17.1", features = ["unstable-winit-030"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppearance", "NSApplication", "NSColor", "NSColorSpace", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "objc2-core-foundation"] }

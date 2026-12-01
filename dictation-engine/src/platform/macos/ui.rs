@@ -64,6 +64,7 @@ pub fn spawn_overlay(
     gui_control_tx: broadcast::Sender<GuiControl>,
     spectrum_tx: broadcast::Sender<Vec<f32>>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
+    appearance: slint_gui::AppearancePreference,
 ) -> bool {
     if !UI_LOOP.load(Ordering::Acquire) {
         return false;
@@ -73,6 +74,7 @@ pub fn spawn_overlay(
         spectrum_tx,
         gui_status_tx,
         tokio::runtime::Handle::current(),
+        appearance,
     );
     true
 }

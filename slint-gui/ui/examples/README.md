@@ -55,3 +55,18 @@ export component Dictation inherits Window {
 
 A `dictation.slint` that does not compile, has no `Dictation` component, or lacks one of these
 properties is skipped: the daemon logs the reason and shows the built-in style.
+
+### Following the desktop colors
+
+Two more properties are optional. A style that declares both follows the desktop light or dark
+preference and accent color, and the `[appearance]` section of `config.toml` can fix either one:
+
+```slint
+    in property <string> color-scheme: "dark";
+    in property <color> accent-color: transparent;
+```
+
+`color-scheme` is `"dark"` or `"light"`. `accent-color` is the accent, or `transparent` when the
+desktop has none and the config does not set one. Both shipped styles derive their surface, text
+and accent colors from these two. A style without them keeps its own colors, and the daemon logs
+that once when it loads the style.

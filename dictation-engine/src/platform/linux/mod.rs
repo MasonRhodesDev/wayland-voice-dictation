@@ -75,11 +75,17 @@ pub fn spawn_overlay(
     gui_control_tx: broadcast::Sender<GuiControl>,
     spectrum_tx: broadcast::Sender<Vec<f32>>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
+    appearance: slint_gui::AppearancePreference,
 ) -> bool {
     let runtime_handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let _ =
-            slint_gui::run_integrated(gui_control_tx, spectrum_tx, gui_status_tx, runtime_handle);
+        let _ = slint_gui::run_integrated(
+            gui_control_tx,
+            spectrum_tx,
+            gui_status_tx,
+            runtime_handle,
+            appearance,
+        );
     });
     true
 }
