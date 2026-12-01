@@ -230,7 +230,7 @@ On Linux the daemon tries three ways to put the final text into the focused wind
 2. **Clipboard paste**: saves every type on the clipboard, copies the text, sends Ctrl+V (Ctrl+Shift+V in terminals), then puts the saved clipboard back after `paste_restore_delay_ms`. A copy you make during that delay is kept. Needs `wl-clipboard`; without `wlr-data-control` only the most useful single type is put back.
 3. **wtype**: types the text.
 
-Terminals (kitty, foot, wezterm and others) skip the first two and are typed into with wtype as before. Set `ime_in_terminals = true` in `[daemon]` to give them the full chain.
+Terminals (kitty, foot, wezterm and others) skip the first two and are typed into with wtype as before. Set `ime_in_terminals = true` in `[daemon]` to give them the full chain. When the focused window cannot be identified (no `hyprctl`), the paste tier is skipped, because Ctrl+V is not a paste in every window.
 
 `text_writer = "paste"` or `"wtype"` in `[daemon]` starts the chain lower down. Dictation no longer overwrites your clipboard; set `keep_result_in_clipboard = true` to keep a copy of each result there. `voice-dictation diagnose` shows which writers are usable and which one the last dictation used. macOS always types with keyboard events.
 

@@ -49,15 +49,34 @@ fn chain_for(preferred: &str) -> &'static [WriterKind] {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Terminal,
+    Other,
+    Unknown,
+}
+
+impl WindowKind {
+    fn of(req: &WriteRequest<'_>) -> Self {
+        match (req.window_class, req.terminal) {
+            (None, _) => WindowKind::Unknown,
+            (Some(_), true) => WindowKind::Terminal,
+            (Some(_), false) => WindowKind::Other,
+        }
+    }
+}
+
 fn chain_for_target(
     preferred: &str,
-    terminal: bool,
+    window: WindowKind,
     ime_in_terminals: bool,
-) -> &'static [WriterKind] {
-    if terminal && !ime_in_terminals {
-        return &FULL_CHAIN[2..];
+) -> Vec<WriterKind> {
+    let chain = chain_for(preferred);
+    match window {
+        WindowKind::Terminal if !ime_in_terminals => vec![WriterKind::Wtype],
+        WindowKind::Unknown => chain.iter().copied().filter(|&w| w != WriterKind::Paste).collect(),
+        _ => chain.to_vec(),
     }
-    chain_for(preferred)
 }
 
 #[derive(Debug)]
@@ -160,9 +179,9 @@ pub async fn write_text(
     let total_words = req.text.split_whitespace().count();
     on_progress(0, total_words);
 
-    let chain = chain_for_target(req.preferred_writer, req.terminal, req.ime_in_terminals);
+    let chain = chain_for_target(req.preferred_writer, WindowKind::of(req), req.ime_in_terminals);
     let mut live = LiveWriters { req, on_progress, total_words };
-    let report = run_chain(chain, &mut live).await?;
+    let report = run_chain(&chain, &mut live).await?;
     if let Err(e) = save_last_write(&LastWrite::new(&report, req)) {
         warn!("Failed to record the last text writer: {:#}", e);
     }
@@ -407,12 +426,41 @@ mod tests {
 
     #[test]
     fn terminals_keep_wtype_unless_opted_in() {
-        let wtype_only: &[WriterKind] = &[WriterKind::Wtype];
-        assert_eq!(chain_for_target("ime", true, false), wtype_only);
-        assert_eq!(chain_for_target("paste", true, false), wtype_only);
-        assert_eq!(chain_for_target("ime", true, true), &FULL_CHAIN);
-        assert_eq!(chain_for_target("paste", true, true), &[WriterKind::Paste, WriterKind::Wtype]);
-        assert_eq!(chain_for_target("ime", false, false), &FULL_CHAIN);
+        use WindowKind::*;
+        assert_eq!(chain_for_target("ime", Terminal, false), [WriterKind::Wtype]);
+        assert_eq!(chain_for_target("paste", Terminal, false), [WriterKind::Wtype]);
+        assert_eq!(chain_for_target("ime", Terminal, true), FULL_CHAIN);
+        assert_eq!(
+            chain_for_target("paste", Terminal, true),
+            [WriterKind::Paste, WriterKind::Wtype]
+        );
+        assert_eq!(chain_for_target("ime", Other, false), FULL_CHAIN);
+    }
+
+    #[test]
+    fn an_unknown_window_never_gets_a_blind_paste_keystroke() {
+        use WindowKind::*;
+        assert_eq!(chain_for_target("ime", Unknown, false), [WriterKind::Ime, WriterKind::Wtype]);
+        assert_eq!(chain_for_target("ime", Unknown, true), [WriterKind::Ime, WriterKind::Wtype]);
+        assert_eq!(chain_for_target("paste", Unknown, false), [WriterKind::Wtype]);
+        assert_eq!(chain_for_target("wtype", Unknown, false), [WriterKind::Wtype]);
+    }
+
+    #[test]
+    fn the_window_kind_comes_from_the_captured_class() {
+        let req = |window_class, terminal| WriteRequest {
+            text: "x",
+            window_class,
+            terminal,
+            word_delay_ms: 0,
+            preferred_writer: "ime",
+            ime_in_terminals: false,
+            keep_in_clipboard: false,
+            paste_restore_delay: Duration::ZERO,
+        };
+        assert_eq!(WindowKind::of(&req(None, false)), WindowKind::Unknown);
+        assert_eq!(WindowKind::of(&req(Some("kitty"), true)), WindowKind::Terminal);
+        assert_eq!(WindowKind::of(&req(Some("firefox"), false)), WindowKind::Other);
     }
 
     #[test]
