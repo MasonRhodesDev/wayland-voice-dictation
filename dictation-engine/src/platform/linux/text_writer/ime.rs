@@ -152,10 +152,21 @@ fn session(commit_text: Option<&str>, timeout: Duration) -> Result<SessionEnd, S
             let Some(text) = commit_text else {
                 break SessionEnd::Active;
             };
-            input_method.commit_string(text.to_string());
-            input_method.commit(serial);
-            queue.roundtrip(&mut state).map_err(|e| SessionError::AfterCommit(e.to_string()))?;
-            break SessionEnd::Committed;
+            queue.roundtrip(&mut state).map_err(|e| io(&e))?;
+            if state.commit_serial() == Some(serial) {
+                input_method.commit_string(text.to_string());
+                input_method.commit(serial);
+                queue
+                    .roundtrip(&mut state)
+                    .map_err(|e| SessionError::AfterCommit(e.to_string()))?;
+                break SessionEnd::Committed;
+            }
+            if !state.unavailable && Instant::now() < deadline {
+                continue;
+            }
+        }
+        if state.unavailable {
+            break SessionEnd::SlotTaken;
         }
         let now = Instant::now();
         if now >= deadline {

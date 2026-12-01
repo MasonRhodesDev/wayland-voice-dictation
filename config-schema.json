@@ -205,7 +205,7 @@
         {
           "id": "text_writer",
           "label": "Text Writer",
-          "description": "How dictated text reaches the focused window on Linux. 'ime' commits it in one step through the Wayland input-method protocol, then falls back to a clipboard paste and then wtype. 'paste' starts at the clipboard paste, which puts your clipboard back afterwards. 'wtype' only types. 'voice-dictation diagnose' shows which writer the last dictation used. macOS always types.",
+          "description": "How dictated text reaches the focused window on Linux. 'ime' commits it in one step through the Wayland input-method protocol, then falls back to a clipboard paste and then wtype. 'paste' starts at the clipboard paste, which puts your clipboard back afterwards when Keep Result in Clipboard is off. 'wtype' only types. 'voice-dictation diagnose' shows which writer the last dictation used. macOS always types.",
           "type": "enum",
           "options_source": {
             "type": "static",
@@ -217,9 +217,9 @@
         {
           "id": "keep_result_in_clipboard",
           "label": "Keep Result in Clipboard",
-          "description": "Also leave the dictated text on the clipboard, replacing whatever was there. Off: your clipboard is left alone, or put back after a paste.",
+          "description": "Also leave the dictated text on the clipboard, replacing whatever was there, so a dictation that did not land can still be pasted by hand. Off: your clipboard is left alone, or put back after a paste.",
           "type": "boolean",
-          "default": false,
+          "default": true,
           "ui_widget": "toggle"
         },
         {

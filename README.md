@@ -227,12 +227,16 @@ Run `voice-dictation diagnose` to inspect the current configuration and model st
 On Linux the daemon tries three ways to put the final text into the focused window, in order:
 
 1. **Input method** (`zwp_input_method_v2`): one atomic `commit_string`, and the clipboard is not touched. Works in GTK apps and in Chromium or Electron started with `--enable-wayland-ime`. It is skipped when another input method (fcitx5, ibus) holds the slot, when the compositor lacks the protocol, or when the focused window activates no text input within 300 ms (XWayland apps, Electron without the flag).
-2. **Clipboard paste**: saves every type on the clipboard, copies the text, sends Ctrl+V (Ctrl+Shift+V in terminals), then puts the saved clipboard back after `paste_restore_delay_ms`. A copy you make during that delay is kept. Needs `wl-clipboard`; without `wlr-data-control` only the most useful single type is put back.
+2. **Clipboard paste**: saves every type on the clipboard, copies the text, sends Ctrl+V (Ctrl+Shift+V in terminals), then, when `keep_result_in_clipboard = false`, puts the saved clipboard back after `paste_restore_delay_ms`. A copy you make during that delay is kept. Needs `wl-clipboard`; without `wlr-data-control` only the most useful single type is put back.
 3. **wtype**: types the text.
 
-Terminals (kitty, foot, wezterm and others) skip the first two and are typed into with wtype as before. Set `ime_in_terminals = true` in `[daemon]` to give them the full chain. When the focused window cannot be identified (no `hyprctl`), the paste tier is skipped, because Ctrl+V is not a paste in every window.
+Terminals (kitty, foot, wezterm and others) skip the first two and are typed into with wtype as before. Set `ime_in_terminals = true` in `[daemon]` to give them the full chain. The window class comes from `hyprctl`, so on other compositors every window is unidentified and is treated like a terminal: it gets wtype, or the input method and then wtype with `ime_in_terminals = true`. Unidentified windows never get the paste tier, because Ctrl+V is not a paste in every window.
 
-`text_writer = "paste"` or `"wtype"` in `[daemon]` starts the chain lower down. Dictation no longer overwrites your clipboard; set `keep_result_in_clipboard = true` to keep a copy of each result there. `voice-dictation diagnose` shows which writers are usable and which one the last dictation used. macOS always types with keyboard events.
+`text_writer = "paste"` or `"wtype"` in `[daemon]` starts the chain lower down. By default each result is also left on the clipboard (`keep_result_in_clipboard = true`), so a dictation that did not land can still be pasted by hand. In that mode the paste writer does not save or restore your clipboard. Set `keep_result_in_clipboard = false` to leave your clipboard alone: the input method and wtype do not touch it, and the paste writer puts it back afterwards. If writing fails outright, the text is copied to the clipboard whatever this setting says.
+
+The clipboard that the paste writer puts back is served by the daemon itself, because the app you copied from no longer owns it. If the daemon exits or restarts (a config change, an upgrade, a crash) before you copy something else, that clipboard is lost.
+
+`voice-dictation diagnose` shows which writers are usable and which one the last dictation used. macOS always types with keyboard events.
 
 ### Engines
 

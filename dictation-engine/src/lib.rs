@@ -488,6 +488,20 @@ async fn recv_final_transcript(rx: &mut stream_engine::EventStream) -> String {
     }
 }
 
+fn rescue_unwritten_text(
+    text: &str,
+    write_error: &anyhow::Error,
+    copy: impl FnOnce(&str) -> Result<bool>,
+) -> bool {
+    let copied = copy(text).unwrap_or_else(|e| {
+        warn!("{:#}", e);
+        false
+    });
+    let fate = if copied { "it is on the clipboard" } else { "it could not be copied either" };
+    error!("Writing the dictation failed ({:#}); {}. Transcript: '{}'", write_error, fate, text);
+    copied
+}
+
 struct ProcessingGuard {
     tx: broadcast::Sender<GuiControl>,
     armed: bool,
@@ -1259,70 +1273,82 @@ async fn daemon() -> Result<()> {
                         SanitizationProcessor::new(profile.sanitization.clone(), profile.category);
                     let sanitized_result = sanitizer.process(&processed_result)?;
 
-                    let copied = config.daemon.keep_result_in_clipboard
-                        && platform::copy_to_clipboard(&sanitized_result).unwrap_or_else(|e| {
-                            warn!("{:#}", e);
-                            false
-                        });
-                    if copied {
-                        debug!("Copied to clipboard ({} chars)", sanitized_result.len());
-                    }
-
-                    if let Some(ref target) = focus_target {
-                        target.refocus().await.ok();
-                    }
-
-                    let word_count = sanitized_result.split_whitespace().count() as u64;
-                    let expected_typing_secs = (word_count * profile.word_delay_ms) / 1000;
-                    if expected_typing_secs > 15 {
-                        let fallback = if copied {
-                            "; text is already in clipboard if interrupted"
-                        } else {
-                            ""
-                        };
-                        warn!(
-                            "Typing will take ~{}s ({} words at {}ms/word){}",
-                            expected_typing_secs, word_count, profile.word_delay_ms, fallback
-                        );
-                    }
-                    info!(
-                        "Writing final text ({:?} mode, delay={}ms)...",
-                        profile.category, profile.word_delay_ms
-                    );
-                    let write_request = platform::WriteRequest {
-                        text: &sanitized_result,
-                        window_class: focus_target.as_ref().map(|t| t.class()),
-                        terminal: profile.category == window_detect::AppCategory::Terminal,
-                        word_delay_ms: profile.word_delay_ms,
-                        preferred_writer: &config.daemon.text_writer,
-                        ime_in_terminals: config.daemon.ime_in_terminals,
-                        keep_in_clipboard: copied,
-                        paste_restore_delay: Duration::from_millis(
-                            config.daemon.paste_restore_delay_ms,
-                        ),
-                    };
-                    let typing_tx = gui_control_tx.clone();
-                    let mut last_sent = 0usize;
-                    let writer = platform::write_text(&write_request, move |done, total| {
-                        let step = (total / 50).max(1);
-                        if done == 0 || done == total || done - last_sent >= step {
-                            last_sent = done;
-                            let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+                    if sanitized_result.is_empty() {
+                        info!("The transcript is empty; nothing to write");
+                    } else {
+                        let copied = config.daemon.keep_result_in_clipboard
+                            && platform::copy_to_clipboard(&sanitized_result).unwrap_or_else(|e| {
+                                warn!("{:#}", e);
+                                false
+                            });
+                        if copied {
+                            debug!("Copied to clipboard ({} chars)", sanitized_result.len());
                         }
-                    })
-                    .await?;
-                    info!(
-                        "Text written via {} ({} chars, class={})",
-                        writer,
-                        sanitized_result.chars().count(),
-                        write_request.window_class.unwrap_or("?")
-                    );
 
-                    corrections.record_injection(
-                        &sanitized_result,
-                        focus_target.as_ref().map(|t| t.class()).unwrap_or_default(),
-                        focus_target.as_ref().and_then(|t| t.pid()),
-                    );
+                        if let Some(ref target) = focus_target {
+                            target.refocus().await.ok();
+                        }
+
+                        let word_count = sanitized_result.split_whitespace().count() as u64;
+                        let expected_typing_secs = (word_count * profile.word_delay_ms) / 1000;
+                        if expected_typing_secs > 15 {
+                            let fallback = if copied {
+                                "; text is already in clipboard if interrupted"
+                            } else {
+                                ""
+                            };
+                            warn!(
+                                "Typing will take ~{}s ({} words at {}ms/word){}",
+                                expected_typing_secs, word_count, profile.word_delay_ms, fallback
+                            );
+                        }
+                        info!(
+                            "Writing final text ({:?} mode, delay={}ms)...",
+                            profile.category, profile.word_delay_ms
+                        );
+                        let write_request = platform::WriteRequest {
+                            text: &sanitized_result,
+                            window_class: focus_target.as_ref().map(|t| t.class()),
+                            terminal: profile.category == window_detect::AppCategory::Terminal,
+                            word_delay_ms: profile.word_delay_ms,
+                            preferred_writer: &config.daemon.text_writer,
+                            ime_in_terminals: config.daemon.ime_in_terminals,
+                            keep_in_clipboard: copied,
+                            paste_restore_delay: config.daemon.paste_restore_delay(),
+                        };
+                        let typing_tx = gui_control_tx.clone();
+                        let mut last_sent = 0usize;
+                        let written = platform::write_text(&write_request, move |done, total| {
+                            let step = (total / 50).max(1);
+                            if done == 0 || done == total || done - last_sent >= step {
+                                last_sent = done;
+                                let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+                            }
+                        })
+                        .await;
+                        match written {
+                            Ok(writer) => {
+                                info!(
+                                    "Text written via {} ({} chars, class={})",
+                                    writer,
+                                    sanitized_result.chars().count(),
+                                    write_request.window_class.unwrap_or("?")
+                                );
+                                corrections.record_injection(
+                                    &sanitized_result,
+                                    focus_target.as_ref().map(|t| t.class()).unwrap_or_default(),
+                                    focus_target.as_ref().and_then(|t| t.pid()),
+                                );
+                            }
+                            Err(e) => {
+                                rescue_unwritten_text(
+                                    &sanitized_result,
+                                    &e,
+                                    platform::copy_to_clipboard,
+                                );
+                            }
+                        }
+                    }
 
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
 
@@ -1464,6 +1490,29 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_the_transcript_on_the_clipboard() {
+        let mut clipboard = None;
+        let copied = rescue_unwritten_text(
+            "the dictated words",
+            &anyhow::anyhow!("text writer 'wtype' failed"),
+            |text| {
+                clipboard = Some(text.to_string());
+                Ok(true)
+            },
+        );
+        assert!(copied);
+        assert_eq!(clipboard.as_deref(), Some("the dictated words"));
+    }
+
+    #[test]
+    fn a_failed_rescue_copy_is_reported_and_does_not_panic() {
+        let copied = rescue_unwritten_text("words", &anyhow::anyhow!("boom"), |_| {
+            anyhow::bail!("wl-copy missing")
+        });
+        assert!(!copied);
+    }
 
     #[test]
     fn legacy_config_parses_and_keeps_local_chain() {

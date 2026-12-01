@@ -43,6 +43,16 @@ pub struct DaemonConfig {
 }
 
 pub const DEFAULT_TEXT_WRITER: &str = "ime";
+pub const PASTE_RESTORE_DELAY_MS: std::ops::RangeInclusive<u64> = 50..=5000;
+
+impl DaemonConfig {
+    pub fn paste_restore_delay(&self) -> std::time::Duration {
+        let ms = self
+            .paste_restore_delay_ms
+            .clamp(*PASTE_RESTORE_DELAY_MS.start(), *PASTE_RESTORE_DELAY_MS.end());
+        std::time::Duration::from_millis(ms)
+    }
+}
 
 impl Default for DaemonConfig {
     fn default() -> Self {
@@ -68,7 +78,7 @@ impl Default for DaemonConfig {
             enable_accessibility_bridge: true,
             correction_backend_wezterm: true,
             text_writer: DEFAULT_TEXT_WRITER.to_string(),
-            keep_result_in_clipboard: false,
+            keep_result_in_clipboard: true,
             ime_in_terminals: false,
             paste_restore_delay_ms: 500,
         }
@@ -221,12 +231,23 @@ mod tests {
     }
 
     #[test]
-    fn a_config_from_before_the_writer_chain_starts_at_the_input_method_and_spares_the_clipboard() {
+    fn a_config_from_before_the_writer_chain_starts_at_the_input_method_and_keeps_the_result() {
         let cfg = Config::parse("[daemon]\naudio_device = \"default\"\n").unwrap();
         assert_eq!(cfg.daemon.text_writer, "ime");
-        assert!(!cfg.daemon.keep_result_in_clipboard);
+        assert!(cfg.daemon.keep_result_in_clipboard);
         assert!(!cfg.daemon.ime_in_terminals);
         assert_eq!(cfg.daemon.paste_restore_delay_ms, 500);
+    }
+
+    #[test]
+    fn the_paste_restore_delay_is_clamped_to_its_documented_range() {
+        let delay = |ms: u64| {
+            let daemon = DaemonConfig { paste_restore_delay_ms: ms, ..Default::default() };
+            daemon.paste_restore_delay().as_millis()
+        };
+        assert_eq!(delay(0), 50);
+        assert_eq!(delay(500), 500);
+        assert_eq!(delay(60_000), 5000);
     }
 
     #[test]

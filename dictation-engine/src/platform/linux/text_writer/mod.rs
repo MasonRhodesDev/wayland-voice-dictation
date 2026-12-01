@@ -6,6 +6,7 @@ use crate::platform::WriteRequest;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -73,7 +74,7 @@ fn chain_for_target(
 ) -> Vec<WriterKind> {
     let chain = chain_for(preferred);
     match window {
-        WindowKind::Terminal if !ime_in_terminals => vec![WriterKind::Wtype],
+        WindowKind::Terminal | WindowKind::Unknown if !ime_in_terminals => vec![WriterKind::Wtype],
         WindowKind::Unknown => chain.iter().copied().filter(|&w| w != WriterKind::Paste).collect(),
         _ => chain.to_vec(),
     }
@@ -148,7 +149,7 @@ impl<P: FnMut(usize, usize)> Attempt for LiveWriters<'_, P> {
                     .map_err(|e| WriteError::Failed(anyhow::anyhow!("IME task panicked: {e}")))??;
             }
             WriterKind::Paste => {
-                paste::paste(
+                let pending = paste::paste(
                     &mut paste::SystemClipboard,
                     self.req.text,
                     self.req.terminal,
@@ -156,6 +157,9 @@ impl<P: FnMut(usize, usize)> Attempt for LiveWriters<'_, P> {
                     self.req.paste_restore_delay,
                 )
                 .await?;
+                if let Some(pending) = pending {
+                    restore_in_background(pending);
+                }
             }
             WriterKind::Wtype => {
                 return super::keyboard::type_text_with_progress(
@@ -172,10 +176,30 @@ impl<P: FnMut(usize, usize)> Attempt for LiveWriters<'_, P> {
     }
 }
 
+static PENDING_RESTORE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+fn restore_in_background(pending: paste::PendingRestore) {
+    let task = tokio::spawn(async move { pending.run(&mut paste::SystemClipboard).await });
+    *PENDING_RESTORE.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+}
+
+async fn finish_clipboard_restore() {
+    let task = PENDING_RESTORE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(task) = task {
+        if let Err(e) = task.await {
+            warn!("Clipboard restore task ended abnormally: {}", e);
+        }
+    }
+}
+
 pub async fn write_text(
     req: &WriteRequest<'_>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<String> {
+    if req.text.is_empty() {
+        return Ok("nothing (empty text)".to_string());
+    }
+    finish_clipboard_restore().await;
     let total_words = req.text.split_whitespace().count();
     on_progress(0, total_words);
 
@@ -438,12 +462,31 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_window_never_gets_a_blind_paste_keystroke() {
+    fn an_unknown_window_is_typed_into_like_a_terminal_and_never_gets_a_paste_keystroke() {
         use WindowKind::*;
-        assert_eq!(chain_for_target("ime", Unknown, false), [WriterKind::Ime, WriterKind::Wtype]);
-        assert_eq!(chain_for_target("ime", Unknown, true), [WriterKind::Ime, WriterKind::Wtype]);
+        assert_eq!(chain_for_target("ime", Unknown, false), [WriterKind::Wtype]);
         assert_eq!(chain_for_target("paste", Unknown, false), [WriterKind::Wtype]);
         assert_eq!(chain_for_target("wtype", Unknown, false), [WriterKind::Wtype]);
+        assert_eq!(chain_for_target("ime", Unknown, true), [WriterKind::Ime, WriterKind::Wtype]);
+        assert_eq!(chain_for_target("paste", Unknown, true), [WriterKind::Wtype]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_text_runs_no_writer() {
+        let req = WriteRequest {
+            text: "",
+            window_class: Some("firefox"),
+            terminal: false,
+            word_delay_ms: 0,
+            preferred_writer: "ime",
+            ime_in_terminals: false,
+            keep_in_clipboard: false,
+            paste_restore_delay: Duration::ZERO,
+        };
+        let mut progress = Vec::new();
+        let writer = write_text(&req, |done, total| progress.push((done, total))).await.unwrap();
+        assert_eq!(writer, "nothing (empty text)");
+        assert!(progress.is_empty());
     }
 
     #[test]

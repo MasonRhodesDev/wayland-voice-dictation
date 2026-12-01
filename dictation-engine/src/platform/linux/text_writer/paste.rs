@@ -12,10 +12,13 @@ const EMPTY_CLIPBOARD_MESSAGES: &[&str] = &["Nothing is copied", "No selection"]
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const SET_VERIFY_TRIES: u32 = 15;
 const SET_VERIFY_INTERVAL: Duration = Duration::from_millis(20);
+const RESTORE_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+const SNAPSHOT_LIMITS: SnapshotLimits =
+    SnapshotLimits { deadline: Duration::from_millis(1500), max_bytes: 64 * 1024 * 1024 };
 
 pub(super) trait Clipboard {
     async fn list_types(&mut self) -> Result<Option<Vec<String>>>;
-    async fn read(&mut self, mime: &str) -> Result<Vec<u8>>;
+    async fn read(&self, mime: &str) -> Result<Vec<u8>>;
     async fn set(&mut self, mime: Option<&str>, data: &[u8]) -> Result<()>;
     async fn clear(&mut self) -> Result<()>;
     async fn restore(&mut self, snapshot: Snapshot) -> Result<()>;
@@ -47,24 +50,38 @@ fn is_empty_clipboard_message(stderr: &str) -> bool {
     EMPTY_CLIPBOARD_MESSAGES.iter().any(|m| stderr.contains(m))
 }
 
-async fn take_snapshot<C: Clipboard>(c: &mut C) -> Result<Snapshot> {
+#[derive(Debug, Clone, Copy)]
+struct SnapshotLimits {
+    deadline: Duration,
+    max_bytes: usize,
+}
+
+async fn take_snapshot<C: Clipboard>(c: &mut C, limits: SnapshotLimits) -> Result<Snapshot> {
+    tokio::time::timeout(limits.deadline, read_every_type(c, limits.max_bytes)).await.map_err(
+        |_| {
+            anyhow::anyhow!(
+                "reading the clipboard took longer than {} ms",
+                limits.deadline.as_millis()
+            )
+        },
+    )?
+}
+
+async fn read_every_type<C: Clipboard>(c: &mut C, max_bytes: usize) -> Result<Snapshot> {
     let Some(types) = c.list_types().await? else {
         return Ok(Vec::new());
     };
-    let wanted = snapshot_types(&types);
-    let mut snapshot = Vec::new();
-    for &mime in &wanted {
-        match c.read(mime).await {
-            Ok(bytes) => snapshot.push((mime.to_string(), bytes)),
-            Err(e) => warn!(
-                "Clipboard snapshot: {} could not be read and will not be restored: {:#}",
-                mime, e
-            ),
-        }
-    }
-    if snapshot.is_empty() && !wanted.is_empty() {
-        anyhow::bail!("clipboard offers {} type(s) but none could be read", wanted.len());
-    }
+    let c: &C = c;
+    let reads = snapshot_types(&types).into_iter().map(|mime| async move {
+        let bytes = c.read(mime).await.with_context(|| format!("cannot read {mime}"))?;
+        anyhow::Ok((mime.to_string(), bytes))
+    });
+    let snapshot = futures_util::future::try_join_all(reads).await?;
+    let total: usize = snapshot.iter().map(|(_, bytes)| bytes.len()).sum();
+    anyhow::ensure!(
+        total <= max_bytes,
+        "the clipboard holds {total} bytes, over the {max_bytes} byte snapshot cap"
+    );
     Ok(snapshot)
 }
 
@@ -93,18 +110,75 @@ async fn put_back_quietly<C: Clipboard>(c: &mut C, snapshot: Option<Snapshot>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Ours,
+    Replaced,
+    Unknown,
+}
+
+async fn selection<C: Clipboard>(c: &mut C, text: &str) -> Selection {
+    let read_error = match c.read(TEXT_MIME).await {
+        Ok(bytes) if bytes == text.as_bytes() => return Selection::Ours,
+        Ok(_) => return Selection::Replaced,
+        Err(e) => e,
+    };
+    match c.list_types().await {
+        Ok(Some(types)) if !types.iter().any(|t| t == TEXT_MIME) => Selection::Replaced,
+        listing => {
+            debug!(
+                "Clipboard state unknown before restore: {:#}; listing: {:?}",
+                read_error,
+                listing.map_err(|e| format!("{e:#}"))
+            );
+            Selection::Unknown
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PendingRestore {
+    text: String,
+    snapshot: Snapshot,
+    delay: Duration,
+}
+
+impl PendingRestore {
+    pub(super) async fn run<C: Clipboard>(self, c: &mut C) {
+        c.sleep(self.delay).await;
+        let mut state = selection(c, &self.text).await;
+        if state == Selection::Unknown {
+            c.sleep(RESTORE_RECHECK_INTERVAL).await;
+            state = selection(c, &self.text).await;
+        }
+        if state == Selection::Replaced {
+            info!("Clipboard changed during the paste; leaving the new contents in place");
+            return;
+        }
+        let types = self.snapshot.len();
+        match put_back(c, self.snapshot).await {
+            Ok(()) => debug!("Restored clipboard snapshot ({} type(s))", types),
+            Err(e) => warn!("Failed to restore clipboard: {:#}", e),
+        }
+    }
+}
+
 pub(super) async fn paste<C: Clipboard>(
     c: &mut C,
     text: &str,
     terminal: bool,
     restore: bool,
     restore_delay: Duration,
-) -> Result<(), WriteError> {
+) -> Result<Option<PendingRestore>, WriteError> {
     let unavailable =
         |what: &str, e: anyhow::Error| WriteError::Unavailable(format!("{what}: {e:#}"));
 
     let snapshot = if restore {
-        Some(take_snapshot(c).await.map_err(|e| unavailable("cannot snapshot clipboard", e))?)
+        Some(
+            take_snapshot(c, SNAPSHOT_LIMITS)
+                .await
+                .map_err(|e| unavailable("cannot snapshot clipboard", e))?,
+        )
     } else {
         None
     };
@@ -126,20 +200,11 @@ pub(super) async fn paste<C: Clipboard>(
         return Err(unavailable("paste keystroke failed", e));
     }
 
-    if let Some(snapshot) = snapshot {
-        c.sleep(restore_delay).await;
-        let still_ours = c.read(TEXT_MIME).await.is_ok_and(|b| b == text.as_bytes());
-        if !still_ours {
-            info!("Clipboard changed during the paste; leaving the new contents in place");
-        } else {
-            let types = snapshot.len();
-            match put_back(c, snapshot).await {
-                Ok(()) => debug!("Restored clipboard snapshot ({} type(s))", types),
-                Err(e) => warn!("Failed to restore clipboard: {:#}", e),
-            }
-        }
-    }
-    Ok(())
+    Ok(snapshot.map(|snapshot| PendingRestore {
+        text: text.to_string(),
+        snapshot,
+        delay: restore_delay,
+    }))
 }
 
 async fn wl_copy(mime: Option<&str>, data: &[u8]) -> Result<()> {
@@ -200,7 +265,7 @@ impl Clipboard for SystemClipboard {
         Ok(if types.is_empty() { None } else { Some(types) })
     }
 
-    async fn read(&mut self, mime: &str) -> Result<Vec<u8>> {
+    async fn read(&self, mime: &str) -> Result<Vec<u8>> {
         let out = Self::wl_paste(&["--no-newline", "--type", mime]).await?;
         if !out.status.success() {
             anyhow::bail!(
@@ -265,6 +330,7 @@ impl Clipboard for SystemClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[derive(Default)]
     struct FakeClipboard {
@@ -275,15 +341,34 @@ mod tests {
         set_is_ignored: bool,
         steal_after_paste: Option<Snapshot>,
         restored: Option<Snapshot>,
+        unreadable: Option<&'static str>,
+        hangs: Option<&'static str>,
+        pasted: bool,
+        failed_checks_after_paste: Cell<u32>,
+        listing_fails_after_paste: bool,
     }
 
     impl Clipboard for FakeClipboard {
         async fn list_types(&mut self) -> Result<Option<Vec<String>>> {
             self.log.push("list".into());
+            if self.pasted && self.listing_fails_after_paste {
+                anyhow::bail!("wl-paste timed out");
+            }
             Ok((!self.contents.is_empty())
                 .then(|| self.contents.iter().map(|(m, _)| m.clone()).collect()))
         }
-        async fn read(&mut self, mime: &str) -> Result<Vec<u8>> {
+        async fn read(&self, mime: &str) -> Result<Vec<u8>> {
+            if self.hangs == Some(mime) {
+                std::future::pending::<()>().await;
+            }
+            if self.unreadable == Some(mime) {
+                anyhow::bail!("wl-paste timed out");
+            }
+            let failed = self.failed_checks_after_paste.get();
+            if self.pasted && failed > 0 && mime == TEXT_MIME {
+                self.failed_checks_after_paste.set(failed - 1);
+                anyhow::bail!("wl-paste timed out");
+            }
             self.contents
                 .iter()
                 .find(|(m, _)| m == mime)
@@ -316,6 +401,7 @@ mod tests {
             if self.fail_paste {
                 anyhow::bail!("wtype missing");
             }
+            self.pasted = true;
             if let Some(stolen) = self.steal_after_paste.take() {
                 self.contents = stolen;
             }
@@ -330,6 +416,18 @@ mod tests {
 
     const DELAY: Duration = Duration::from_millis(500);
 
+    async fn paste_then_restore(
+        c: &mut FakeClipboard,
+        text: &str,
+        terminal: bool,
+        restore: bool,
+    ) -> Result<(), WriteError> {
+        if let Some(pending) = paste(c, text, terminal, restore, DELAY).await? {
+            pending.run(c).await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn every_snapshotted_type_is_put_back_after_the_paste() {
         let original = snap(&[
@@ -339,7 +437,7 @@ mod tests {
             ("TARGETS", "junk"),
         ]);
         let mut c = FakeClipboard { contents: original.clone(), ..Default::default() };
-        paste(&mut c, "hello world", false, true, DELAY).await.unwrap();
+        paste_then_restore(&mut c, "hello world", false, true).await.unwrap();
         assert_eq!(c.restored, Some(original[..3].to_vec()));
         assert_eq!(c.contents, original[..3].to_vec());
         assert_eq!(
@@ -349,9 +447,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_paste_returns_after_the_keystroke_and_leaves_the_restore_to_the_caller() {
+        let original = snap(&[(TEXT_MIME, "old")]);
+        let mut c = FakeClipboard { contents: original.clone(), ..Default::default() };
+        let pending = paste(&mut c, "dictated", false, true, DELAY).await.unwrap().unwrap();
+        assert_eq!(c.log.last().unwrap(), "paste terminal=false");
+        assert_eq!(c.contents, snap(&[(TEXT_MIME, "dictated")]));
+        pending.run(&mut c).await;
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
     async fn an_empty_clipboard_is_empty_again_after_the_paste() {
         let mut c = FakeClipboard::default();
-        paste(&mut c, "hi", true, true, DELAY).await.unwrap();
+        paste_then_restore(&mut c, "hi", true, true).await.unwrap();
         assert!(c.contents.is_empty());
         assert_eq!(c.log.last().unwrap(), "clear");
         assert!(c.log.contains(&"paste terminal=true".to_string()));
@@ -365,18 +474,99 @@ mod tests {
             steal_after_paste: Some(stolen.clone()),
             ..Default::default()
         };
-        paste(&mut c, "dictated", false, true, DELAY).await.unwrap();
+        paste_then_restore(&mut c, "dictated", false, true).await.unwrap();
         assert_eq!(c.contents, stolen);
         assert_eq!(c.restored, None);
     }
 
     #[tokio::test]
+    async fn an_image_the_user_copies_during_the_delay_is_kept() {
+        let stolen = snap(&[("image/png", "\u{89}PNG")]);
+        let mut c = FakeClipboard {
+            contents: snap(&[(TEXT_MIME, "old")]),
+            steal_after_paste: Some(stolen.clone()),
+            ..Default::default()
+        };
+        paste_then_restore(&mut c, "dictated", false, true).await.unwrap();
+        assert_eq!(c.contents, stolen);
+        assert_eq!(c.restored, None);
+    }
+
+    #[tokio::test]
+    async fn a_read_error_at_the_restore_check_is_retried_and_does_not_discard_the_snapshot() {
+        let original = snap(&[(TEXT_MIME, "old")]);
+        let mut c = FakeClipboard {
+            contents: original.clone(),
+            failed_checks_after_paste: Cell::new(1),
+            ..Default::default()
+        };
+        paste_then_restore(&mut c, "dictated", false, true).await.unwrap();
+        assert_eq!(c.failed_checks_after_paste.get(), 0);
+        assert_eq!(c.restored, Some(original.clone()));
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_that_stays_unreadable_is_still_restored() {
+        let original = snap(&[(TEXT_MIME, "old")]);
+        let mut c = FakeClipboard {
+            contents: original.clone(),
+            failed_checks_after_paste: Cell::new(2),
+            listing_fails_after_paste: true,
+            ..Default::default()
+        };
+        paste_then_restore(&mut c, "dictated", false, true).await.unwrap();
+        assert_eq!(c.restored, Some(original.clone()));
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
     async fn keeping_the_result_skips_the_snapshot_and_the_restore() {
         let mut c = FakeClipboard { contents: snap(&[(TEXT_MIME, "old")]), ..Default::default() };
-        paste(&mut c, "dictated", false, false, DELAY).await.unwrap();
+        let pending = paste(&mut c, "dictated", false, false, DELAY).await.unwrap();
+        assert!(pending.is_none());
         assert_eq!(c.contents, snap(&[(TEXT_MIME, "dictated")]));
         assert!(!c.log.contains(&"list".to_string()));
         assert_eq!(c.restored, None);
+    }
+
+    #[tokio::test]
+    async fn a_type_that_cannot_be_read_leaves_the_clipboard_untouched_and_falls_through() {
+        let original = snap(&[("image/png", "\u{89}PNG"), (TEXT_MIME, "old")]);
+        let mut c = FakeClipboard {
+            contents: original.clone(),
+            unreadable: Some("image/png"),
+            ..Default::default()
+        };
+        let err = paste(&mut c, "dictated", false, true, DELAY).await.unwrap_err();
+        assert!(matches!(err, WriteError::Unavailable(ref m) if m.contains("image/png")));
+        assert_eq!(c.log, vec!["list"]);
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_overruns_its_deadline_is_abandoned() {
+        let mut c = FakeClipboard {
+            contents: snap(&[("image/png", "x"), (TEXT_MIME, "old")]),
+            hangs: Some("image/png"),
+            ..Default::default()
+        };
+        let limits = SnapshotLimits { deadline: Duration::from_millis(20), max_bytes: 1024 };
+        let err = take_snapshot(&mut c, limits).await.unwrap_err();
+        assert!(err.to_string().contains("longer than 20 ms"));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_over_the_size_cap_is_refused() {
+        let mut c = FakeClipboard {
+            contents: snap(&[("text/html", "<b>12345</b>"), (TEXT_MIME, "12345")]),
+            ..Default::default()
+        };
+        let limits = SnapshotLimits { deadline: Duration::from_secs(1), max_bytes: 16 };
+        let err = take_snapshot(&mut c, limits).await.unwrap_err();
+        assert!(err.to_string().contains("over the 16 byte snapshot cap"));
+        let limits = SnapshotLimits { deadline: Duration::from_secs(1), max_bytes: 17 };
+        assert_eq!(take_snapshot(&mut c, limits).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -463,7 +653,7 @@ mod tests {
         async fn list_types(&mut self) -> Result<Option<Vec<String>>> {
             self.inner.list_types().await
         }
-        async fn read(&mut self, mime: &str) -> Result<Vec<u8>> {
+        async fn read(&self, mime: &str) -> Result<Vec<u8>> {
             self.inner.read(mime).await
         }
         async fn set(&mut self, mime: Option<&str>, data: &[u8]) -> Result<()> {
@@ -493,6 +683,11 @@ mod tests {
         out
     }
 
+    async fn paste_now(c: &mut NoKeystroke, text: &str, terminal: bool) {
+        let pending = paste(c, text, terminal, true, Duration::from_millis(200)).await.unwrap();
+        pending.unwrap().run(c).await;
+    }
+
     #[tokio::test]
     #[ignore = "needs a nested headless compositor, see super::nested"]
     async fn a_real_multi_type_clipboard_survives_a_paste_in_a_nested_compositor() {
@@ -507,13 +702,13 @@ mod tests {
         c.restore(original.clone()).await.unwrap();
         assert_eq!(current(&mut c).await, original);
 
-        paste(&mut c, "dictated words", false, true, Duration::from_millis(200)).await.unwrap();
+        paste_now(&mut c, "dictated words", false).await;
         assert_eq!(c.pastes, vec![false]);
         assert_eq!(current(&mut c).await, original);
 
         c.clear().await.unwrap();
         assert_eq!(c.list_types().await.unwrap(), None);
-        paste(&mut c, "dictated again", true, true, Duration::from_millis(200)).await.unwrap();
+        paste_now(&mut c, "dictated again", true).await;
         assert_eq!(c.pastes, vec![false, true]);
         assert_eq!(c.list_types().await.unwrap(), None);
     }
