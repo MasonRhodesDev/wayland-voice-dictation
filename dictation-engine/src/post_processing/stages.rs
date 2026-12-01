@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use tracing::{debug, warn};
 
-use dictation_config::LlmCorrectionConfig;
+use dictation_config::{LlmBackendConfig, LlmCorrectionConfig, LlmFormatConfig};
 
 use super::{
-    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionProcessor, Pipeline,
-    PunctuationProcessor, WordSubstitutionProcessor,
+    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionProcessor,
+    LlmFormatProcessor, Pipeline, PunctuationProcessor, WordSubstitutionProcessor,
 };
 use crate::user_dictionary::UserDictionary;
+use crate::window_detect::AppCategory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -18,15 +19,17 @@ pub enum Stage {
     FuzzyVocab,
     Grammar,
     LlmCorrection,
+    LlmFormat,
 }
 
-const ORDER: [Stage; 6] = [
+const ORDER: [Stage; 7] = [
     Stage::Acronyms,
     Stage::Punctuation,
     Stage::WordSubstitution,
     Stage::FuzzyVocab,
     Stage::Grammar,
     Stage::LlmCorrection,
+    Stage::LlmFormat,
 ];
 
 pub const LOCAL_MODEL_STAGES: &[Stage] = &[
@@ -46,6 +49,7 @@ impl Stage {
             Stage::FuzzyVocab => "fuzzy_vocab",
             Stage::Grammar => "grammar",
             Stage::LlmCorrection => "llm_correction",
+            Stage::LlmFormat => "llm_format",
         }
     }
 
@@ -54,7 +58,7 @@ impl Stage {
     }
 
     pub fn runs_in_preview(self) -> bool {
-        !matches!(self, Stage::Grammar | Stage::LlmCorrection)
+        !matches!(self, Stage::Grammar | Stage::LlmCorrection | Stage::LlmFormat)
     }
 }
 
@@ -65,6 +69,7 @@ pub struct StageSwitches {
     pub word_substitution: bool,
     pub fuzzy_vocab: bool,
     pub grammar: bool,
+    pub llm_format: bool,
 }
 
 impl Default for StageSwitches {
@@ -75,6 +80,7 @@ impl Default for StageSwitches {
             word_substitution: true,
             fuzzy_vocab: true,
             grammar: true,
+            llm_format: false,
         }
     }
 }
@@ -88,6 +94,7 @@ impl StageSwitches {
             Stage::FuzzyVocab => self.fuzzy_vocab,
             Stage::Grammar => self.grammar,
             Stage::LlmCorrection => true,
+            Stage::LlmFormat => self.llm_format,
         }
     }
 }
@@ -120,7 +127,10 @@ pub fn resolve_stages(
     config_override: Option<&str>,
     switches: StageSwitches,
 ) -> Vec<Stage> {
-    let chosen = parse_stage_list(config_override).unwrap_or_else(|| declared.to_vec());
+    let mut chosen = parse_stage_list(config_override).unwrap_or_else(|| declared.to_vec());
+    if switches.llm_format {
+        chosen.push(Stage::LlmFormat);
+    }
     ORDER.iter().copied().filter(|s| chosen.contains(s) && switches.allows(*s)).collect()
 }
 
@@ -137,6 +147,9 @@ pub struct StageContext {
     pub user_dict: Option<Arc<UserDictionary>>,
     pub word_sub: Option<WordSubstitutionProcessor>,
     pub llm: Option<LlmCorrectionConfig>,
+    pub llm_backend: Option<LlmBackendConfig>,
+    pub llm_format: Option<LlmFormatConfig>,
+    pub category: AppCategory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +187,20 @@ impl Pipeline {
                     _ => warn!(
                         "pipeline: llm_correction listed but [llm_correction] model is not set; skipping"
                     ),
+                },
+                Stage::LlmFormat => match (&ctx.llm_backend, &ctx.llm_format) {
+                    (Some(backend), Some(cfg)) if backend.is_configured() => {
+                        pipeline.add_processor(Box::new(LlmFormatProcessor::new(
+                            backend.clone(),
+                            cfg.clone(),
+                            ctx.category,
+                            ctx.user_dict.clone(),
+                        )))
+                    }
+                    (Some(_), Some(_)) => warn!(
+                        "pipeline: llm_format enabled but [llm_backend] url is not set; skipping"
+                    ),
+                    _ => debug!("pipeline: llm_format listed but no backend in this context"),
                 },
             }
         }
@@ -229,6 +256,83 @@ mod tests {
     fn unknown_names_are_skipped() {
         let got = resolve_stages(&[], Some("grammar,bogus"), StageSwitches::default());
         assert_eq!(got, vec![Stage::Grammar]);
+    }
+
+    #[test]
+    fn llm_format_follows_its_switch_only() {
+        let on = StageSwitches { llm_format: true, ..StageSwitches::default() };
+        assert!(!resolve_stages(LOCAL_MODEL_STAGES, None, StageSwitches::default())
+            .contains(&Stage::LlmFormat));
+        assert!(resolve_stages(&[], Some("llm_format"), StageSwitches::default()).is_empty());
+        let local = resolve_stages(LOCAL_MODEL_STAGES, None, on);
+        assert_eq!(local.last(), Some(&Stage::LlmFormat));
+        assert_eq!(local.len(), LOCAL_MODEL_STAGES.len() + 1);
+        assert_eq!(resolve_stages(&[], None, on), vec![Stage::LlmFormat]);
+        assert_eq!(resolve_stages(&[], Some("none"), on), vec![Stage::LlmFormat]);
+        assert_eq!(
+            resolve_stages(&[], Some("llm_format, llm_correction"), on),
+            vec![Stage::LlmCorrection, Stage::LlmFormat]
+        );
+    }
+
+    fn format_ctx(url: &str) -> StageContext {
+        StageContext {
+            llm_backend: Some(LlmBackendConfig { url: url.into(), ..LlmBackendConfig::default() }),
+            llm_format: Some(LlmFormatConfig { enabled: true, ..LlmFormatConfig::default() }),
+            ..StageContext::default()
+        }
+    }
+
+    #[test]
+    fn llm_format_needs_a_backend_and_never_runs_in_preview() {
+        let stages = [Stage::LlmFormat];
+        assert!(Pipeline::from_stages(&stages, &StageContext::default(), PipelinePass::Final)
+            .is_empty());
+        assert!(Pipeline::from_stages(&stages, &format_ctx(""), PipelinePass::Final).is_empty());
+        let ctx = format_ctx("http://127.0.0.1:1");
+        assert_eq!(Pipeline::from_stages(&stages, &ctx, PipelinePass::Final).len(), 1);
+        assert!(Pipeline::from_stages(&stages, &ctx, PipelinePass::Preview).is_empty());
+    }
+
+    #[test]
+    fn disabled_llm_format_sends_nothing_even_when_listed() {
+        let server = crate::post_processing::llm_client::mock::serve_reply("Changed.");
+        let stages = resolve_stages(
+            LOCAL_MODEL_STAGES,
+            Some("acronyms, llm_format"),
+            StageSwitches::default(),
+        );
+        assert_eq!(stages, vec![Stage::Acronyms]);
+        let pipeline =
+            Pipeline::from_stages(&stages, &format_ctx(&server.url), PipelinePass::Final);
+        assert_eq!(pipeline.process("hello there").unwrap(), "hello there");
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
+    fn failed_llm_format_leaves_the_rule_output_unchanged() {
+        let switches = StageSwitches { grammar: false, ..StageSwitches::default() };
+        let input = "um the a p i is down";
+        let rules = Pipeline::from_stages(
+            &resolve_stages(LOCAL_MODEL_STAGES, None, switches),
+            &StageContext::default(),
+            PipelinePass::Final,
+        )
+        .process(input)
+        .unwrap();
+
+        let on = StageSwitches { llm_format: true, ..switches };
+        let stages = resolve_stages(LOCAL_MODEL_STAGES, None, on);
+        let server = crate::post_processing::llm_client::mock::serve(
+            500,
+            "{}".into(),
+            std::time::Duration::ZERO,
+        );
+        let out = Pipeline::from_stages(&stages, &format_ctx(&server.url), PipelinePass::Final)
+            .process(input)
+            .unwrap();
+        assert_eq!(out, rules);
+        assert_eq!(server.request_count(), 1);
     }
 
     #[test]

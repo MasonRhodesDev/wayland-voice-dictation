@@ -7,7 +7,7 @@ Voice dictation for Linux Wayland desktops and macOS. Press a key to start recor
 - **Local by default.** The default engine and every default text stage run on your machine. The OpenAI engines and the LLM correction stage are opt-in (see [Privacy](#privacy)).
 - **NVIDIA Parakeet TDT 0.6b v3** through ONNX Runtime, with a live preview while you speak. Parakeet CTC models are also supported.
 - **Opt-in OpenAI engines.** `openai:<model>` sends audio to OpenAI with your `OPENAI_API_KEY`. The realtime model streams a live preview.
-- **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and an optional LLM correction pass.
+- **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and optional LLM passes: correction through Amazon Bedrock, or formatting through a model on your own machine.
 - **Per-app behaviour.** Text typed into terminals is escaped so the shell does not expand it, and the original window is refocused before typing.
 - **Correction learning.** After typing, the daemon watches for edits you make to the text. A fix you repeat becomes a word substitution.
 - **Overlay and tray.** A transparent overlay shows the recording state and the live text. A tray or menu bar icon offers device selection and daemon controls.
@@ -26,6 +26,7 @@ flowchart TD
         asr -.->|"opt-in"| openai["OpenAI engine: audio sent to OpenAI"]
         asr --> post["Stages: acronyms, punctuation, word substitution, fuzzy vocab, Harper grammar"]
         post -.->|"opt-in"| llm["LLM correction: final text sent to Amazon Bedrock"]
+        post -.->|"opt-in"| fmt["LLM formatting: final text sent to a local model"]
         post --> san["Per-app sanitisation"]
         san --> inject["Refocus the window, type the text"]
         inject --> learn["Correction learning"]
@@ -37,7 +38,7 @@ flowchart TD
     svc["systemd user unit or LaunchAgent"] -->|"starts and restarts"| engine
 
     classDef optional stroke-dasharray: 5 5
-    class openai,llm optional
+    class openai,llm,fmt optional
 ```
 
 ## Privacy
@@ -45,6 +46,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
+- **Opt-in local LLM formatting:** `[llm_format] enabled = true` sends the final text to the server in `[llm_backend]`, which defaults to `http://127.0.0.1:8080` on your own machine.
 - **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
 
 ## Requirements
@@ -286,7 +288,7 @@ enable_accessibility_bridge = true
 correction_backend_wezterm = true
 ```
 
-The other sections are `[pipeline]`, `[openai]` and `[llm_correction]`, described below. `config-schema.json` in this repository describes every key.
+The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[llm_backend]` and `[llm_format]`, described below. `config-schema.json` in this repository describes every key.
 
 ### Models
 
@@ -344,6 +346,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.voicedictation.daemo
 | `fuzzy_vocab` | Snaps near misses onto words in your user dictionary |
 | `grammar` | Applies Harper grammar fixes. It never respells a word, so real words missing from its dictionary are kept. |
 | `llm_correction` | Rewrites the final text with an LLM (opt-in, see below) |
+| `llm_format` | Removes fillers and fixes punctuation with a local LLM (opt-in, see below) |
 
 Each engine declares the stages it needs. Parakeet declares the first five. The OpenAI engines declare none, because their output is already punctuated and they get your vocabulary as keyword hints.
 
@@ -355,7 +358,7 @@ parakeet = "acronyms,punctuation,word_substitution,fuzzy_vocab"
 openai = "default"
 ```
 
-`grammar` and `llm_correction` run on the final text only, never on the live preview. After the stages, the text is sanitised for the target app (see [Per-app behaviour](#per-app-behaviour)).
+`grammar`, `llm_correction` and `llm_format` run on the final text only, never on the live preview. After the stages, the text is sanitised for the target app (see [Per-app behaviour](#per-app-behaviour)).
 
 To compare engines or stage lists on one recording, convert it to 16 kHz mono and run:
 
@@ -376,6 +379,25 @@ timeout_ms = 3000
 ```
 
 An empty `model` turns the stage off. On a timeout, an expired credential, or a reply that is not an edit of the input, the stage keeps the original text and logs a warning.
+
+### Local LLM formatting
+
+The `llm_format` stage runs after the other stages. It sends the text to an OpenAI-compatible chat server, such as a llama.cpp server or Ollama, which removes fillers ("um", "you know"), false starts and repeated words, and fixes punctuation and casing. It is off by default:
+
+```toml
+[llm_backend]
+url = "http://127.0.0.1:8080"           # /v1/chat/completions is appended
+model = ""                              # Ollama needs a model name; llama.cpp ignores it
+api_key_env = ""                        # name of a variable holding a bearer token; empty sends none
+
+[llm_format]
+enabled = false                         # true adds the stage for every engine
+timeout_ms = 1500
+max_dropped_words = 1                   # words a reply may delete besides fillers and repeats
+skip_categories = "terminal"            # app categories that never go through the model
+```
+
+`enabled` alone decides whether the stage runs. When it is false, listing `llm_format` in `[pipeline]` does nothing. The text is typed unformatted when the server does not answer within `timeout_ms`, returns an error, or replies with anything other than a light edit: an added word, more deleted words than fillers, repeats and `max_dropped_words`, or a changed user-dictionary word. Each fallback logs a warning.
 
 ### Per-app behaviour
 

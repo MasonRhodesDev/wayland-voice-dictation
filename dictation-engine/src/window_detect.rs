@@ -18,6 +18,16 @@ impl AppCategory {
             _ => AppCategory::General,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AppCategory::Terminal => "terminal",
+            AppCategory::Browser => "browser",
+            AppCategory::Editor => "editor",
+            AppCategory::Chat => "chat",
+            AppCategory::General => "general",
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -38,5 +48,14 @@ mod tests {
         assert_eq!(AppCategory::from_str("editor"), AppCategory::Editor);
         assert_eq!(AppCategory::from_str("chat"), AppCategory::Chat);
         assert_eq!(AppCategory::from_str("anything"), AppCategory::General);
+        for category in [
+            AppCategory::Terminal,
+            AppCategory::Browser,
+            AppCategory::Editor,
+            AppCategory::Chat,
+            AppCategory::General,
+        ] {
+            assert_eq!(AppCategory::from_str(category.name()), category);
+        }
     }
 }
