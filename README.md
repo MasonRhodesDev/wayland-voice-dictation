@@ -87,8 +87,10 @@ Server = https://masonrhodesdev.github.io/arch-repo/$arch
 pacman fills in `$arch`, so the same stanza works on x86_64 and aarch64. Then install:
 
 ```bash
-sudo pacman -Sy wayland-voice-dictation
+sudo pacman -Sy wayland-voice-dictation onnxruntime
 ```
+
+The daemon loads ONNX Runtime at runtime and the package does not pull it in yet, so install `onnxruntime` (or `onnxruntime-cuda`) alongside it.
 
 ### Fedora
 
@@ -133,10 +135,10 @@ ExecStart=%h/.local/bin/voice-dictation daemon
 git clone https://github.com/MasonRhodesDev/wayland-voice-dictation
 cd wayland-voice-dictation
 ORT_DYLIB_PATH="$(brew --prefix onnxruntime)/lib/libonnxruntime.dylib" make install
-voice-dictation download-model
+~/.local/bin/voice-dictation download-model
 ```
 
-`make install` refuses to run without `ORT_DYLIB_PATH`, because the daemon needs it at runtime. It installs the binary to `~/.local/bin/voice-dictation` and loads a LaunchAgent, `~/Library/LaunchAgents/com.voicedictation.daemon.plist`, with `ORT_DYLIB_PATH` written into it. The LaunchAgent starts the daemon at login, restarts it after a crash or after **Restart Daemon** in the menu bar, and leaves it stopped after **Quit**. The daemon logs to `~/Library/Logs/voice-dictation.log`. Make sure `~/.local/bin` is on your `PATH`.
+Add `~/.local/bin` to your `PATH` so the plain `voice-dictation` command works afterwards. `make install` refuses to run without `ORT_DYLIB_PATH`, because the daemon needs it at runtime. It installs the binary to `~/.local/bin/voice-dictation` and loads a LaunchAgent, `~/Library/LaunchAgents/com.voicedictation.daemon.plist`, with `ORT_DYLIB_PATH` written into it. The LaunchAgent starts the daemon at login, restarts it after a crash or after **Restart Daemon** in the menu bar, and leaves it stopped after **Quit**. The daemon logs to `~/Library/Logs/voice-dictation.log`.
 
 #### Permissions
 
@@ -219,7 +221,7 @@ Press `Super+V` to start recording and again to type the transcription. On other
 | `config` | Open the configuration editor in the terminal |
 | `diagnose` | Show audio devices, model files, debug recording settings, and which binaries the client and daemon run |
 | `download-model` | Download the Parakeet TDT model |
-| `list-models` | List the model specs the config accepts |
+| `list-models` | List the common model specs (`parakeet:ctc-*` specs are accepted too but not listed) |
 | `list-preview-models`, `list-final-models` | The same list, kept for older scripts |
 | `list-audio-devices` | List audio input devices |
 | `transcribe-file WAV` | Run a 16 kHz mono WAV through an engine and its stages (`--model`, `--stages`, `--paced`) |
@@ -288,7 +290,7 @@ Set `model` in `[daemon]`:
 | `openai:gpt-live-transcribe` | OpenAI realtime WebSocket | Yes | `OPENAI_API_KEY` |
 | `openai:gpt-transcribe`, `openai:whisper-1`, or another OpenAI model | OpenAI, one upload when you confirm | No | `OPENAI_API_KEY` |
 
-Model directories are under `~/.config/voice-dictation/models/`. A CTC directory needs an `.onnx` model and `tokenizer.json`. `ctc-direct` boosts the words listed one per line in `~/.local/share/voice-dictation/hotwords.txt`.
+Model directories are under `~/.config/voice-dictation/models/`. A CTC directory needs `tokenizer.json` and an `.onnx` model; `parakeet:ctc-direct` loads only a file named exactly `model.onnx`, although `status` accepts any `.onnx` file there. `ctc-direct` boosts the words listed one per line in `~/.local/share/voice-dictation/hotwords.txt`.
 
 An `openai:` model whose name starts with `gpt-live-transcribe` or contains `realtime` uses the realtime engine, and any other name uses the batch engine. If the realtime stream fails, the recorded audio is transcribed once with `gpt-transcribe`, so the dictation is not lost.
 
