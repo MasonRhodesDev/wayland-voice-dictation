@@ -86,6 +86,49 @@
           "ui_widget": "toggle"
         },
         {
+          "id": "enable_context_biasing",
+          "label": "Context Biasing",
+          "description": "At recording start, read a little text from the window dictation will type into and bias that one recording toward distinctive words found there: identifiers such as hotword_trie and words outside the English dictionary. The CTC Direct engine boosts them in beam search and the fuzzy_vocab stage restores their on-screen spelling. Reading happens in the background after capture starts. The words stay in memory for that recording only and are never saved. Nothing is sent anywhere unless the OpenAI 'Context Keywords' switch is also on. Off by default.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "context_focused_field",
+          "label": "Context: Focused Field",
+          "description": "With context biasing on, read up to 2000 characters around the cursor of the focused text field over AT-SPI (Linux). Password fields are skipped. Needs the accessibility bridge for GTK apps.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "context_terminal_pane",
+          "label": "Context: Terminal Pane",
+          "description": "With context biasing on, read the visible text of the active wezterm pane when wezterm is the focused window.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "context_window_title",
+          "label": "Context: Window Title",
+          "description": "With context biasing on, read the focused window title.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "context_max_words",
+          "label": "Context: Max Words",
+          "description": "Most distinctive words kept from the context for one recording. The focused field ranks above the terminal pane, which ranks above the window title.",
+          "type": "number",
+          "default": 40,
+          "min": 0,
+          "max": 100,
+          "step": 5,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "vad_enabled",
           "label": "Silero VAD",
           "description": "Detect speech with the Silero neural VAD (the model is downloaded on first start and needs the ONNX Runtime). When off or unavailable, the silence threshold below is used instead.",
@@ -265,6 +308,14 @@
           "description": "Send user-dictionary words (3+ characters) as keyword hints to gpt-transcribe and gpt-live-transcribe.",
           "type": "boolean",
           "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "keywords_from_context",
+          "label": "Context Keywords",
+          "description": "Only with context biasing on. Also send this recording's context words to OpenAI as keyword hints: at most the 'Context: Max Words' filtered tokens (identifiers and rare words, such as hyprctl or fetch_user_data), never the raw window title, pane or field text. They go with batch transcription requests to gpt-transcribe models, including the realtime engine's batch fallback; the realtime websocket session never receives them. Off by default, so on-screen words never leave the machine.",
+          "type": "boolean",
+          "default": false,
           "ui_widget": "toggle"
         },
         {

@@ -5,6 +5,7 @@ use tracing::debug;
 pub struct FocusTarget {
     address: String,
     class: String,
+    title: String,
     pid: Option<u32>,
 }
 
@@ -33,10 +34,11 @@ impl FocusTarget {
 
         let address = value["address"].as_str()?.to_string();
         let class = value["class"].as_str()?.to_string();
+        let title = value["title"].as_str().unwrap_or_default().to_string();
         let pid =
             value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|&pid| pid != 0);
 
-        Some(Self { address, class, pid })
+        Some(Self { address, class, title, pid })
     }
 
     pub async fn refocus(&self) -> Result<()> {
@@ -58,6 +60,10 @@ impl FocusTarget {
         &self.class
     }
 
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -75,6 +81,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(target.class(), "firefox");
+        assert_eq!(target.title(), "Mozilla Firefox");
         assert_eq!(target.pid(), Some(4242));
     }
 
@@ -86,6 +93,7 @@ mod tests {
             let target = FocusTarget::from_active_window(&json).unwrap();
 
             assert_eq!(target.class(), "steam");
+            assert_eq!(target.title(), "");
             assert_eq!(target.pid(), None);
         }
     }
