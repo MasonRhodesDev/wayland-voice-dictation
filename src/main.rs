@@ -34,6 +34,16 @@ enum Commands {
     Confirm,
     #[command(about = "Toggle recording (start if stopped, confirm if recording)")]
     Toggle,
+    #[command(
+        about = "Rewrite the selected text from a spoken instruction (run again to apply)",
+        long_about = "Command mode. Select text, run this, speak an instruction such as \"make this\n\
+                      more formal\", then run it again. The daemon reads the primary selection,\n\
+                      transcribes the instruction, sends both with a fixed system prompt to the\n\
+                      LLM backend named in [command_mode] of config.toml, and types the reply over\n\
+                      the selection. It stays off until [command_mode] backend is set, and nothing\n\
+                      is read or sent unless you run this command."
+    )]
+    Command,
     #[command(about = "Show current status")]
     Status,
     #[command(about = "Open configuration TUI")]
@@ -309,6 +319,18 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
         ControlReply::Toggled { .. } => println!("Confirming transcription"),
         ControlReply::Error(message) => return Err(message.into()),
         other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
+    }
+    Ok(())
+}
+
+fn command_mode() -> Result<(), Box<dyn std::error::Error>> {
+    match request(ControlRequest::Command)? {
+        ControlReply::Toggled { from: DaemonState::Idle } => {
+            println!("Recording the instruction. Run `voice-dictation command` again to apply it.")
+        }
+        ControlReply::Toggled { .. } => println!("Rewriting the selection"),
+        ControlReply::Error(message) => return Err(message.into()),
+        other => return Err(format!("Unexpected command reply: {:?}", other).into()),
     }
     Ok(())
 }
@@ -1061,6 +1083,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Toggle => {
             toggle_recording()?;
+        }
+        Commands::Command => {
+            command_mode()?;
         }
         Commands::Status => {
             show_status();

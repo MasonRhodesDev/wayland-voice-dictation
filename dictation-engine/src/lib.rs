@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 mod app_profile;
 pub mod audio_backend;
 mod chunking;
+pub mod command_mode;
 pub mod control;
 pub mod control_ipc;
 pub mod ctc_direct_engine;
@@ -790,6 +791,14 @@ async fn daemon() -> Result<()> {
             let spec = model_spec.clone();
             Arc::new(move || spec.unavailable_reason())
         },
+        command_mode: control::CommandModeHooks {
+            problem: {
+                let config = config.clone();
+                Arc::new(move || command_mode::problem(&config))
+            },
+            read_selection: Arc::new(|| Box::pin(platform::read_primary_selection())),
+            max_selection_chars: config.command_mode.max_selection_chars,
+        },
     })
     .await?;
 
@@ -824,6 +833,7 @@ async fn daemon() -> Result<()> {
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
+    let mut command_selection: Option<String> = None;
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -848,8 +858,20 @@ async fn daemon() -> Result<()> {
 
                 match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        DaemonCommand::StartRecording => {
-                            info!("Received StartRecording command");
+                        start
+                        @ (DaemonCommand::StartRecording | DaemonCommand::StartCommand(_)) => {
+                            command_selection = match start {
+                                DaemonCommand::StartCommand(selection) => Some(selection),
+                                _ => None,
+                            };
+                            info!(
+                                "Received {} command",
+                                if command_selection.is_some() {
+                                    "StartCommand"
+                                } else {
+                                    "StartRecording"
+                                }
+                            );
 
                             {
                                 let mut rx = audio_rx_shared.lock().await;
@@ -1272,7 +1294,31 @@ async fn daemon() -> Result<()> {
                 let audio_buffer_len = session_engine.get_audio_buffer().len();
                 info!("Audio buffer contains {} samples", audio_buffer_len);
 
-                if audio_buffer_len > 0 {
+                if let (true, Some(selection)) = (audio_buffer_len > 0, command_selection.take()) {
+                    let mut final_rx = session_engine.subscribe();
+                    session_engine.finish();
+                    let instruction = recv_final_transcript(&mut final_rx).await;
+                    let profile = match &focus_target {
+                        Some(target) => app_profile::AppProfile::from_window_class(target.class()),
+                        None => app_profile::AppProfile::for_category(
+                            window_detect::AppCategory::General,
+                        ),
+                    };
+                    if let Err(e) = apply_command(
+                        &config,
+                        selection,
+                        instruction,
+                        focus_target.as_ref(),
+                        &profile,
+                        &gui_control_tx,
+                    )
+                    .await
+                    {
+                        error!("Command mode left the selection unchanged because {:#}", e);
+                    }
+                    let _ = gui_control_tx.send(GuiControl::SetClosing);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                } else if audio_buffer_len > 0 {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let preview_text = recv_final_transcript(&mut final_rx).await;
@@ -1409,6 +1455,52 @@ async fn daemon() -> Result<()> {
         info!("Exiting with code 64 so the service manager restarts the daemon");
         std::process::exit(64);
     }
+    Ok(())
+}
+
+async fn apply_command(
+    config: &Config,
+    selection: String,
+    instruction: String,
+    focus_target: Option<&platform::FocusTarget>,
+    profile: &app_profile::AppProfile,
+    gui_control_tx: &broadcast::Sender<GuiControl>,
+) -> Result<()> {
+    let instruction = instruction.trim().to_string();
+    if instruction.is_empty() {
+        anyhow::bail!("no instruction was heard");
+    }
+    let backend = command_mode::Backend::resolve(config).map_err(anyhow::Error::msg)?;
+    info!(
+        "Command mode: sending {} selected characters and a {} character instruction to {}",
+        selection.chars().count(),
+        instruction.chars().count(),
+        backend.describe()
+    );
+    let timeout = Duration::from_millis(config.command_mode.timeout_ms.max(1000));
+    let started = Instant::now();
+    let rewritten = tokio::task::spawn_blocking(move || {
+        command_mode::rewrite(&backend, &selection, &instruction, timeout)
+    })
+    .await??;
+    info!(
+        "Command mode: rewrite of {} characters arrived in {} ms",
+        rewritten.chars().count(),
+        started.elapsed().as_millis()
+    );
+
+    let sanitizer = SanitizationProcessor::new(profile.sanitization.clone(), profile.category);
+    let typed = command_mode::for_target(&sanitizer.process(&rewritten)?, profile.category);
+
+    if let Some(target) = focus_target {
+        target.refocus().await.ok();
+    }
+    let typing_tx = gui_control_tx.clone();
+    platform::type_text_with_progress(&typed, profile.word_delay_ms, move |done, total| {
+        let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+    })
+    .await?;
+    info!("Command mode: replaced the selection");
     Ok(())
 }
 

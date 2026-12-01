@@ -46,6 +46,10 @@ pub fn copy_to_clipboard(_text: &str) -> Result<bool> {
     Ok(false)
 }
 
+pub async fn read_primary_selection() -> Result<String> {
+    anyhow::bail!("command mode is not supported on macOS yet")
+}
+
 pub fn audio_hotplug_dir() -> Option<&'static Path> {
     None
 }
