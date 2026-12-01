@@ -11,6 +11,7 @@ license=('MIT' 'Apache-2.0')
 depends=('wtype' 'pipewire' 'alsa-lib' 'fontconfig' 'freetype2' 'libxkbcommon'
          'wayland' 'systemd')
 makedepends=('rust' 'cargo' 'pkg-config' 'clang')
+checkdepends=('ttf-dejavu')
 optdepends=('playerctl: auto-pause media during recording')
 provides=('voice-dictation')
 conflicts=('voice-dictation')
