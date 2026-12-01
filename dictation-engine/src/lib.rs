@@ -1259,8 +1259,8 @@ async fn daemon() -> Result<()> {
                         SanitizationProcessor::new(profile.sanitization.clone(), profile.category);
                     let sanitized_result = sanitizer.process(&processed_result)?;
 
-                    let copied =
-                        platform::copy_to_clipboard(&sanitized_result).unwrap_or_else(|e| {
+                    let copied = config.daemon.keep_result_in_clipboard
+                        && platform::copy_to_clipboard(&sanitized_result).unwrap_or_else(|e| {
                             warn!("{:#}", e);
                             false
                         });
@@ -1286,24 +1286,37 @@ async fn daemon() -> Result<()> {
                         );
                     }
                     info!(
-                        "Typing final text ({:?} mode, delay={}ms)...",
+                        "Writing final text ({:?} mode, delay={}ms)...",
                         profile.category, profile.word_delay_ms
                     );
+                    let write_request = platform::WriteRequest {
+                        text: &sanitized_result,
+                        window_class: focus_target.as_ref().map(|t| t.class()),
+                        terminal: profile.category == window_detect::AppCategory::Terminal,
+                        word_delay_ms: profile.word_delay_ms,
+                        preferred_writer: &config.daemon.text_writer,
+                        ime_in_terminals: config.daemon.ime_in_terminals,
+                        keep_in_clipboard: copied,
+                        paste_restore_delay: Duration::from_millis(
+                            config.daemon.paste_restore_delay_ms,
+                        ),
+                    };
                     let typing_tx = gui_control_tx.clone();
                     let mut last_sent = 0usize;
-                    platform::type_text_with_progress(
-                        &sanitized_result,
-                        profile.word_delay_ms,
-                        move |done, total| {
-                            let step = (total / 50).max(1);
-                            if done == 0 || done == total || done - last_sent >= step {
-                                last_sent = done;
-                                let _ = typing_tx.send(GuiControl::SetTyping { done, total });
-                            }
-                        },
-                    )
+                    let writer = platform::write_text(&write_request, move |done, total| {
+                        let step = (total / 50).max(1);
+                        if done == 0 || done == total || done - last_sent >= step {
+                            last_sent = done;
+                            let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+                        }
+                    })
                     .await?;
-                    info!("Typed!");
+                    info!(
+                        "Text written via {} ({} chars, class={})",
+                        writer,
+                        sanitized_result.chars().count(),
+                        write_request.window_class.unwrap_or("?")
+                    );
 
                     corrections.record_injection(
                         &sanitized_result,

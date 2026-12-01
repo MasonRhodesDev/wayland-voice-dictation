@@ -4,6 +4,7 @@ pub(super) mod correction;
 mod focus;
 mod ime_probe;
 mod keyboard;
+mod text_writer;
 #[cfg(feature = "tray")]
 mod tray;
 
@@ -24,6 +25,7 @@ pub use control::{daemon_exe, daemon_running, send_request, serve_control, Contr
 pub use focus::FocusTarget;
 pub use ime_probe::run as run_ime_probe;
 pub use keyboard::type_text_with_progress;
+pub use text_writer::{text_writer_report, write_text};
 #[cfg(feature = "tray")]
 pub use tray::spawn_tray;
 
@@ -132,6 +134,11 @@ pub fn check_runtime_dependencies(require_injector: bool, require_display: bool)
         } else {
             missing.push("Wayland compositor - no display server detected");
         }
+    }
+
+    if !check_command_available("wl-copy") || !check_command_available("wl-paste") {
+        warnings
+            .push("wl-clipboard (wl-copy, wl-paste) - the clipboard paste writer is unavailable");
     }
 
     if !check_command_available("pactl") && !check_command_available("pw-cli") {

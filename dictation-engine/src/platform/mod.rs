@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -38,9 +39,9 @@ pub use imp::{
     audio_hotplug_dir, check_runtime_dependencies, copy_to_clipboard, daemon_exe, daemon_running,
     missing_permissions, notify_ready, notify_watchdog, pause_media_if_playing,
     request_permissions, resume_media, run_daemon, run_ime_probe, send_request, serve_control,
-    spawn_overlay, spawn_tray, type_text_with_progress, wezterm_install, ControlServer,
-    FocusTarget, PausedMedia, SERVICE_RESTART_HINT, SERVICE_START_HINT, SERVICE_STATUS_HINT,
-    TERMINAL_WORD_DELAY_MS,
+    spawn_overlay, spawn_tray, text_writer_report, type_text_with_progress, wezterm_install,
+    write_text, ControlServer, FocusTarget, PausedMedia, SERVICE_RESTART_HINT, SERVICE_START_HINT,
+    SERVICE_STATUS_HINT, TERMINAL_WORD_DELAY_MS,
 };
 #[cfg(not(feature = "correction"))]
 pub use no_correction::CorrectionLearning;
@@ -79,4 +80,16 @@ pub struct ImeProbeOptions {
     pub json: bool,
     pub commit_text: Option<String>,
     pub commit_class: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriteRequest<'a> {
+    pub text: &'a str,
+    pub window_class: Option<&'a str>,
+    pub terminal: bool,
+    pub word_delay_ms: u64,
+    pub preferred_writer: &'a str,
+    pub ime_in_terminals: bool,
+    pub keep_in_clipboard: bool,
+    pub paste_restore_delay: Duration,
 }

@@ -974,6 +974,14 @@ fn diagnose() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Current recordings: {} (use 'voice-dictation debug list' to view)", count);
     }
 
+    let writers = platform::text_writer_report();
+    if !writers.is_empty() {
+        println!("\nText writers (tried in order, see text_writer in config):");
+        for line in writers {
+            println!("  {}", line);
+        }
+    }
+
     check_binary_consistency();
 
     Ok(())

@@ -53,6 +53,7 @@ sd-notify = "0.5"
 xdg-paths = "0.2.0"
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 pipewire = { version = "0.10", optional = true }
 ksni = { git = "https://github.com/iovxw/ksni.git", rev = "4d2320c", optional = true }
 

@@ -27,7 +27,7 @@ flowchart TD
         cap["PipeWire / ALSA capture"] --> vad["Silero VAD"]
         vad --> asr["Parakeet TDT — ONNX Runtime, fully local"]
         asr --> post["Post-processing: Harper grammar, user dictionary, hotword substitution"]
-        post --> inject["wtype injection into focused window"]
+        post --> inject["Text writer: input-method commit, clipboard paste, or wtype"]
     end
 
     engine -->|"live transcription over unix socket"| hud["Slint layer-shell overlay HUD"]
@@ -42,7 +42,7 @@ flowchart TD
 - PipeWire or ALSA audio
 - ~2.5 GB disk space for the Parakeet model
 
-Optional: `playerctl` for media pause/resume.
+Optional: `playerctl` for media pause/resume, and `wl-clipboard` for the clipboard paste writer.
 
 ## Installation
 
@@ -221,6 +221,18 @@ grammar_check = true
 ```
 
 Run `voice-dictation diagnose` to inspect the current configuration and model status.
+
+### Text writers
+
+On Linux the daemon tries three ways to put the final text into the focused window, in order:
+
+1. **Input method** (`zwp_input_method_v2`): one atomic `commit_string`, and the clipboard is not touched. Works in GTK apps and in Chromium or Electron started with `--enable-wayland-ime`. It is skipped when another input method (fcitx5, ibus) holds the slot, when the compositor lacks the protocol, or when the focused window activates no text input within 300 ms (XWayland apps, Electron without the flag).
+2. **Clipboard paste**: saves every type on the clipboard, copies the text, sends Ctrl+V (Ctrl+Shift+V in terminals), then puts the saved clipboard back after `paste_restore_delay_ms`. A copy you make during that delay is kept. Needs `wl-clipboard`; without `wlr-data-control` only the most useful single type is put back.
+3. **wtype**: types the text.
+
+Terminals (kitty, foot, wezterm and others) skip the first two and are typed into with wtype as before. Set `ime_in_terminals = true` in `[daemon]` to give them the full chain.
+
+`text_writer = "paste"` or `"wtype"` in `[daemon]` starts the chain lower down. Dictation no longer overwrites your clipboard; set `keep_result_in_clipboard = true` to keep a copy of each result there. `voice-dictation diagnose` shows which writers are usable and which one the last dictation used. macOS always types with keyboard events.
 
 ### Engines
 
