@@ -707,7 +707,7 @@ mod idle_tests {
     }
 
     #[test]
-    fn every_shipped_ui_defaults_to_todays_dark_colors_and_has_no_other_literal_colors() {
+    fn every_shipped_ui_defaults_to_todays_dark_colors() {
         for (ui_file, source) in SHIPPED_UIS {
             assert!(
                 source.contains("in property <string> color-scheme: \"dark\";"),
@@ -717,6 +717,12 @@ mod idle_tests {
                 source.contains("in property <color> accent-color: transparent;"),
                 "{ui_file} must start without an accent"
             );
+        }
+    }
+
+    #[test]
+    fn coarse_guard_shipped_uis_spell_no_white_black_or_hex_outside_the_theme_pair() {
+        for (ui_file, source) in SHIPPED_UIS {
             let literal_colors: Vec<&str> = source
                 .lines()
                 .filter(|line| {
@@ -725,7 +731,12 @@ mod idle_tests {
                         || (line.contains('#') && !line.contains("light-scheme ? #"))
                 })
                 .collect();
-            assert!(literal_colors.is_empty(), "{ui_file} hardcodes {literal_colors:?}");
+            assert!(
+                literal_colors.is_empty(),
+                "{ui_file} seems to hardcode {literal_colors:?}. This text scan is a coarse guard \
+                 that only sees white, black and hex outside `light-scheme ? #`, so it misses \
+                 named colors, rgb() and Colors.*, and the theme render tests are the real check"
+            );
         }
     }
 

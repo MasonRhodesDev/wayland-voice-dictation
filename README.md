@@ -105,6 +105,8 @@ Both packages install the binary to `/usr/bin/voice-dictation`, the systemd user
 
 Build dependencies: Rust, `pkg-config`, `clang`, and the development files for ONNX Runtime, PipeWire, ALSA, fontconfig, freetype, libxkbcommon and Wayland. `scripts/check-deps.sh` reports what is missing.
 
+`cargo test` also needs at least one installed font, because the overlay render tests create a window and the font loader panics when fontconfig finds none. A minimal container or CI image needs one added, such as `ttf-dejavu` on Arch or `dejavu-sans-fonts` on Fedora, which are the packages the PKGBUILD and the RPM spec install for their checks.
+
 ```bash
 git clone https://github.com/MasonRhodesDev/wayland-voice-dictation
 cd wayland-voice-dictation
@@ -379,7 +381,7 @@ An empty `model` turns the stage off. On a timeout, an expired credential, or a 
 
 ### Overlay colors
 
-The overlay follows the desktop color scheme and accent color. On Linux it reads `color-scheme` and `accent-color` from the freedesktop settings portal (`org.freedesktop.appearance`) and updates when either changes. On macOS it reads the system appearance and accent color when the overlay appears. When the desktop reports no preference, the overlay keeps its dark surface and white marks.
+The overlay follows the desktop color scheme and accent color. On Linux it reads `color-scheme` and `accent-color` from the freedesktop settings portal (`org.freedesktop.appearance`) and updates when either changes. On macOS it reads the system appearance and accent color when the overlay appears. When the desktop reports no preference, the overlay keeps its dark surface and white marks. Some desktops report no preference for their light style instead of light. GNOME, for example, writes `default` for its standard style. Under `auto` those desktops keep the dark overlay, so set `color_scheme = "light"` to force the light surface.
 
 ```toml
 [appearance]
