@@ -100,7 +100,7 @@ pub async fn peer_pid(path: &Path) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::tests::context;
+    use crate::control::tests::{answer_retry, context};
     use crate::control::{DaemonCommand, DaemonState};
 
     #[tokio::test]
@@ -120,6 +120,23 @@ mod tests {
             ControlReply::Status { state: DaemonState::Recording, session_active: true }
         );
         assert_eq!(peer_pid(&path).await, Some(std::process::id() as i32));
+    }
+
+    #[tokio::test]
+    async fn retry_round_trips_over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (ctx, commands, _state) = context(Vec::new);
+        let daemon = answer_retry(commands, Ok("typed again".into()));
+        let _server = serve(&path, ctx).await.unwrap();
+
+        let retry =
+            ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()), back: 2 };
+        assert_eq!(
+            request(&path, retry).await.unwrap(),
+            ControlReply::Retried { text: "typed again".into() }
+        );
+        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into()), 2));
     }
 
     #[tokio::test]

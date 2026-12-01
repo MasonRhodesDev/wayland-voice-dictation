@@ -161,7 +161,7 @@ Pausing media uses AppleScript for Music and Spotify, so macOS may also ask for 
 
 #### Hotkey
 
-macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation confirm` on release.
+macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation confirm` on release. Bind `voice-dictation retry` to a second key to type the last dictation again (see [Retry](#retry)).
 
 ## Download the model
 
@@ -200,9 +200,10 @@ On Hyprland, add to `~/.config/hypr/hyprland.conf`:
 
 ```
 bind = SUPER, V, exec, voice-dictation toggle
+bind = SUPER SHIFT, V, exec, voice-dictation retry
 ```
 
-Press `Super+V` to start recording and again to type the transcription. On other compositors, bind `voice-dictation toggle` with the compositor's own keybind setting.
+Press `Super+V` to start recording and again to type the transcription. `Super+Shift+V` types the last dictation again into the window that has focus (see [Retry](#retry)). On other compositors, bind `voice-dictation toggle` and `voice-dictation retry` with the compositor's own keybind setting.
 
 `toggle` is one request to the daemon, which starts a recording when idle and confirms it when recording. Capture starts as soon as the request arrives. For push to talk, bind `voice-dictation start` to key press and `voice-dictation confirm` to key release.
 
@@ -218,6 +219,7 @@ Press `Super+V` to start recording and again to type the transcription. On other
 | `confirm` | Stop recording, transcribe and type the text |
 | `stop` | Cancel the recording without typing anything |
 | `status` | Show whether the daemon is running, its state, and the health of the overlay, engine and audio |
+| `retry` | Type the last dictation again into the focused window, run from a keybind (`--retranscribe`, `--model`, `--back N`) |
 | `config` | Open the configuration editor in the terminal |
 | `diagnose` | Show audio devices, model files, debug recording settings, and which binaries the client and daemon run |
 | `download-model` | Download the Parakeet TDT model |
@@ -238,6 +240,14 @@ Press `Super+V` to start recording and again to type the transcription. On other
 `dict` and `subst` edit `user_words.txt` and `substitutions.txt` in the data directory: `~/.local/share/voice-dictation/` on Linux and `~/Library/Application Support/voice-dictation/` on macOS. The running daemon reloads both files when they change.
 
 Debug recordings are saved to `/tmp/voice-dictation-debug` when the daemon runs with `VOICE_DICTATION_DEBUG_AUDIO=1`. `debug play` uses `paplay` or `aplay`, so it works on Linux only.
+
+### Retry
+
+If the text lands in the wrong window or the transcript is wrong, focus the right window and press the `voice-dictation retry` key from the [Keybind](#keybind) section or your macOS hotkey tool. It types the last dictation's text again. Run `retry` from a keybind, because the daemon types into whichever window has focus when the request arrives. Run from a shell, it types into that terminal.
+
+`retry --retranscribe` runs the dictation's audio through the engine again first, and `--model SPEC` picks another engine for that run, for example `openai:gpt-live-transcribe`. `--back N` picks an older dictation, where 1 is the last one and 2 the one before it.
+
+The daemon keeps the audio and text of the last `recent_utterances` dictations (default 5, and at most 10 minutes of audio in total) in memory only, so `--back` reaches that many. Nothing is written to disk, and the audio is gone when the daemon stops. With `recent_utterances = 0` under `[daemon]` no audio is kept, and a plain `retry` still types the last text.
 
 ## Configuration
 
