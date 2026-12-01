@@ -360,7 +360,7 @@ fn validate_and_prompt_models(_config_path: &PathBuf) -> Result<(), Box<dyn std:
 
 const CONFIG_SCHEMA: &str = include_str!("../config-schema.json");
 
-const UI_STYLE1_EXAMPLE: &str = include_str!("../slint-gui/ui/examples/style1-default.slint");
+const UI_STYLE1_EXAMPLE: &str = include_str!("../slint-gui/ui/dictation.slint");
 const UI_STYLE2_EXAMPLE: &str = include_str!("../slint-gui/ui/examples/style2-minimal.slint");
 const UI_EXAMPLES_README: &str = include_str!("../slint-gui/ui/examples/README.md");
 

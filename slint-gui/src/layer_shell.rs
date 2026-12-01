@@ -1,6 +1,7 @@
 use dictation_types::{GuiControl, GuiState, GuiStatus};
 use hypr_slint_runtime::WakeHandle;
 use layer_shika::prelude::*;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -8,9 +9,9 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info};
 
 use crate::{
-    apply_state, check_ui_contract, compile_ui, get_ui_config_dir, monitor, spawn_channel_listener,
-    spawn_ui_clock, spawn_ui_file_watcher, GuiResult, SharedState, Spinner, UiClock,
-    EXIT_CODE_RELOAD, REQUIRED_UI_PROPERTIES,
+    apply_state, load_overlay, monitor, spawn_channel_listener, spawn_ui_clock,
+    spawn_ui_file_watcher, user_ui_file, GuiResult, SharedState, Spinner, UiClock,
+    EXIT_CODE_RELOAD, OVERLAY_COMPONENT,
 };
 
 const EXIT_CODE_SURFACES_LOST: i32 = 1;
@@ -41,17 +42,6 @@ impl UiClock {
             .map(|deadline| deadline.saturating_duration_since(now));
         [topology, surfaces].into_iter().flatten().min()
     }
-}
-
-fn resolve_ui_path(name: &str) -> String {
-    if let Some(config_dir) = get_ui_config_dir() {
-        let config_path = config_dir.join(format!("{}.slint", name));
-        if config_path.exists() {
-            return config_path.to_string_lossy().to_string();
-        }
-    }
-
-    format!("ui/{}.slint", name)
 }
 
 pub fn run_integrated(
@@ -132,21 +122,11 @@ fn run_shell(
     clock: Arc<UiClock>,
     wake_receiver: &mut Option<layer_shika::calloop::channel::Channel<()>>,
 ) -> GuiResult<()> {
-    let ui_file = resolve_ui_path("dictation");
-    info!("Loading UI from: {}", ui_file);
+    let (compilation, _) = load_overlay(user_ui_file().as_deref())?;
 
-    match compile_ui(&ui_file, None, None)
-        .and_then(|definition| check_ui_contract(&ui_file, &definition))
-    {
-        Err(e) => error!("UI contract validation failed: {e}"),
-        Ok(()) => {
-            info!("UI contract OK ({} required properties present)", REQUIRED_UI_PROPERTIES.len())
-        }
-    }
-
-    info!("Creating Shell from UI file...");
-    let mut runtime = Shell::from_file(&ui_file)
-        .surface("Dictation")
+    info!("Creating Shell from the compiled UI...");
+    let mut runtime = Shell::from_compilation(Rc::new(compilation))
+        .surface(OVERLAY_COMPONENT)
         .width(380)
         .height(90)
         .anchor(AnchorEdges::empty().with_bottom())

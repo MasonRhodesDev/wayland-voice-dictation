@@ -1,9 +1,9 @@
 use dictation_types::{GuiControl, GuiState, GuiStatus};
 use hypr_slint_runtime::{IdleScheduler, WaitDecision, WakeHandle};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use slint_interpreter::{ComponentDefinition, ComponentInstance, Value};
+use slint_interpreter::{CompilationResult, ComponentDefinition, ComponentInstance, Value};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -337,15 +337,44 @@ const REQUIRED_UI_PROPERTIES: &[&str] = &[
     "closing-progress",
 ];
 
-fn compile_ui(
+const OVERLAY_COMPONENT: &str = "Dictation";
+
+const USER_UI_FILE: &str = "dictation.slint";
+
+const BUILT_IN_UI_NAME: &str = "built-in dictation.slint";
+
+const BUILT_IN_UI: &str = include_str!("../ui/dictation.slint");
+
+type CompiledOverlay = (CompilationResult, ComponentDefinition);
+
+fn user_ui_file() -> Option<PathBuf> {
+    get_ui_config_dir().map(|dir| dir.join(USER_UI_FILE))
+}
+
+fn load_overlay(user_ui: Option<&Path>) -> std::result::Result<CompiledOverlay, String> {
+    if let Some(path) = user_ui.filter(|path| path.exists()) {
+        let ui_file = path.to_string_lossy();
+        match compile_overlay(&ui_file, None) {
+            Ok(overlay) => {
+                info!("Loaded UI from: {ui_file}");
+                return Ok(overlay);
+            }
+            Err(e) => error!("{e}; using the built-in UI instead"),
+        }
+    }
+    let overlay = compile_overlay(BUILT_IN_UI_NAME, Some(BUILT_IN_UI.to_string()))?;
+    info!("Loaded the built-in UI");
+    Ok(overlay)
+}
+
+fn compile_overlay(
     ui_file: &str,
     source: Option<String>,
-    component: Option<&str>,
-) -> std::result::Result<ComponentDefinition, String> {
+) -> std::result::Result<CompiledOverlay, String> {
     let compiler = slint_interpreter::Compiler::default();
-    let result = tokio::runtime::Builder::new_current_thread()
+    let compilation = tokio::runtime::Builder::new_current_thread()
         .build()
-        .map_err(|e| format!("could not start UI validation runtime: {e}"))?
+        .map_err(|e| format!("could not start the UI compile runtime: {e}"))?
         .block_on(async {
             match source {
                 Some(source) => compiler.build_from_source(source, PathBuf::from(ui_file)).await,
@@ -353,7 +382,7 @@ fn compile_ui(
             }
         });
 
-    let errors: Vec<String> = result
+    let errors: Vec<String> = compilation
         .diagnostics()
         .filter(|d| d.level() == slint_interpreter::DiagnosticLevel::Error)
         .map(|d| d.to_string())
@@ -362,11 +391,11 @@ fn compile_ui(
         return Err(format!("UI '{ui_file}' failed to compile: {}", errors.join("; ")));
     }
 
-    match component {
-        Some(name) => result.component(name),
-        None => result.components().next(),
-    }
-    .ok_or_else(|| format!("UI '{ui_file}' defines no component"))
+    let definition = compilation
+        .component(OVERLAY_COMPONENT)
+        .ok_or_else(|| format!("UI '{ui_file}' defines no {OVERLAY_COMPONENT} component"))?;
+    check_ui_contract(ui_file, &definition)?;
+    Ok((compilation, definition))
 }
 
 fn check_ui_contract(
@@ -383,7 +412,7 @@ fn check_ui_contract(
     if !missing.is_empty() {
         return Err(format!(
             "UI '{ui_file}' is missing required input properties {missing:?}; it has drifted \
-             from the Rust property contract. Add them (see slint-gui/ui/dictation.slint)."
+             from the property contract. Add them to the file, or delete the file"
         ));
     }
     Ok(())
@@ -455,21 +484,6 @@ fn overlay_visible(state: GuiState) -> bool {
     state_to_mode(state) != 0
 }
 
-#[cfg(any(target_os = "macos", test))]
-const DEFAULT_UI: &str = include_str!("../ui/dictation.slint");
-
-#[cfg(any(target_os = "macos", test))]
-fn compile_overlay(
-    ui_file: &str,
-    source: Option<String>,
-) -> std::result::Result<ComponentDefinition, String> {
-    let definition = compile_ui(ui_file, source, Some("Dictation"))?;
-    if let Err(e) = check_ui_contract(ui_file, &definition) {
-        error!("UI contract validation failed: {e}");
-    }
-    Ok(definition)
-}
-
 #[cfg(test)]
 mod idle_tests {
     use super::*;
@@ -522,32 +536,82 @@ mod idle_tests {
         }
     }
 
+    const USER_COPY_MARKER: &str = "from-user-copy";
+
+    fn user_copy(extra_properties: &str) -> String {
+        format!(
+            "export component Dictation inherits Window {{
+                in property <bool> {USER_COPY_MARKER};
+                in property <int> mode;
+                in property <[float]> spectrum;
+                in property <string> text;
+                in property <bool> pre-listening;
+                in property <float> fade;
+                in property <float> closing-progress;
+                {extra_properties}
+            }}"
+        )
+    }
+
+    fn current_user_copy() -> String {
+        user_copy("in property <float> spinner-angle; in property <float> progress;")
+    }
+
+    fn shows_the_user_copy(user_ui: Option<&Path>) -> bool {
+        let (_, definition) = load_overlay(user_ui).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(check_ui_contract("loaded UI", &definition), Ok(()));
+        let properties: Vec<String> = definition.properties().map(|(name, _)| name).collect();
+        properties.iter().any(|name| name == USER_COPY_MARKER)
+    }
+
+    fn shows_the_user_copy_holding(source: &str) -> bool {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USER_UI_FILE);
+        std::fs::write(&path, source).expect("write user copy");
+        shows_the_user_copy(Some(&path))
+    }
+
     #[test]
-    fn the_built_in_ui_keeps_the_full_property_contract() {
-        let definition = compile_overlay("dictation.slint", Some(DEFAULT_UI.to_string()))
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(check_ui_contract("dictation.slint", &definition), Ok(()));
+    fn a_fresh_install_without_a_user_copy_shows_the_built_in_ui() {
+        assert!(!shows_the_user_copy(None));
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(!shows_the_user_copy(Some(&dir.path().join(USER_UI_FILE))));
+    }
+
+    #[test]
+    fn a_user_copy_that_keeps_the_contract_overrides_the_built_in_ui() {
+        assert!(shows_the_user_copy_holding(&current_user_copy()));
+    }
+
+    #[test]
+    fn a_stale_user_copy_missing_contract_properties_gives_way_to_the_built_in_ui() {
+        assert!(!shows_the_user_copy_holding(&user_copy("")));
+    }
+
+    #[test]
+    fn a_user_copy_that_does_not_compile_gives_way_to_the_built_in_ui() {
+        let broken = current_user_copy().replace("in property <int> mode;", "in property <int");
+        assert!(!shows_the_user_copy_holding(&broken));
+    }
+
+    #[test]
+    fn a_user_copy_without_a_dictation_component_gives_way_to_the_built_in_ui() {
+        let renamed = current_user_copy().replace("component Dictation", "component Other");
+        assert!(!shows_the_user_copy_holding(&renamed));
     }
 
     #[test]
     fn every_shipped_ui_is_a_frameless_dictation_window_with_the_full_contract() {
         for (ui_file, source) in [
-            ("dictation.slint", DEFAULT_UI),
-            ("style1-default.slint", include_str!("../ui/examples/style1-default.slint")),
+            (BUILT_IN_UI_NAME, BUILT_IN_UI),
             ("style2-minimal.slint", include_str!("../ui/examples/style2-minimal.slint")),
         ] {
-            let definition = compile_overlay(ui_file, Some(source.to_string()))
-                .unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(check_ui_contract(ui_file, &definition), Ok(()));
+            if let Err(e) = compile_overlay(ui_file, Some(source.to_string())) {
+                panic!("{e}");
+            }
             assert!(source.contains("no-frame: true;"), "{ui_file} would show a title bar");
         }
-    }
-
-    #[test]
-    fn a_ui_without_a_dictation_component_is_rejected() {
-        let other = "export component Other inherits Window {}".to_string();
-        let error = compile_overlay("other.slint", Some(other)).err().expect("no Dictation");
-        assert!(error.contains("other.slint"), "{error}");
     }
 
     #[test]

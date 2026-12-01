@@ -7884,6 +7884,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-interpreter",
+ "tempfile",
  "tokio",
  "tracing",
 ]
