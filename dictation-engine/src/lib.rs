@@ -32,7 +32,7 @@ mod window_detect;
 pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
-use control::{ControlContext, DaemonCommand, DaemonState};
+use control::{ControlContext, DaemonCommand, DaemonState, HoldTimer};
 use dictation_config::Config;
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
@@ -745,6 +745,7 @@ async fn daemon() -> Result<()> {
             let spec = model_spec.clone();
             Arc::new(move || spec.unavailable_reason())
         },
+        hold: HoldTimer::new(Duration::from_millis(config.daemon.min_hold_ms)),
     })
     .await?;
 
@@ -1045,11 +1046,8 @@ async fn daemon() -> Result<()> {
                             break;
                         }
                         DaemonCommand::SnapshotCorrection => corrections.snapshot(),
-                        DaemonCommand::Confirm => {
-                            debug!("Ignoring Confirm in Idle state (no recording was queued)");
-                        }
-                        _ => {
-                            warn!("Ignoring unexpected command in Idle state");
+                        DaemonCommand::Confirm | DaemonCommand::StopRecording => {
+                            debug!("Ignoring {:?} in Idle state (no recording was queued)", cmd);
                         }
                     },
                     Ok(None) => {
@@ -1147,6 +1145,9 @@ async fn daemon() -> Result<()> {
                                 let _ = task.await;
                             }
                             break;
+                        }
+                        DaemonCommand::StartRecording => {
+                            debug!("Ignoring StartRecording while already recording");
                         }
                         DaemonCommand::SwitchDevice(name) => {
                             warn!("Device switch to {:?} requested during recording, will apply on next session",

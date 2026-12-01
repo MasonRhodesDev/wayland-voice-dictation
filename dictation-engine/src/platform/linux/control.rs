@@ -52,6 +52,10 @@ impl VoiceDictationService {
         self.unit(ControlRequest::Confirm).await
     }
 
+    async fn release(&self) -> zbus::fdo::Result<()> {
+        self.unit(ControlRequest::Release).await
+    }
+
     async fn status(&self) -> zbus::fdo::Result<(String, bool)> {
         match handle(ControlRequest::Status, &self.ctx).await {
             ControlReply::Status { state, session_active } => {
@@ -95,6 +99,7 @@ fn method_name(req: ControlRequest) -> &'static str {
         ControlRequest::StartRecording => "StartRecording",
         ControlRequest::StopRecording => "StopRecording",
         ControlRequest::Confirm => "Confirm",
+        ControlRequest::Release => "Release",
         ControlRequest::Status => "Status",
         ControlRequest::HealthCheck => "HealthCheck",
         ControlRequest::SnapshotCorrection => "SnapshotCorrection",
@@ -217,6 +222,24 @@ mod tests {
         let proxy = proxy(&client).await.unwrap();
         let raw: (String, String, String) = proxy.call("HealthCheck", &()).await.unwrap();
         assert_eq!(raw, ("unavailable".into(), "not loaded".into(), "idle".into()));
+    }
+
+    #[tokio::test]
+    async fn dbus_press_and_release_confirm_a_hold() {
+        let (ctx, mut commands, _state) = context(Vec::new);
+        let (_server, client) = connected(ctx).await;
+
+        assert_eq!(
+            request_on(&client, ControlRequest::StartRecording).await.unwrap(),
+            ControlReply::Ok
+        );
+        assert_eq!(request_on(&client, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
+        assert_eq!(commands.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(commands.try_recv().ok(), Some(DaemonCommand::Confirm));
+
+        let proxy = proxy(&client).await.unwrap();
+        let () = proxy.call("Release", &()).await.unwrap();
+        assert!(commands.try_recv().is_err(), "an unpaired release queues nothing");
     }
 
     #[tokio::test]

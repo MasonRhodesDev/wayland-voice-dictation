@@ -101,7 +101,7 @@ pub async fn peer_pid(path: &Path) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::control::tests::context;
-    use crate::control::{DaemonCommand, DaemonState};
+    use crate::control::{DaemonCommand, DaemonState, HoldTimer};
 
     #[tokio::test]
     async fn requests_round_trip_over_the_socket() {
@@ -120,6 +120,20 @@ mod tests {
             ControlReply::Status { state: DaemonState::Recording, session_active: true }
         );
         assert_eq!(peer_pid(&path).await, Some(std::process::id() as i32));
+    }
+
+    #[tokio::test]
+    async fn a_tap_over_the_socket_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (mut ctx, mut commands, _state) = context(Vec::new);
+        ctx.hold = HoldTimer::new(Duration::from_secs(3600));
+        let _server = serve(&path, ctx).await.unwrap();
+
+        assert_eq!(request(&path, ControlRequest::StartRecording).await.unwrap(), ControlReply::Ok);
+        assert_eq!(request(&path, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
+        assert_eq!(commands.recv().await, Some(DaemonCommand::StartRecording));
+        assert_eq!(commands.recv().await, Some(DaemonCommand::StopRecording));
     }
 
     #[tokio::test]
