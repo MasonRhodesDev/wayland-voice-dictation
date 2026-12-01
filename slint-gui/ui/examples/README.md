@@ -1,10 +1,16 @@
 # UI Style Examples
 
-Example styles for the voice dictation overlay. Copy any style to `dictation.slint` to use it.
+Example styles for the voice dictation overlay. The daemon has the default style built in and
+shows it when there is no `dictation.slint` in this directory's parent. Copy any style to
+`dictation.slint` there to use it in place of the built-in one.
 
 ## Available Styles
 
 ### style1-default.slint
+A copy of the built-in style. `voice-dictation config` writes it next to this README in your
+config directory. The source tree keeps it as `slint-gui/ui/dictation.slint`, so the repository's
+examples directory has no file by this name.
+
 Full overlay with spectrum visualizer and transcription text.
 - 380x90px rounded rectangle
 - Spectrum bars + text display
@@ -39,8 +45,13 @@ export component Dictation inherits Window {
     in property <float> fade: 1.0;       // Overall opacity
     in property <float> closing-progress;// Collapse animation (0.0-1.0)
     in property <bool> pre-listening;    // True before audio starts
+    in property <float> spinner-angle;   // Processing spinner rotation in degrees
+    in property <float> progress;        // Typing progress (0.0-1.0)
 
     background: transparent;
     // ... your UI here
 }
 ```
+
+A `dictation.slint` that does not compile, has no `Dictation` component, or lacks one of these
+properties is skipped: the daemon logs the reason and shows the built-in style.

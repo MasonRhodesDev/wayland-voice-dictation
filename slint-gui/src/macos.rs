@@ -14,7 +14,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::winit_030::winit::window::Window;
 use slint::winit_030::{SlintEvent, WinitWindowAccessor};
 use slint::ComponentHandle;
-use slint_interpreter::{ComponentDefinition, ComponentInstance};
+use slint_interpreter::ComponentInstance;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -24,8 +24,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::placement::{bottom_center, Rect, Size};
 use crate::{
-    apply_state, compile_overlay, get_ui_config_dir, overlay_visible, spawn_channel_listener,
-    spawn_ui_clock, spawn_ui_file_watcher, GuiResult, SharedState, Spinner, UiClock, DEFAULT_UI,
+    apply_state, load_overlay, overlay_visible, spawn_channel_listener, spawn_ui_clock,
+    spawn_ui_file_watcher, user_ui_file, GuiResult, SharedState, Spinner, UiClock,
     EXIT_CODE_RELOAD,
 };
 
@@ -118,27 +118,13 @@ pub fn attach_overlay(
     spawn_ui_clock(shared_state, clock);
 }
 
-fn load_overlay() -> Result<ComponentDefinition, String> {
-    let user_ui =
-        get_ui_config_dir().map(|dir| dir.join("dictation.slint")).filter(|path| path.exists());
-    if let Some(path) = user_ui {
-        let ui_file = path.to_string_lossy();
-        info!("Loading UI from: {}", ui_file);
-        match compile_overlay(&ui_file, None) {
-            Ok(definition) => return Ok(definition),
-            Err(e) => error!("{e}; falling back to the built-in UI"),
-        }
-    }
-    compile_overlay("dictation.slint", Some(DEFAULT_UI.to_string()))
-}
-
 fn create_overlay(
     shared_state: Arc<RwLock<SharedState>>,
     clock: Arc<UiClock>,
     reload_flag: Arc<AtomicBool>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
 ) {
-    let shown = load_overlay().and_then(|definition| {
+    let shown = load_overlay(user_ui_file().as_deref()).and_then(|(_, definition)| {
         let instance = definition.create().map_err(|e| e.to_string())?;
         instance.window().set_size(slint::LogicalSize::new(
             OVERLAY_SIZE.width as f32,
