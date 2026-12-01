@@ -587,6 +587,7 @@ async fn daemon() -> Result<()> {
         warn!("{e}, using defaults");
         Config::default()
     });
+    let app_styles = app_profile::AppStyles::from_config(&config.app_styles);
 
     let sample_rate: u32 = config.daemon.sample_rate.parse().unwrap_or_else(|_| {
         warn!("Invalid sample_rate '{}', defaulting to 16000", config.daemon.sample_rate);
@@ -834,6 +835,7 @@ async fn daemon() -> Result<()> {
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
+    let mut session_profile = app_styles.profile(None);
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -880,9 +882,14 @@ async fn daemon() -> Result<()> {
                             let _ = gui_control_tx.send(GuiControl::SetListening);
 
                             focus_target = platform::FocusTarget::capture().await;
-                            if let Some(ref target) = focus_target {
-                                info!("Captured focus target: class={}", target.class());
-                            }
+                            let focus_class = focus_target.as_ref().map(|t| t.class());
+                            session_profile = app_styles.profile(focus_class);
+                            info!(
+                                "Session profile: class={} category={} style={}",
+                                focus_class.unwrap_or("unknown"),
+                                session_profile.category.name(),
+                                session_profile.style.name()
+                            );
 
                             if preview_engine.is_none() {
                                 match model_spec.create_streaming_engine(
@@ -1013,8 +1020,9 @@ async fn daemon() -> Result<()> {
 
                             let mut event_rx = session_engine.subscribe();
                             let gui_control_tx_preview = gui_control_tx.clone();
-                            let preview_stages =
-                                config.session_stages(&model_spec, session_engine.as_ref());
+                            let preview_stages = session_profile.style.restrict(
+                                &config.session_stages(&model_spec, session_engine.as_ref()),
+                            );
                             let preview_ctx = StageContext {
                                 user_dict: Some(Arc::clone(&user_dict)),
                                 word_sub: word_sub.clone(),
@@ -1150,7 +1158,14 @@ async fn daemon() -> Result<()> {
                                 |spec, rate| {
                                     load_engine(spec, rate, config.engine_options(&user_dict))
                                 },
-                                |text| type_into_focused_window(text, &gui_control_tx, corrections),
+                                |text| {
+                                    type_into_focused_window(
+                                        text,
+                                        &app_styles,
+                                        &gui_control_tx,
+                                        corrections,
+                                    )
+                                },
                             )
                             .await;
                             if retranscribe && preview_engine.is_some() {
@@ -1337,7 +1352,9 @@ async fn daemon() -> Result<()> {
                     let preview_text = recv_final_transcript(&mut final_rx).await;
                     info!("Transcription: '{}'", preview_text);
 
-                    let final_stages = config.session_stages(&model_spec, session_engine.as_ref());
+                    let final_stages = session_profile
+                        .style
+                        .restrict(&config.session_stages(&model_spec, session_engine.as_ref()));
                     let final_ctx = StageContext {
                         user_dict: Some(Arc::clone(&user_dict)),
                         word_sub: word_sub.clone(),
@@ -1345,12 +1362,17 @@ async fn daemon() -> Result<()> {
                     };
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
-                    let processed_result = pipeline.process(&preview_text).unwrap_or_else(|e| {
-                        warn!("Post-processing failed, so the raw transcript is typed: {:#}", e);
-                        preview_text.clone()
-                    });
+                    let processed_result = session_profile.style.finish(
+                        &pipeline.process(&preview_text).unwrap_or_else(|e| {
+                            warn!(
+                                "Post-processing failed, so the raw transcript is typed: {:#}",
+                                e
+                            );
+                            preview_text.clone()
+                        }),
+                    );
 
-                    if !pipeline.is_empty() && preview_text != processed_result {
+                    if preview_text != processed_result {
                         info!("[Final] Processed: '{}'", processed_result);
                     }
 
@@ -1380,6 +1402,7 @@ async fn daemon() -> Result<()> {
                     if let Err(e) = type_final_text(
                         &processed_result,
                         focus_target.as_ref(),
+                        &session_profile,
                         &gui_control_tx,
                         &mut corrections,
                     )
@@ -1538,11 +1561,14 @@ async fn load_engine(
 
 async fn type_into_focused_window(
     text: String,
+    app_styles: &app_profile::AppStyles,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
     let target = platform::FocusTarget::capture().await;
-    let typed = type_final_text(&text, target.as_ref(), gui_control_tx, corrections).await?;
+    let profile = app_styles.profile(target.as_ref().map(|t| t.class()));
+    let typed =
+        type_final_text(&text, target.as_ref(), &profile, gui_control_tx, corrections).await?;
     let _ = gui_control_tx.send(GuiControl::SetClosing);
     tokio::time::sleep(Duration::from_millis(350)).await;
     let _ = gui_control_tx.send(GuiControl::SetHidden);
@@ -1552,13 +1578,10 @@ async fn type_into_focused_window(
 async fn type_final_text(
     text: &str,
     target: Option<&platform::FocusTarget>,
+    profile: &app_profile::AppProfile,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
-    let profile = match target {
-        Some(target) => app_profile::AppProfile::from_window_class(target.class()),
-        None => app_profile::AppProfile::for_category(window_detect::AppCategory::General),
-    };
     let typed = SanitizationProcessor::new(profile.sanitization.clone(), profile.category)
         .process(text)
         .map_err(|e| anyhow::anyhow!("sanitizing the text failed: {e:#}"))?;

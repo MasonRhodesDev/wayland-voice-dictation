@@ -23,7 +23,10 @@ impl SanitizationRules {
                 strip_control_chars: true,
                 strip_ansi_escapes: true,
             },
-            AppCategory::Browser | AppCategory::Chat | AppCategory::General => Self {
+            AppCategory::Browser
+            | AppCategory::Chat
+            | AppCategory::Email
+            | AppCategory::General => Self {
                 escape_shell_chars: false,
                 strip_control_chars: true,
                 strip_ansi_escapes: true,

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
+    pub app_styles: AppStylesConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +137,46 @@ impl LlmCorrectionConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppStylesConfig {
+    pub overrides: AppOverrides,
+    pub terminal: String,
+    pub editor: String,
+    pub chat: String,
+    pub browser: String,
+    pub email: String,
+    pub general: String,
+}
+
+impl Default for AppStylesConfig {
+    fn default() -> Self {
+        Self {
+            overrides: AppOverrides::default(),
+            terminal: "formal".to_string(),
+            editor: "literal".to_string(),
+            chat: "casual".to_string(),
+            browser: "formal".to_string(),
+            email: "formal".to_string(),
+            general: "formal".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AppOverrides {
+    List(String),
+    Table(BTreeMap<String, String>),
+    Invalid(toml::Value),
+}
+
+impl Default for AppOverrides {
+    fn default() -> Self {
+        AppOverrides::List(String::new())
+    }
+}
+
 #[derive(Debug)]
 pub enum LoadError {
     NoHome,
@@ -229,6 +271,43 @@ mod tests {
         assert_eq!(Config::default().daemon.recent_utterances, DEFAULT_RECENT_UTTERANCES);
         let off = Config::parse("[daemon]\nrecent_utterances = 0\n").unwrap();
         assert_eq!(off.daemon.recent_utterances, 0);
+    }
+
+    #[test]
+    fn partial_app_styles_section_keeps_the_other_defaults() {
+        let cfg =
+            Config::parse("[app_styles]\nchat = \"formal\"\noverrides = \"obsidian=editor\"\n")
+                .unwrap();
+        assert_eq!(cfg.app_styles.chat, "formal");
+        assert_eq!(cfg.app_styles.overrides, AppOverrides::List("obsidian=editor".into()));
+        assert_eq!(cfg.app_styles.editor, AppStylesConfig::default().editor);
+        assert_eq!(cfg.daemon, DaemonConfig::default());
+    }
+
+    #[test]
+    fn unknown_style_names_still_parse() {
+        let cfg =
+            Config::parse("[app_styles]\nchat = \"shouty\"\noverrides = \"nonsense\"\n").unwrap();
+        assert_eq!(cfg.app_styles.chat, "shouty");
+    }
+
+    #[test]
+    fn overrides_in_any_toml_shape_keep_the_rest_of_the_config() {
+        let table = AppOverrides::Table(BTreeMap::from([("obsidian".into(), "editor".into())]));
+        for (overrides, want) in [
+            ("overrides = { obsidian = \"editor\" }\n", table.clone()),
+            ("[app_styles.overrides]\nobsidian = \"editor\"\n", table),
+            (
+                "overrides = [\"obsidian=editor\"]\n",
+                AppOverrides::Invalid(toml::Value::Array(vec!["obsidian=editor".into()])),
+            ),
+            ("overrides = 3\n", AppOverrides::Invalid(toml::Value::Integer(3))),
+        ] {
+            let text = format!("[daemon]\nenable_grammar = false\n[app_styles]\n{overrides}");
+            let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{overrides}: {e}"));
+            assert_eq!(cfg.app_styles.overrides, want, "{overrides}");
+            assert!(!cfg.daemon.enable_grammar, "{overrides}");
+        }
     }
 
     #[test]
