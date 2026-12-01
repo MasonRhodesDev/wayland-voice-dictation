@@ -48,7 +48,7 @@ pub enum DaemonCommand {
     Restart,
     SwitchDevice(Option<String>),
     SnapshotCorrection,
-    Retry { retranscribe: bool, model: Option<String>, reply: RetryReply },
+    Retry { retranscribe: bool, model: Option<String>, back: u32, reply: RetryReply },
 }
 
 pub type RetryResult = Result<String, String>;
@@ -87,7 +87,7 @@ pub enum ControlRequest {
     HealthCheck,
     SnapshotCorrection,
     Shutdown,
-    Retry { retranscribe: bool, model: Option<String> },
+    Retry { retranscribe: bool, model: Option<String>, back: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,19 +149,23 @@ pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
             ControlReply::Status { state, session_active: state != DaemonState::Idle }
         }
         ControlRequest::HealthCheck => health(ctx),
-        ControlRequest::Retry { retranscribe, model } => retry(ctx, retranscribe, model).await,
+        ControlRequest::Retry { retranscribe, model, back } => {
+            let (reply, answer) = RetryReply::new();
+            retry(ctx, DaemonCommand::Retry { retranscribe, model, back, reply }, answer).await
+        }
     }
 }
 
-async fn retry(ctx: &ControlContext, retranscribe: bool, model: Option<String>) -> ControlReply {
+async fn retry(
+    ctx: &ControlContext,
+    command: DaemonCommand,
+    answer: oneshot::Receiver<RetryResult>,
+) -> ControlReply {
     let state = *ctx.state.borrow();
     if state != DaemonState::Idle {
         return ControlReply::Error(format!("the daemon is {state}; retry once it is idle"));
     }
-    let (reply, answer) = RetryReply::new();
-    if let ControlReply::Error(message) =
-        forward(ctx, DaemonCommand::Retry { retranscribe, model, reply }).await
-    {
+    if let ControlReply::Error(message) = forward(ctx, command).await {
         return ControlReply::Error(message);
     }
     match answer.await {
@@ -329,12 +333,12 @@ pub(crate) mod tests {
     pub(crate) fn answer_retry(
         mut commands: mpsc::Receiver<DaemonCommand>,
         result: RetryResult,
-    ) -> tokio::task::JoinHandle<(bool, Option<String>)> {
+    ) -> tokio::task::JoinHandle<(bool, Option<String>, u32)> {
         tokio::spawn(async move {
             match commands.recv().await {
-                Some(DaemonCommand::Retry { retranscribe, model, reply }) => {
+                Some(DaemonCommand::Retry { retranscribe, model, back, reply }) => {
                     reply.send(result);
-                    (retranscribe, model)
+                    (retranscribe, model, back)
                 }
                 other => panic!("expected a retry command, got {other:?}"),
             }
@@ -345,19 +349,20 @@ pub(crate) mod tests {
     async fn retry_is_forwarded_and_answers_with_the_typed_text() {
         let (ctx, commands, _state) = context(granted);
         let daemon = answer_retry(commands, Ok("hello there".into()));
-        let request = ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()) };
+        let request =
+            ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()), back: 3 };
         assert_eq!(
             handle(request, &ctx).await,
             ControlReply::Retried { text: "hello there".into() }
         );
-        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into())));
+        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into()), 3));
     }
 
     #[tokio::test]
     async fn a_failed_retry_comes_back_as_an_error() {
         let (ctx, commands, _state) = context(granted);
         let _daemon = answer_retry(commands, Err("nothing to retry".into()));
-        let request = ControlRequest::Retry { retranscribe: false, model: None };
+        let request = ControlRequest::Retry { retranscribe: false, model: None, back: 1 };
         assert_eq!(handle(request, &ctx).await, ControlReply::Error("nothing to retry".into()));
     }
 
@@ -366,7 +371,7 @@ pub(crate) mod tests {
         let (ctx, mut rx, state) = context(granted);
         for busy in [DaemonState::Recording, DaemonState::Processing] {
             state.send(busy).unwrap();
-            let request = ControlRequest::Retry { retranscribe: false, model: None };
+            let request = ControlRequest::Retry { retranscribe: false, model: None, back: 1 };
             let ControlReply::Error(message) = handle(request, &ctx).await else {
                 panic!("expected an error reply");
             };
@@ -381,7 +386,7 @@ pub(crate) mod tests {
         let daemon = tokio::spawn(async move {
             drop(commands.recv().await);
         });
-        let request = ControlRequest::Retry { retranscribe: false, model: None };
+        let request = ControlRequest::Retry { retranscribe: false, model: None, back: 1 };
         assert!(matches!(handle(request, &ctx).await, ControlReply::Error(_)));
         daemon.await.unwrap();
     }
@@ -389,7 +394,7 @@ pub(crate) mod tests {
     #[test]
     fn retry_requests_round_trip_through_json() {
         let request =
-            ControlRequest::Retry { retranscribe: true, model: Some("parakeet:x".into()) };
+            ControlRequest::Retry { retranscribe: true, model: Some("parakeet:x".into()), back: 2 };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), request);
         let reply = ControlReply::Retried { text: "typed".into() };

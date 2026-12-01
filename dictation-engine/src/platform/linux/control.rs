@@ -76,9 +76,14 @@ impl VoiceDictationService {
         self.unit(ControlRequest::Shutdown).await
     }
 
-    async fn retry(&self, retranscribe: bool, model: String) -> zbus::fdo::Result<String> {
+    async fn retry(
+        &self,
+        retranscribe: bool,
+        model: String,
+        back: u32,
+    ) -> zbus::fdo::Result<String> {
         let model = (!model.is_empty()).then_some(model);
-        match handle(ControlRequest::Retry { retranscribe, model }, &self.ctx).await {
+        match handle(ControlRequest::Retry { retranscribe, model, back }, &self.ctx).await {
             ControlReply::Retried { text } => Ok(text),
             ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
             other => Err(unexpected(other)),
@@ -123,9 +128,9 @@ pub async fn send_request(req: ControlRequest) -> Result<ControlReply> {
 async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Result<ControlReply> {
     let proxy = proxy(connection).await?;
     let call = match &req {
-        ControlRequest::Retry { retranscribe, model } => {
+        ControlRequest::Retry { retranscribe, model, back } => {
             let model = model.as_deref().unwrap_or_default();
-            proxy.call_method(method_name(&req), &(*retranscribe, model)).await
+            proxy.call_method(method_name(&req), &(*retranscribe, model, *back)).await
         }
         _ => proxy.call_method(method_name(&req), &()).await,
     };
@@ -242,22 +247,23 @@ mod tests {
         let (ctx, commands, _state) = context(Vec::new);
         let daemon = answer_retry(commands, Ok("typed again".into()));
         let (_server, client) = connected(ctx).await;
-        let request = ControlRequest::Retry { retranscribe: true, model: None };
+        let request = ControlRequest::Retry { retranscribe: true, model: None, back: 1 };
         assert_eq!(
             request_on(&client, request).await.unwrap(),
             ControlReply::Retried { text: "typed again".into() }
         );
-        assert_eq!(daemon.await.unwrap(), (true, None));
+        assert_eq!(daemon.await.unwrap(), (true, None, 1));
 
         let (ctx, commands, _state) = context(Vec::new);
         let daemon = answer_retry(commands, Err("nothing to retry".into()));
         let (_server, client) = connected(ctx).await;
-        let request = ControlRequest::Retry { retranscribe: false, model: Some("openai:x".into()) };
+        let request =
+            ControlRequest::Retry { retranscribe: false, model: Some("openai:x".into()), back: 4 };
         assert_eq!(
             request_on(&client, request).await.unwrap(),
             ControlReply::Error("nothing to retry".into())
         );
-        assert_eq!(daemon.await.unwrap(), (false, Some("openai:x".into())));
+        assert_eq!(daemon.await.unwrap(), (false, Some("openai:x".into()), 4));
     }
 
     #[tokio::test]

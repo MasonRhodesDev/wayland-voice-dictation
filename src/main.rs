@@ -39,14 +39,22 @@ enum Commands {
     #[command(
         about = "Type the last dictation again into the focused window",
         long_about = "Type the last dictation's final text again into the window that has focus\n\
-                      now. With --retranscribe, first run the last dictation's audio through the\n\
-                      engine again, or through another engine with --model. The daemon keeps the\n\
-                      audio of the last `recent_utterances` dictations (default 5) in memory only;\n\
-                      0 keeps none."
+                      now. Bind it to a compositor key, because run from a terminal it types into\n\
+                      that terminal. --back N picks an older dictation. With --retranscribe, first\n\
+                      run that dictation's audio through the engine again, or through another\n\
+                      engine with --model. The daemon keeps the audio of the last\n\
+                      `recent_utterances` dictations (default 5) in memory only; 0 keeps none."
     )]
     Retry {
         #[arg(long, help = "Transcribe the kept audio again instead of reusing the last text")]
         retranscribe: bool,
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u32).range(1..),
+            help = "Which dictation to retry: 1 is the last one, 2 the one before it"
+        )]
+        back: u32,
         #[arg(
             long,
             requires = "retranscribe",
@@ -331,12 +339,16 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn retry(retranscribe: bool, model: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+fn retry(
+    retranscribe: bool,
+    model: Option<String>,
+    back: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     require_daemon()?;
     if retranscribe {
-        println!("Transcribing the last dictation again...");
+        println!("Transcribing that dictation again...");
     }
-    match request(ControlRequest::Retry { retranscribe, model })? {
+    match request(ControlRequest::Retry { retranscribe, model, back })? {
         ControlReply::Retried { text } => println!("Typed: {}", text),
         ControlReply::Error(message) => return Err(message.into()),
         other => return Err(format!("Unexpected retry reply: {:?}", other).into()),
@@ -1096,9 +1108,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Status => {
             show_status();
         }
-        Commands::Retry { retranscribe, model } => {
+        Commands::Retry { retranscribe, back, model } => {
             platform::check_runtime_dependencies(true, false)?;
-            retry(retranscribe, model)?;
+            retry(retranscribe, model, back)?;
         }
         Commands::Config => {
             open_config()?;
@@ -1253,9 +1265,19 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Retry { retranscribe: true, model: Some(ref m) } if m == "openai:x"
+            Commands::Retry { retranscribe: true, model: Some(ref m), back: 1 } if m == "openai:x"
         ));
         let plain = Cli::try_parse_from(["voice-dictation", "retry"]).unwrap();
-        assert!(matches!(plain.command, Commands::Retry { retranscribe: false, model: None }));
+        assert!(matches!(
+            plain.command,
+            Commands::Retry { retranscribe: false, model: None, back: 1 }
+        ));
+    }
+
+    #[test]
+    fn retry_back_starts_at_one() {
+        let older = Cli::try_parse_from(["voice-dictation", "retry", "--back", "3"]).unwrap();
+        assert!(matches!(older.command, Commands::Retry { back: 3, .. }));
+        assert!(Cli::try_parse_from(["voice-dictation", "retry", "--back", "0"]).is_err());
     }
 }

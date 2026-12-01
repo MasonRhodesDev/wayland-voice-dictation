@@ -130,12 +130,13 @@ mod tests {
         let daemon = answer_retry(commands, Ok("typed again".into()));
         let _server = serve(&path, ctx).await.unwrap();
 
-        let retry = ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()) };
+        let retry =
+            ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()), back: 2 };
         assert_eq!(
             request(&path, retry).await.unwrap(),
             ControlReply::Retried { text: "typed again".into() }
         );
-        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into())));
+        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into()), 2));
     }
 
     #[tokio::test]
