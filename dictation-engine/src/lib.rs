@@ -642,6 +642,13 @@ async fn daemon() -> Result<()> {
             config.llm_format.timeout_ms(),
             config.llm_format.skip_categories
         );
+        for name in post_processing::unknown_skip_categories(&config.llm_format) {
+            warn!(
+                "[llm_format] skip_categories names '{}', which is not one of: {}",
+                name,
+                window_detect::AppCategory::ALL.map(|c| c.name()).join(", ")
+            );
+        }
     }
 
     let user_dict = Arc::new(UserDictionary::new().unwrap_or_else(|e| {
@@ -1174,6 +1181,7 @@ async fn daemon() -> Result<()> {
                             );
                             let _ = state_tx.send(DaemonState::Processing);
                             let corrections = &mut corrections;
+                            let retry_target = platform::FocusTarget::capture().await;
                             let result = retry_last(
                                 RetryRequest {
                                     retranscribe,
@@ -1189,14 +1197,21 @@ async fn daemon() -> Result<()> {
                                     stage_ctx: config.final_stage_context(
                                         &user_dict,
                                         word_sub.clone(),
-                                        window_detect::AppCategory::General,
+                                        focus_category(retry_target.as_ref()),
                                     ),
                                     gui_control_tx: &gui_control_tx,
                                 },
                                 |spec, rate| {
                                     load_engine(spec, rate, config.engine_options(&user_dict))
                                 },
-                                |text| type_into_focused_window(text, &gui_control_tx, corrections),
+                                |text| {
+                                    type_into_target(
+                                        text,
+                                        retry_target.as_ref(),
+                                        &gui_control_tx,
+                                        corrections,
+                                    )
+                                },
                             )
                             .await;
                             if retranscribe && preview_engine.is_some() {
@@ -1383,15 +1398,12 @@ async fn daemon() -> Result<()> {
                     let preview_text = recv_final_transcript(&mut final_rx).await;
                     info!("Transcription: '{}'", preview_text);
 
-                    let category = focus_target
-                        .as_ref()
-                        .map(|target| {
-                            app_profile::AppProfile::from_window_class(target.class()).category
-                        })
-                        .unwrap_or(window_detect::AppCategory::General);
-
                     let final_stages = config.session_stages(&model_spec, session_engine.as_ref());
-                    let final_ctx = config.final_stage_context(&user_dict, word_sub.clone(), category);
+                    let final_ctx = config.final_stage_context(
+                        &user_dict,
+                        word_sub.clone(),
+                        focus_category(focus_target.as_ref()),
+                    );
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
                     let pipeline_ran = !pipeline.is_empty();
@@ -1582,17 +1594,24 @@ async fn load_engine(
         .map_err(|e| anyhow::anyhow!("engine load task failed: {e}"))?
 }
 
-async fn type_into_focused_window(
+async fn type_into_target(
     text: String,
+    target: Option<&platform::FocusTarget>,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
-    let target = platform::FocusTarget::capture().await;
-    let typed = type_final_text(&text, target.as_ref(), gui_control_tx, corrections).await?;
+    let typed = type_final_text(&text, target, gui_control_tx, corrections).await?;
     let _ = gui_control_tx.send(GuiControl::SetClosing);
     tokio::time::sleep(Duration::from_millis(350)).await;
     let _ = gui_control_tx.send(GuiControl::SetHidden);
     Ok(typed)
+}
+
+fn focus_category(target: Option<&platform::FocusTarget>) -> window_detect::AppCategory {
+    match target {
+        Some(target) => app_profile::AppProfile::from_window_class(target.class()).category,
+        None => window_detect::AppCategory::General,
+    }
 }
 
 async fn type_final_text(
@@ -1814,6 +1833,7 @@ mod config_tests {
             enabled = false
             timeout_ms = 1500
             max_dropped_words = 1
+            soft_fillers = false
             skip_categories = "terminal"
             "#,
         )
@@ -1846,10 +1866,18 @@ mod config_tests {
     }
 
     #[test]
-    fn enabling_llm_format_adds_it_to_every_engine() {
+    fn enabling_llm_format_adds_it_to_every_engine_not_set_to_none() {
         let cfg = Config::parse("[llm_format]\nenabled = true\n").unwrap();
         let hosted = resolve_stages(&[], cfg.pipeline_for(Provider::OpenAi), cfg.stage_switches());
         assert_eq!(hosted, vec![Stage::LlmFormat]);
+        let raw = Config::parse("[llm_format]\nenabled = true\n[pipeline]\nparakeet = \"none\"\n")
+            .unwrap();
+        assert!(resolve_stages(
+            post_processing::LOCAL_MODEL_STAGES,
+            raw.pipeline_for(Provider::Parakeet),
+            raw.stage_switches()
+        )
+        .is_empty());
         let ctx = cfg.final_stage_context(
             &Arc::new(UserDictionary::empty()),
             None,

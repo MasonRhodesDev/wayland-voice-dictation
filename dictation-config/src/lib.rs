@@ -169,10 +169,12 @@ pub struct LlmFormatConfig {
     pub enabled: bool,
     pub timeout_ms: u64,
     pub max_dropped_words: u32,
+    pub soft_fillers: bool,
     pub skip_categories: String,
 }
 
 pub const LLM_FORMAT_TIMEOUT_MS_RANGE: (u64, u64) = (200, 10_000);
+pub const LLM_FORMAT_MAX_DROPPED_WORDS_RANGE: (u32, u32) = (0, 10);
 
 impl Default for LlmFormatConfig {
     fn default() -> Self {
@@ -180,6 +182,7 @@ impl Default for LlmFormatConfig {
             enabled: false,
             timeout_ms: 1500,
             max_dropped_words: 1,
+            soft_fillers: false,
             skip_categories: "terminal".to_string(),
         }
     }
@@ -189,6 +192,11 @@ impl LlmFormatConfig {
     pub fn timeout_ms(&self) -> u64 {
         let (min, max) = LLM_FORMAT_TIMEOUT_MS_RANGE;
         self.timeout_ms.clamp(min, max)
+    }
+
+    pub fn max_dropped_words(&self) -> usize {
+        let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
+        self.max_dropped_words.clamp(min, max) as usize
     }
 }
 
@@ -312,6 +320,14 @@ mod tests {
         let high = Config::parse("[llm_format]\ntimeout_ms = 999999\n").unwrap();
         assert_eq!(low.llm_format.timeout_ms(), 200);
         assert_eq!(high.llm_format.timeout_ms(), 10_000);
+    }
+
+    #[test]
+    fn llm_format_max_dropped_words_is_clamped_to_the_schema_range() {
+        let high = Config::parse("[llm_format]\nmax_dropped_words = 1000\n").unwrap();
+        assert_eq!(high.llm_format.max_dropped_words(), 10);
+        assert_eq!(Config::default().llm_format.max_dropped_words(), 1);
+        assert!(!Config::default().llm_format.soft_fillers);
     }
 
     #[test]

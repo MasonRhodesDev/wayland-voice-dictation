@@ -18,7 +18,7 @@ pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
 pub(crate) use llm_client::chat_endpoint;
 pub use llm_correction::LlmCorrectionProcessor;
-pub use llm_format::LlmFormatProcessor;
+pub use llm_format::{unknown_skip_categories, LlmFormatProcessor};
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;

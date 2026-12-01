@@ -350,7 +350,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.voicedictation.daemo
 
 Each engine declares the stages it needs. Parakeet declares the first five. The OpenAI engines declare none, because their output is already punctuated and they get your vocabulary as keyword hints.
 
-`[pipeline]` overrides the declaration for each engine family. `default` keeps the declaration, `none` runs no stages, and a comma-separated list runs those stages. The `enable_*` switches in `[daemon]` still turn a stage off for every engine.
+`[pipeline]` overrides the declaration for each engine family. `default` keeps the declaration, `none` runs no stages (not even `llm_format`), and a comma-separated list runs those stages. The `enable_*` switches in `[daemon]` still turn a stage off for every engine.
 
 ```toml
 [pipeline]
@@ -393,11 +393,14 @@ api_key_env = ""                        # name of a variable holding a bearer to
 [llm_format]
 enabled = false                         # true adds the stage for every engine
 timeout_ms = 1500
-max_dropped_words = 1                   # words a reply may delete besides fillers and repeats
+max_dropped_words = 1                   # words a reply may delete besides fillers and repeats (0 to 10)
+soft_fillers = false                    # also remove "like", "so", "okay", "you know" and "I mean" for free
 skip_categories = "terminal"            # app categories that never go through the model
 ```
 
-`enabled` alone decides whether the stage runs. When it is false, listing `llm_format` in `[pipeline]` does nothing. The text is typed unformatted when the server does not answer within `timeout_ms`, returns an error, or replies with anything other than a light edit: an added word, more deleted words than fillers, repeats and `max_dropped_words`, or a changed user-dictionary word. Each fallback logs a warning.
+When `enabled` is false the stage never runs, and listing `llm_format` in `[pipeline]` does nothing. When it is true the stage runs for every engine except one whose `[pipeline]` entry is `none`. The text is typed unformatted when the server does not answer within `timeout_ms`, returns an error, or replies with anything other than a light edit. A light edit keeps the input's words in order. It deletes only hesitations such as "um", restated words, and at most `max_dropped_words` others, and it never deletes a negation such as "not" or "never". It adds no line break, tab, quote or markdown character, and it keeps each user-dictionary word as written. Each fallback logs a warning.
+
+A loopback `url` (`localhost`, `127.0.0.0/8` or `[::1]`) is always reached directly, even when `HTTP_PROXY` or `ALL_PROXY` is set. Any other URL follows the proxy variables like other HTTP clients.
 
 ### Per-app behaviour
 

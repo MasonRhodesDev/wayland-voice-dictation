@@ -9,6 +9,14 @@ pub enum AppCategory {
 }
 
 impl AppCategory {
+    pub const ALL: [AppCategory; 5] = [
+        AppCategory::Terminal,
+        AppCategory::Browser,
+        AppCategory::Editor,
+        AppCategory::Chat,
+        AppCategory::General,
+    ];
+
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "terminal" | "term" => AppCategory::Terminal,
@@ -48,13 +56,7 @@ mod tests {
         assert_eq!(AppCategory::from_str("editor"), AppCategory::Editor);
         assert_eq!(AppCategory::from_str("chat"), AppCategory::Chat);
         assert_eq!(AppCategory::from_str("anything"), AppCategory::General);
-        for category in [
-            AppCategory::Terminal,
-            AppCategory::Browser,
-            AppCategory::Editor,
-            AppCategory::Chat,
-            AppCategory::General,
-        ] {
+        for category in AppCategory::ALL {
             assert_eq!(AppCategory::from_str(category.name()), category);
         }
     }

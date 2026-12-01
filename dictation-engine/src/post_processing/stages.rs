@@ -127,8 +127,10 @@ pub fn resolve_stages(
     config_override: Option<&str>,
     switches: StageSwitches,
 ) -> Vec<Stage> {
-    let mut chosen = parse_stage_list(config_override).unwrap_or_else(|| declared.to_vec());
-    if switches.llm_format {
+    let listed = parse_stage_list(config_override);
+    let runs_nothing = listed.as_ref().is_some_and(Vec::is_empty);
+    let mut chosen = listed.unwrap_or_else(|| declared.to_vec());
+    if switches.llm_format && !runs_nothing {
         chosen.push(Stage::LlmFormat);
     }
     ORDER.iter().copied().filter(|s| chosen.contains(s) && switches.allows(*s)).collect()
@@ -268,7 +270,9 @@ mod tests {
         assert_eq!(local.last(), Some(&Stage::LlmFormat));
         assert_eq!(local.len(), LOCAL_MODEL_STAGES.len() + 1);
         assert_eq!(resolve_stages(&[], None, on), vec![Stage::LlmFormat]);
-        assert_eq!(resolve_stages(&[], Some("none"), on), vec![Stage::LlmFormat]);
+        assert!(resolve_stages(LOCAL_MODEL_STAGES, Some("none"), on).is_empty());
+        assert!(resolve_stages(&[], Some(""), on).is_empty());
+        assert_eq!(resolve_stages(&[], Some("default"), on), vec![Stage::LlmFormat]);
         assert_eq!(
             resolve_stages(&[], Some("llm_format, llm_correction"), on),
             vec![Stage::LlmCorrection, Stage::LlmFormat]
@@ -306,6 +310,17 @@ mod tests {
         let pipeline =
             Pipeline::from_stages(&stages, &format_ctx(&server.url), PipelinePass::Final);
         assert_eq!(pipeline.process("hello there").unwrap(), "hello there");
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
+    fn none_sends_nothing_even_when_llm_format_is_on() {
+        let server = crate::post_processing::llm_client::mock::serve_reply("Changed.");
+        let on = StageSwitches { llm_format: true, ..StageSwitches::default() };
+        let stages = resolve_stages(LOCAL_MODEL_STAGES, Some("none"), on);
+        let pipeline =
+            Pipeline::from_stages(&stages, &format_ctx(&server.url), PipelinePass::Final);
+        assert_eq!(pipeline.process("um hello there").unwrap(), "um hello there");
         assert_eq!(server.request_count(), 0);
     }
 

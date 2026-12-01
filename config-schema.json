@@ -241,7 +241,7 @@
         {
           "id": "parakeet",
           "label": "Parakeet Stages",
-          "description": "Stages for local Parakeet models. Declared default: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction, llm_format. 'default' uses what the engine declares; 'none' runs nothing.",
+          "description": "Stages for local Parakeet models. Declared default: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing, not even LLM Formatting.",
           "type": "string",
           "default": "default",
           "ui_widget": "text_input"
@@ -249,7 +249,7 @@
         {
           "id": "openai",
           "label": "OpenAI Stages",
-          "description": "Stages for OpenAI models. Declared default: none, because hosted output is already punctuated and uses keywords for vocabulary. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction, llm_format. 'default' uses what the engine declares; 'none' runs nothing.",
+          "description": "Stages for OpenAI models. Declared default: none, because hosted output is already punctuated and uses keywords for vocabulary. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing, not even LLM Formatting.",
           "type": "string",
           "default": "default",
           "ui_widget": "text_input"
@@ -390,12 +390,12 @@
     {
       "id": "llm_format",
       "title": "LLM Formatting",
-      "description": "Optional llm_format stage after the rule stages: the Local LLM Backend removes fillers and false starts and fixes punctuation and casing. On a timeout, an error, or a reply that adds a word, drops more than fillers, or changes a dictionary word, the rule-pipeline text is typed instead.",
+      "description": "Optional llm_format stage after the rule stages: the Local LLM Backend removes fillers and false starts and fixes punctuation and casing. On a timeout, an error, or a reply that adds or reorders a word, drops more than fillers, changes the layout, or changes a dictionary word, the rule-pipeline text is typed instead.",
       "fields": [
         {
           "id": "enabled",
           "label": "Enabled",
-          "description": "Run the formatting stage for every engine. Off by default. When off, the stage never runs, even if a Pipeline list names it.",
+          "description": "Run the formatting stage for every engine whose Pipeline list is not 'none'. Off by default. When off, the stage never runs, even if a Pipeline list names it.",
           "type": "boolean",
           "default": false,
           "ui_widget": "toggle"
@@ -413,12 +413,20 @@
         {
           "id": "max_dropped_words",
           "label": "Max Dropped Words",
-          "description": "How many words besides fillers (um, like, you know) and repeated words a reply may delete. A reply that deletes more, or adds any word, is discarded.",
+          "description": "How many words besides fillers (um, uh) and repeated words a reply may delete. A reply that deletes more, deletes a negation such as not or never, adds or reorders a word, or adds line breaks, tabs, quotes or markup, is discarded.",
           "type": "number",
           "default": 1,
           "min": 0,
           "max": 10,
           "ui_widget": "number_input"
+        },
+        {
+          "id": "soft_fillers",
+          "label": "Remove Soft Fillers",
+          "description": "Also let the model remove like, so, okay, you know and I mean without counting them against Max Dropped Words. Off by default, because these words often carry meaning.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
         },
         {
           "id": "skip_categories",

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use dictation_config::LlmBackendConfig;
+use tracing::debug;
 
 pub(crate) fn with_deadline<T, F>(thread_name: &str, timeout: Duration, work: F) -> Result<T>
 where
@@ -37,6 +38,18 @@ pub(crate) fn chat_endpoint(backend: &LlmBackendConfig) -> String {
     }
 }
 
+fn is_loopback(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ChatRequest {
     pub system: String,
@@ -62,11 +75,14 @@ pub(crate) fn chat_completion(
         "max_tokens": req.max_tokens,
         "stream": false,
     });
-    let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
-    let mut http = client
-        .post(chat_endpoint(backend))
-        .header("content-type", "application/json")
-        .body(body.to_string());
+    let endpoint = chat_endpoint(backend);
+    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
+    if is_loopback(&endpoint) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
+    let mut http =
+        client.post(&endpoint).header("content-type", "application/json").body(body.to_string());
     if let Some(token) = api_key(backend)? {
         http = http.bearer_auth(token);
     }
@@ -76,12 +92,16 @@ pub(crate) fn chat_completion(
     if !status.is_success() {
         bail!("HTTP {status}: {}", truncate(&text, 300));
     }
-    let parsed: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("invalid chat response: {}", truncate(&text, 300)))?;
-    let content = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(|| anyhow!("chat response has no message content: {}", truncate(&text, 300)))?;
-    Ok(strip_reasoning(content).to_string())
+    let content = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|parsed| parsed["choices"][0]["message"]["content"].as_str().map(str::to_string));
+    match content {
+        Some(content) => Ok(strip_reasoning(&content).to_string()),
+        None => {
+            debug!("unreadable chat response body: {}", truncate(&text, 300));
+            bail!("HTTP {status} reply has no message content ({} bytes)", text.len())
+        }
+    }
 }
 
 fn api_key(backend: &LlmBackendConfig) -> Result<Option<String>> {
@@ -110,9 +130,14 @@ pub(crate) mod mock {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    pub struct Request {
+        pub head: String,
+        pub body: String,
+    }
+
     pub struct MockServer {
         pub url: String,
-        pub requests: Arc<Mutex<Vec<String>>>,
+        pub requests: Arc<Mutex<Vec<Request>>>,
     }
 
     impl MockServer {
@@ -121,7 +146,14 @@ pub(crate) mod mock {
         }
 
         pub fn request_json(&self, index: usize) -> serde_json::Value {
-            serde_json::from_str(&self.requests.lock().unwrap()[index]).unwrap()
+            serde_json::from_str(&self.requests.lock().unwrap()[index].body).unwrap()
+        }
+
+        pub fn request_header(&self, index: usize, name: &str) -> Option<String> {
+            self.requests.lock().unwrap()[index].head.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+            })
         }
     }
 
@@ -133,7 +165,7 @@ pub(crate) mod mock {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let req = read_body(&mut stream);
+                let req = read_request(&mut stream);
                 seen.lock().unwrap().push(req);
                 std::thread::sleep(delay);
                 let reply = format!(
@@ -155,7 +187,7 @@ pub(crate) mod mock {
         serve(200, body, Duration::ZERO)
     }
 
-    fn read_body(stream: &mut std::net::TcpStream) -> String {
+    fn read_request(stream: &mut std::net::TcpStream) -> Request {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -174,11 +206,14 @@ pub(crate) mod mock {
                     })
                     .unwrap_or(0usize);
                 if buf.len() >= end + 4 + len {
-                    return String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+                    return Request {
+                        head: text[..end].to_string(),
+                        body: String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned(),
+                    };
                 }
             }
         }
-        String::new()
+        Request { head: String::new(), body: String::new() }
     }
 }
 
@@ -256,6 +291,87 @@ mod tests {
         let err = call(backend(&server.url), 200).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn api_key_variable_is_sent_as_a_bearer_token() {
+        let server = serve_reply("Hello.");
+        let mut b = backend(&server.url);
+        b.api_key_env = "VOICE_DICTATION_TEST_SET_LLM_KEY".into();
+        std::env::set_var("VOICE_DICTATION_TEST_SET_LLM_KEY", " secret-token ");
+        assert_eq!(call(b, 2000).unwrap(), "Hello.");
+        assert_eq!(
+            server.request_header(0, "authorization").as_deref(),
+            Some("Bearer secret-token")
+        );
+    }
+
+    #[test]
+    fn no_api_key_variable_sends_no_authorization_header() {
+        let server = serve_reply("Hello.");
+        assert_eq!(call(backend(&server.url), 2000).unwrap(), "Hello.");
+        assert_eq!(server.request_header(0, "authorization"), None);
+    }
+
+    #[test]
+    fn unreadable_reply_error_names_its_shape_not_its_text() {
+        let server =
+            serve(200, "{\"choices\":[{\"text\":\"dictated words\"}]}".into(), Duration::ZERO);
+        let err = call(backend(&server.url), 2000).unwrap_err().to_string();
+        assert!(!err.contains("dictated"), "{err}");
+        assert!(err.contains("200") && err.contains("bytes"), "{err}");
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for url in [
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.1.2.3/v1/chat/completions",
+            "http://localhost:11434/v1/chat/completions",
+            "http://LOCALHOST/v1/chat/completions",
+            "http://[::1]:8080/v1/chat/completions",
+        ] {
+            assert!(is_loopback(url), "{url}");
+        }
+        for url in ["http://203.0.113.5:8080/v1", "https://api.example.com/v1", "not a url"] {
+            assert!(!is_loopback(url), "{url}");
+        }
+    }
+
+    const PROXY_CHILD_BACKEND: &str = "VOICE_DICTATION_TEST_PROXY_CHILD_BACKEND";
+
+    #[test]
+    fn loopback_backend_ignores_proxy_variables() {
+        let backend_server = serve_reply("FROM BACKEND");
+        let proxy = serve_reply("FROM PROXY");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "post_processing::llm_client::tests::proxy_child_calls_the_backend",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(PROXY_CHILD_BACKEND, &backend_server.url)
+            .env("HTTP_PROXY", &proxy.url)
+            .env("http_proxy", &proxy.url)
+            .env("ALL_PROXY", &proxy.url)
+            .env("all_proxy", &proxy.url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert_eq!(backend_server.request_count(), 1);
+        assert_eq!(proxy.request_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "run by loopback_backend_ignores_proxy_variables with proxy variables set"]
+    fn proxy_child_calls_the_backend() {
+        let Ok(url) = std::env::var(PROXY_CHILD_BACKEND) else {
+            return;
+        };
+        assert_eq!(call(backend(&url), 2000).unwrap(), "FROM BACKEND");
     }
 
     #[test]
