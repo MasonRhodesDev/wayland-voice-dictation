@@ -12,7 +12,6 @@ use tracing::{info, warn};
 pub struct AudioBackendConfig {
     pub device_name: Option<String>,
     pub sample_rate: u32,
-    pub silence_threshold: f32,
 }
 
 #[derive(Debug, Clone)]
