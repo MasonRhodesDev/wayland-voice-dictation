@@ -105,6 +105,8 @@ Both packages install the binary to `/usr/bin/voice-dictation`, the systemd user
 
 Build dependencies: Rust, `pkg-config`, `clang`, and the development files for ONNX Runtime, PipeWire, ALSA, fontconfig, freetype, libxkbcommon and Wayland. `scripts/check-deps.sh` reports what is missing.
 
+`cargo test` also needs at least one installed font, because the overlay render tests create a window and the font loader panics when fontconfig finds none. A minimal container or CI image needs one added, such as `ttf-dejavu` on Arch or `dejavu-sans-fonts` on Fedora, which are the packages the PKGBUILD and the RPM spec install for their checks.
+
 ```bash
 git clone https://github.com/MasonRhodesDev/wayland-voice-dictation
 cd wayland-voice-dictation
@@ -286,7 +288,7 @@ enable_accessibility_bridge = true
 correction_backend_wezterm = true
 ```
 
-The other sections are `[pipeline]`, `[openai]` and `[llm_correction]`, described below. `config-schema.json` in this repository describes every key.
+The other sections are `[pipeline]`, `[openai]`, `[llm_correction]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
 
 ### Models
 
@@ -376,6 +378,18 @@ timeout_ms = 3000
 ```
 
 An empty `model` turns the stage off. On a timeout, an expired credential, or a reply that is not an edit of the input, the stage keeps the original text and logs a warning.
+
+### Overlay colors
+
+The overlay follows the desktop color scheme and accent color. On Linux it reads `color-scheme` and `accent-color` from the freedesktop settings portal (`org.freedesktop.appearance`) and updates when either changes. On macOS it reads the system appearance and accent color when the overlay appears. When the desktop reports no preference, the overlay keeps its dark surface and white marks. Some desktops report no preference for their light style instead of light. GNOME, for example, writes `default` for its standard style. Under `auto` those desktops keep the dark overlay, so set `color_scheme = "light"` to force the light surface.
+
+```toml
+[appearance]
+color_scheme = "auto"                   # "auto" follows the desktop, "dark" or "light" fixes it
+accent_color = "auto"                   # "auto" follows the desktop, "none" uses the text color, or a hex color such as "#3584e4"
+```
+
+A custom `~/.config/voice-dictation/ui/dictation.slint` follows these only when it declares the `color-scheme` and `accent-color` properties. The `ui/examples/README.md` next to it shows how.
 
 ### Per-app behaviour
 

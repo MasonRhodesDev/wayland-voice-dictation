@@ -10,8 +10,9 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info};
 
 use crate::{
-    apply_state, load_overlay, monitor, spawn_channel_listener, spawn_ui_clock,
-    spawn_ui_file_watcher, user_ui_file, GuiResult, SharedState, Spinner, UiClock,
+    apply_state, load_overlay, monitor, note_desktop_appearance, portal_appearance,
+    spawn_channel_listener, spawn_ui_clock, spawn_ui_file_watcher, user_ui_file,
+    AppearancePreference, CompiledOverlay, GuiResult, SharedState, Spinner, UiClock,
     EXIT_CODE_RELOAD, OVERLAY_COMPONENT,
 };
 
@@ -50,10 +51,11 @@ pub fn run_integrated(
     spectrum_tx: broadcast::Sender<Vec<f32>>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
     runtime_handle: tokio::runtime::Handle,
+    appearance: AppearancePreference,
 ) -> GuiResult<()> {
     info!("Starting slint-gui (integrated mode)");
 
-    let shared_state = Arc::new(RwLock::new(SharedState::default()));
+    let shared_state = Arc::new(RwLock::new(SharedState::new(appearance)));
 
     let (wake_sender, wake_receiver) = layer_shika::calloop::channel::channel();
     let wake = WakeHandle::new(move || {
@@ -76,6 +78,13 @@ pub fn run_integrated(
         clock.clone(),
     );
 
+    let appearance_state = shared_state.clone();
+    let appearance_clock = clock.clone();
+    portal_appearance::spawn_listener(&runtime_handle, move |desktop| {
+        note_desktop_appearance(&appearance_state, desktop);
+        appearance_clock.signal();
+    });
+
     let monitor_clock = clock.clone();
     monitor::spawn_active_monitor_listener(Arc::new(move || monitor_clock.signal()));
 
@@ -84,8 +93,8 @@ pub fn run_integrated(
     spawn_ui_clock(shared_state.clone(), clock.clone());
 
     info!("Creating Wayland layer shell (this may take a few seconds)...");
-    let compilation = match load_overlay(user_ui_file().as_deref()) {
-        Ok((compilation, _)) => Rc::new(compilation),
+    let (compilation, themed) = match load_overlay(user_ui_file().as_deref()) {
+        Ok(CompiledOverlay { compilation, themed, .. }) => (Rc::new(compilation), themed),
         Err(msg) => {
             error!("Failed to load the overlay UI: {msg}");
             let _ = gui_status_tx
@@ -98,6 +107,7 @@ pub fn run_integrated(
     loop {
         match run_shell(
             compilation.clone(),
+            themed,
             shared_state.clone(),
             reload_flag.clone(),
             gui_status_tx.clone(),
@@ -129,6 +139,7 @@ pub fn run_integrated(
 
 fn run_shell(
     compilation: Rc<CompilationResult>,
+    themed: bool,
     shared_state: Arc<RwLock<SharedState>>,
     reload_flag: Arc<AtomicBool>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
@@ -271,7 +282,7 @@ fn run_shell(
                             .unwrap_or(false)
                     };
 
-                    apply_state(component, &state, is_active, spinner_angle);
+                    apply_state(component, &state, themed, is_active, spinner_angle);
                 }
             }
 
