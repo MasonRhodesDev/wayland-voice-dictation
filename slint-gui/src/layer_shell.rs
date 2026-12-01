@@ -1,6 +1,7 @@
 use dictation_types::{GuiControl, GuiState, GuiStatus};
 use hypr_slint_runtime::WakeHandle;
 use layer_shika::prelude::*;
+use slint_interpreter::CompilationResult;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -83,9 +84,20 @@ pub fn run_integrated(
     spawn_ui_clock(shared_state.clone(), clock.clone());
 
     info!("Creating Wayland layer shell (this may take a few seconds)...");
+    let compilation = match load_overlay(user_ui_file().as_deref()) {
+        Ok((compilation, _)) => Rc::new(compilation),
+        Err(msg) => {
+            error!("Failed to load the overlay UI: {msg}");
+            let _ = gui_status_tx
+                .blocking_send(GuiStatus::Error(format!("Overlay UI failed to load: {msg}")));
+            return Err(msg.into());
+        }
+    };
+
     let mut backoff = Duration::from_secs(1);
     loop {
         match run_shell(
+            compilation.clone(),
             shared_state.clone(),
             reload_flag.clone(),
             gui_status_tx.clone(),
@@ -116,16 +128,15 @@ pub fn run_integrated(
 }
 
 fn run_shell(
+    compilation: Rc<CompilationResult>,
     shared_state: Arc<RwLock<SharedState>>,
     reload_flag: Arc<AtomicBool>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
     clock: Arc<UiClock>,
     wake_receiver: &mut Option<layer_shika::calloop::channel::Channel<()>>,
 ) -> GuiResult<()> {
-    let (compilation, _) = load_overlay(user_ui_file().as_deref())?;
-
     info!("Creating Shell from the compiled UI...");
-    let mut runtime = Shell::from_compilation(Rc::new(compilation))
+    let mut runtime = Shell::from_compilation(compilation)
         .surface(OVERLAY_COMPONENT)
         .width(380)
         .height(90)

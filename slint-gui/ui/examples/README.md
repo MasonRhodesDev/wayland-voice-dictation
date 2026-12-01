@@ -1,12 +1,16 @@
 # UI Style Examples
 
-Example styles for the voice dictation overlay. The daemon has `style1-default.slint` built in and
+Example styles for the voice dictation overlay. The daemon has the default style built in and
 shows it when there is no `dictation.slint` in this directory's parent. Copy any style to
 `dictation.slint` there to use it in place of the built-in one.
 
 ## Available Styles
 
 ### style1-default.slint
+A copy of the built-in style. `voice-dictation config` writes it next to this README in your
+config directory. The source tree keeps it as `slint-gui/ui/dictation.slint`, so the repository's
+examples directory has no file by this name.
+
 Full overlay with spectrum visualizer and transcription text.
 - 380x90px rounded rectangle
 - Spectrum bars + text display
