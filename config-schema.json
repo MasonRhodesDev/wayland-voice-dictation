@@ -355,6 +355,93 @@
           "ui_widget": "number_input"
         }
       ]
+    },
+    {
+      "id": "app_styles",
+      "title": "App Styles",
+      "description": "The app focused when recording starts picks a category, and the category picks a writing style.",
+      "fields": [
+        {
+          "id": "overrides",
+          "label": "App Overrides",
+          "description": "Comma-separated app=category pairs that win over the built-in app list, e.g. 'obsidian=editor, com.apple.Notes=chat'. A TOML table such as { obsidian = \"editor\" } also works, and any other type is ignored with a warning. The app is a Linux window class (see 'hyprctl activewindow') or a macOS bundle id, matched case-insensitively. Categories: terminal, editor, chat, browser, email, general.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "terminal",
+          "label": "Terminal Style",
+          "description": "Writing style for terminal emulators. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "editor",
+          "label": "Editor Style",
+          "description": "Writing style for code editors such as VS Code, Zed and Xcode. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: literal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "literal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "chat",
+          "label": "Chat Style",
+          "description": "Writing style for chat apps such as Discord, Slack, Signal and Messages. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: casual.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "casual",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "browser",
+          "label": "Browser Style",
+          "description": "Writing style for web browsers. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "email",
+          "label": "Email Style",
+          "description": "Writing style for email clients such as Thunderbird and Mail. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "general",
+          "label": "General Style",
+          "description": "Writing style for every app outside the other categories. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation and grammar stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        }
+      ]
     }
   ]
 }
