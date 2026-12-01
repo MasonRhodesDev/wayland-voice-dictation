@@ -86,9 +86,28 @@
           "ui_widget": "toggle"
         },
         {
+          "id": "vad_enabled",
+          "label": "Silero VAD",
+          "description": "Detect speech with the Silero neural VAD (the model is downloaded on first start and needs the ONNX Runtime). When off or unavailable, the silence threshold below is used instead.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "vad_threshold",
+          "label": "Silero VAD Threshold",
+          "description": "Speech probability (0.0-1.0) above which Silero counts audio as speech.",
+          "type": "float",
+          "default": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "silence_threshold_db",
-          "label": "Silence Threshold",
-          "description": "Input level in dBFS below which audio counts as silence. Raise it (toward 0) in a noisy room, lower it for a quiet microphone.",
+          "label": "Silence Threshold (dB)",
+          "description": "Level in dBFS a buffer must exceed to count as sound. A session where nothing exceeds it is treated as no audio captured and types nothing. Also the speech threshold of the fallback VAD.",
           "type": "float",
           "default": -60.0,
           "min": -90.0,

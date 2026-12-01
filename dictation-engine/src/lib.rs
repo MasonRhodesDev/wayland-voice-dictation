@@ -54,6 +54,7 @@ trait EngineConfig {
     fn stage_switches(&self) -> StageSwitches;
     fn session_stages(&self, spec: &ModelSpec, engine: &dyn StreamingEngine) -> Vec<Stage>;
     fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions;
+    fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings;
     fn correction_settings(&self) -> platform::CorrectionSettings;
 }
 
@@ -87,6 +88,15 @@ impl EngineConfig for Config {
         EngineOptions { openai: openai_engine::options(&self.openai, &user_dict.app_words()) }
     }
 
+    fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings {
+        vad::VadSettings {
+            silero_enabled: self.daemon.vad_enabled,
+            silero_threshold: self.daemon.vad_threshold,
+            silence_threshold_db: self.daemon.silence_threshold_db,
+            sample_rate,
+        }
+    }
+
     fn correction_settings(&self) -> platform::CorrectionSettings {
         let daemon = &self.daemon;
         platform::CorrectionSettings {
@@ -98,10 +108,6 @@ impl EngineConfig for Config {
             wezterm_backend: daemon.correction_backend_wezterm,
         }
     }
-}
-
-fn db_to_linear(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
 }
 
 async fn watch_dictionary_files(user_dict: Arc<UserDictionary>) -> Result<()> {
@@ -512,6 +518,55 @@ impl Drop for ProcessingGuard {
     }
 }
 
+type LoadedVad = tokio::sync::oneshot::Receiver<Box<dyn vad::VoiceActivityDetector>>;
+
+fn spawn_silero_load(settings: vad::VadSettings) -> Option<LoadedVad> {
+    if !settings.silero_enabled {
+        info!(
+            "VAD: {} at {:.1} dB (Silero disabled)",
+            vad::DB_THRESHOLD,
+            settings.silence_threshold_db
+        );
+        return None;
+    }
+    let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let detector = vad::create_vad(&settings);
+        if detector.name() == vad::SILERO {
+            info!("VAD: {} (speech probability above {})", vad::SILERO, settings.silero_threshold);
+        } else {
+            warn!(
+                "VAD: {} at {:.1} dB (Silero is enabled but unavailable)",
+                detector.name(),
+                settings.silence_threshold_db
+            );
+        }
+        let _ = loaded_tx.send(detector);
+    });
+    Some(loaded_rx)
+}
+
+fn take_loaded_vad(loading: &mut Option<LoadedVad>) -> Option<Box<dyn vad::VoiceActivityDetector>> {
+    use tokio::sync::oneshot::error::TryRecvError;
+    match loading.as_mut()?.try_recv() {
+        Ok(detector) => {
+            *loading = None;
+            Some(detector)
+        }
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Closed) => {
+            *loading = None;
+            None
+        }
+    }
+}
+
+pub fn vad_report() -> vad::VadReport {
+    let config = Config::load().unwrap_or_default();
+    let sample_rate = config.daemon.sample_rate.parse().unwrap_or(16000);
+    vad::VadReport::inspect(config.vad_settings(sample_rate))
+}
+
 pub fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -535,12 +590,6 @@ async fn daemon() -> Result<()> {
         warn!("Invalid sample_rate '{}', defaulting to 16000", config.daemon.sample_rate);
         16000
     });
-
-    let silence_threshold = db_to_linear(config.daemon.silence_threshold_db);
-    info!(
-        "Silence threshold: {:.1}dB ({:.6} linear)",
-        config.daemon.silence_threshold_db, silence_threshold
-    );
 
     info!(
         "Config loaded: audio_device={}, sample_rate={}",
@@ -629,11 +678,7 @@ async fn daemon() -> Result<()> {
     info!("Creating DeviceManager with pre-loaded audio backend...");
     let device_manager_config = DeviceManagerConfig {
         backend_type,
-        backend_config: AudioBackendConfig {
-            device_name: audio_device_name.clone(),
-            sample_rate,
-            silence_threshold,
-        },
+        backend_config: AudioBackendConfig { device_name: audio_device_name.clone(), sample_rate },
         idle_release_timeout_secs: config.daemon.idle_release_timeout_secs,
     };
     let mut device_manager = DeviceManager::new(device_manager_config, audio_tx);
@@ -767,6 +812,11 @@ async fn daemon() -> Result<()> {
         warn!("Failed to notify service manager (Ready): {}", e);
     }
 
+    let vad_settings = config.vad_settings(sample_rate);
+    let silence_threshold_db = vad_settings.silence_threshold_db;
+    let vad = vad_settings.shared_fallback();
+    let mut silero_loading = spawn_silero_load(vad_settings);
+
     let mut daemon_state = DaemonState::Idle;
     let mut session: Option<RecordingSession> = None;
     let mut audio_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -879,6 +929,18 @@ async fn daemon() -> Result<()> {
                             let trailing_buffer_ms = config.daemon.trailing_buffer_ms;
                             let health_clone = Arc::clone(&health_state);
                             let audio_notify_tx = Arc::clone(&audio_notify);
+                            if let Some(loaded) = take_loaded_vad(&mut silero_loading) {
+                                *vad.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    loaded;
+                            }
+                            let mut session_vad =
+                                vad::SessionVad::begin(&vad, silence_threshold_db);
+                            let mut audible_gate = vad::AudibleGate::new(silence_threshold_db);
+                            info!(
+                                "Session VAD: {} (audio is kept from the first buffer above {:.1} dB)",
+                                session_vad.name(),
+                                silence_threshold_db
+                            );
                             audio_task = Some(tokio::spawn(async move {
                                 let mut buffer = Vec::new();
                                 let trailing_duration = Duration::from_millis(trailing_buffer_ms);
@@ -921,8 +983,11 @@ async fn daemon() -> Result<()> {
                                                         let _ = spectrum_tx_clone.send(chunk);
                                                     }
 
-                                                    if let Err(e) = engine_clone.process_audio(&samples) {
-                                                        error!("Processing error: {}", e);
+                                                    session_vad.observe(&samples);
+                                                    if let Some(audio) = audible_gate.admit(samples) {
+                                                        if let Err(e) = engine_clone.process_audio(&audio) {
+                                                            error!("Processing error: {}", e);
+                                                        }
                                                     }
                                                     audio_notify_tx.notify_one();
                                                 }
@@ -932,6 +997,7 @@ async fn daemon() -> Result<()> {
                                         _ = tokio::time::sleep(Duration::from_millis(10)), if trailing_deadline.is_some() => {}
                                     }
                                 }
+                                info!("Session audio ({})", session_vad.summary(sample_rate));
                                 debug!("Audio task: exiting gracefully");
                             }));
 

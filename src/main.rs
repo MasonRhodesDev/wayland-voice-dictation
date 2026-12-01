@@ -925,6 +925,8 @@ fn diagnose() -> Result<(), Box<dyn std::error::Error>> {
                 || t.starts_with("preview_model")
                 || t.starts_with("final_model")
                 || t.starts_with("audio_device")
+                || t.starts_with("vad_")
+                || t.starts_with("silence_threshold_db")
             {
                 println!("  {}", t);
                 shown_any = true;
@@ -948,6 +950,9 @@ fn diagnose() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Encoder:   {}", if encoder_exists { "found" } else { "MISSING" });
     println!("  Decoder:   {}", if decoder_exists { "found" } else { "MISSING" });
     println!("  Vocab:     {}", if vocab_exists { "found" } else { "MISSING" });
+
+    println!("\nVoice activity detection:");
+    print!("{}", dictation_engine::vad_report());
 
     let debug_enabled = std::env::var("VOICE_DICTATION_DEBUG_AUDIO")
         .map(|v| v == "1" || v.to_lowercase() == "true")
@@ -1180,4 +1185,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundled_schema_loads_in_the_config_tui() {
+        let schema = schema_tui::SchemaParser::from_string(CONFIG_SCHEMA).expect("schema parses");
+        let daemon_fields: Vec<&str> = schema
+            .sections
+            .iter()
+            .filter(|section| section.id == "daemon")
+            .flat_map(|section| section.fields.iter().map(|field| field.id.as_str()))
+            .collect();
+        for id in ["vad_enabled", "vad_threshold", "silence_threshold_db"] {
+            assert!(daemon_fields.contains(&id), "schema is missing daemon.{id}");
+        }
+    }
 }
