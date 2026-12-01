@@ -355,6 +355,33 @@
           "ui_widget": "number_input"
         }
       ]
+    },
+    {
+      "id": "appearance",
+      "title": "Appearance",
+      "description": "Overlay colors. By default the overlay follows the desktop, read from the freedesktop appearance portal on Linux and the system appearance on macOS. When the desktop reports nothing, the overlay is dark with white marks. A custom dictation.slint follows these settings only if it declares the color-scheme and accent-color properties.",
+      "fields": [
+        {
+          "id": "color_scheme",
+          "label": "Color Scheme",
+          "description": "auto follows the desktop light or dark preference, and dark or light fixes it.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["auto", "dark", "light"]
+          },
+          "default": "auto",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "accent_color",
+          "label": "Accent Color",
+          "description": "Color of the spectrum bars, spinner and progress bar. auto uses the desktop accent color when there is one, none uses the text color, and a hex color such as #3584e4 fixes it.",
+          "type": "string",
+          "default": "auto",
+          "ui_widget": "text_input"
+        }
+      ]
     }
   ]
 }

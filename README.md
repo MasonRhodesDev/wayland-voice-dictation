@@ -286,7 +286,7 @@ enable_accessibility_bridge = true
 correction_backend_wezterm = true
 ```
 
-The other sections are `[pipeline]`, `[openai]` and `[llm_correction]`, described below. `config-schema.json` in this repository describes every key.
+The other sections are `[pipeline]`, `[openai]`, `[llm_correction]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
 
 ### Models
 
@@ -376,6 +376,18 @@ timeout_ms = 3000
 ```
 
 An empty `model` turns the stage off. On a timeout, an expired credential, or a reply that is not an edit of the input, the stage keeps the original text and logs a warning.
+
+### Overlay colors
+
+The overlay follows the desktop color scheme and accent color. On Linux it reads `color-scheme` and `accent-color` from the freedesktop settings portal (`org.freedesktop.appearance`) and updates when either changes. On macOS it reads the system appearance and accent color when the overlay appears. When the desktop reports no preference, the overlay keeps its dark surface and white marks.
+
+```toml
+[appearance]
+color_scheme = "auto"                   # "auto" follows the desktop, "dark" or "light" fixes it
+accent_color = "auto"                   # "auto" follows the desktop, "none" uses the text color, or a hex color such as "#3584e4"
+```
+
+A custom `~/.config/voice-dictation/ui/dictation.slint` follows these only when it declares the `color-scheme` and `accent-color` properties. The `ui/examples/README.md` next to it shows how.
 
 ### Per-app behaviour
 

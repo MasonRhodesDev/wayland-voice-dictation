@@ -1,7 +1,7 @@
 use dictation_types::{GuiControl, GuiState, GuiStatus};
 use hypr_slint_runtime::{IdleScheduler, WaitDecision, WakeHandle};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use slint_interpreter::{CompilationResult, ComponentDefinition, ComponentInstance, Value};
+use slint_interpreter::{ComponentDefinition, ComponentInstance, Value};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,9 @@ mod macos;
 mod monitor;
 #[cfg(any(target_os = "macos", test))]
 mod placement;
+#[cfg(target_os = "linux")]
+mod portal_appearance;
+mod theme;
 
 #[cfg(target_os = "linux")]
 pub use layer_shell::run_integrated;
@@ -25,6 +28,9 @@ pub use layer_shell::run_integrated;
 pub use macos::{attach_overlay, init, quit, run_on_ui_thread, run_until_quit};
 #[cfg(target_os = "linux")]
 pub use monitor::get_active_monitor_sync;
+pub use theme::{AppearancePreference, ColorScheme, DesktopAppearance, Rgb};
+
+use theme::{declares_theme, Theme};
 
 pub struct SharedState {
     pub gui_state: GuiState,
@@ -34,6 +40,29 @@ pub struct SharedState {
     pub fade: f32,
     pub pre_listening: bool,
     pub typing_progress: f32,
+    pub appearance: AppearancePreference,
+    pub desktop_appearance: DesktopAppearance,
+}
+
+impl SharedState {
+    fn new(appearance: AppearancePreference) -> Self {
+        Self { appearance, ..Self::default() }
+    }
+
+    fn theme(&self) -> Theme {
+        self.appearance.resolve(self.desktop_appearance)
+    }
+}
+
+fn note_desktop_appearance(shared_state: &RwLock<SharedState>, desktop: DesktopAppearance) {
+    if let Ok(mut state) = shared_state.write() {
+        let before = state.theme();
+        state.desktop_appearance = desktop;
+        let after = state.theme();
+        if after != before {
+            info!("Overlay theme: {after:?}");
+        }
+    }
 }
 
 struct UiClock {
@@ -73,6 +102,8 @@ impl Default for SharedState {
             fade: 1.0,
             pre_listening: false,
             typing_progress: 0.0,
+            appearance: AppearancePreference::default(),
+            desktop_appearance: DesktopAppearance::default(),
         }
     }
 }
@@ -345,7 +376,13 @@ const BUILT_IN_UI_NAME: &str = "built-in dictation.slint";
 
 const BUILT_IN_UI: &str = include_str!("../ui/dictation.slint");
 
-type CompiledOverlay = (CompilationResult, ComponentDefinition);
+struct CompiledOverlay {
+    #[cfg(target_os = "linux")]
+    compilation: slint_interpreter::CompilationResult,
+    #[cfg(any(target_os = "macos", test))]
+    definition: ComponentDefinition,
+    themed: bool,
+}
 
 fn user_ui_file() -> Option<PathBuf> {
     get_ui_config_dir().map(|dir| dir.join(USER_UI_FILE))
@@ -357,6 +394,12 @@ fn load_overlay(user_ui: Option<&Path>) -> std::result::Result<CompiledOverlay, 
         match compile_overlay(&ui_file, None) {
             Ok(overlay) => {
                 info!("Loaded UI from: {ui_file}");
+                if !overlay.themed {
+                    info!(
+                        "{ui_file} does not declare <string> color-scheme and <color> \
+                         accent-color, so it keeps its own colors instead of the desktop's"
+                    );
+                }
                 return Ok(overlay);
             }
             Err(e) => error!("{e}; using the built-in UI instead"),
@@ -395,7 +438,14 @@ fn compile_overlay(
         .component(OVERLAY_COMPONENT)
         .ok_or_else(|| format!("UI '{ui_file}' defines no {OVERLAY_COMPONENT} component"))?;
     check_ui_contract(ui_file, &definition)?;
-    Ok((compilation, definition))
+    let themed = declares_theme(&definition);
+    Ok(CompiledOverlay {
+        #[cfg(target_os = "linux")]
+        compilation,
+        #[cfg(any(target_os = "macos", test))]
+        definition,
+        themed,
+    })
 }
 
 fn check_ui_contract(
@@ -447,9 +497,13 @@ fn set_ui_property(component: &ComponentInstance, name: &str, value: Value) {
 fn apply_state(
     component: &ComponentInstance,
     state: &SharedState,
+    themed: bool,
     is_active: bool,
     spinner_angle: f32,
 ) {
+    if themed {
+        state.theme().apply(component);
+    }
     let mode = if is_active { state_to_mode(state.gui_state) } else { 0 };
     set_ui_property(component, "mode", Value::Number(mode as f64));
     if !is_active {
@@ -558,7 +612,8 @@ mod idle_tests {
     }
 
     fn shows_the_user_copy(user_ui: Option<&Path>) -> bool {
-        let (_, definition) = load_overlay(user_ui).unwrap_or_else(|e| panic!("{e}"));
+        let CompiledOverlay { definition, .. } =
+            load_overlay(user_ui).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(check_ui_contract("loaded UI", &definition), Ok(()));
         let properties: Vec<String> = definition.properties().map(|(name, _)| name).collect();
         properties.iter().any(|name| name == USER_COPY_MARKER)
@@ -602,15 +657,75 @@ mod idle_tests {
     }
 
     #[test]
+    fn a_user_copy_without_theme_properties_still_overrides_the_built_in_ui() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USER_UI_FILE);
+        std::fs::write(&path, current_user_copy()).expect("write user copy");
+        let overlay = load_overlay(Some(&path)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(overlay.definition.properties().any(|(name, _)| name == USER_COPY_MARKER));
+        assert!(!overlay.themed);
+    }
+
+    #[test]
+    fn a_user_copy_that_declares_the_theme_properties_follows_the_desktop() {
+        let themed = user_copy(
+            "in property <float> spinner-angle; in property <float> progress;
+             in property <string> color-scheme; in property <color> accent-color;",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(USER_UI_FILE);
+        std::fs::write(&path, themed).expect("write user copy");
+        let overlay = load_overlay(Some(&path)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(overlay.definition.properties().any(|(name, _)| name == USER_COPY_MARKER));
+        assert!(overlay.themed);
+    }
+
+    #[test]
+    fn theme_properties_of_the_wrong_type_are_not_set() {
+        let mistyped = user_copy(
+            "in property <float> spinner-angle; in property <float> progress;
+             in property <int> color-scheme; in property <color> accent-color;",
+        );
+        let overlay =
+            compile_overlay("mistyped.slint", Some(mistyped)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!overlay.themed);
+    }
+
+    const SHIPPED_UIS: [(&str, &str); 2] = [
+        (BUILT_IN_UI_NAME, BUILT_IN_UI),
+        ("style2-minimal.slint", include_str!("../ui/examples/style2-minimal.slint")),
+    ];
+
+    #[test]
     fn every_shipped_ui_is_a_frameless_dictation_window_with_the_full_contract() {
-        for (ui_file, source) in [
-            (BUILT_IN_UI_NAME, BUILT_IN_UI),
-            ("style2-minimal.slint", include_str!("../ui/examples/style2-minimal.slint")),
-        ] {
-            if let Err(e) = compile_overlay(ui_file, Some(source.to_string())) {
-                panic!("{e}");
-            }
+        for (ui_file, source) in SHIPPED_UIS {
+            let overlay = compile_overlay(ui_file, Some(source.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(overlay.themed, "{ui_file} ignores the desktop color scheme");
             assert!(source.contains("no-frame: true;"), "{ui_file} would show a title bar");
+        }
+    }
+
+    #[test]
+    fn every_shipped_ui_defaults_to_todays_dark_colors_and_has_no_other_literal_colors() {
+        for (ui_file, source) in SHIPPED_UIS {
+            assert!(
+                source.contains("in property <string> color-scheme: \"dark\";"),
+                "{ui_file} must start dark"
+            );
+            assert!(
+                source.contains("in property <color> accent-color: transparent;"),
+                "{ui_file} must start without an accent"
+            );
+            let literal_colors: Vec<&str> = source
+                .lines()
+                .filter(|line| {
+                    line.contains("white")
+                        || line.contains("black")
+                        || (line.contains('#') && !line.contains("light-scheme ? #"))
+                })
+                .collect();
+            assert!(literal_colors.is_empty(), "{ui_file} hardcodes {literal_colors:?}");
         }
     }
 
@@ -625,5 +740,102 @@ mod idle_tests {
         );
         assert_eq!(spinner.advance(GuiState::Hidden, start + Duration::from_secs(5)), 90.0);
         assert_eq!(spinner.advance(GuiState::Typing, start + Duration::from_secs(6)), 90.0);
+    }
+}
+
+#[cfg(test)]
+mod theme_render_tests {
+    use super::*;
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+    };
+    use slint::platform::{Platform, WindowAdapter};
+    use slint::{ComponentHandle, PhysicalSize, PlatformError};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use theme::DesktopAppearance;
+
+    const WIDTH: u32 = 380;
+    const HEIGHT: u32 = 90;
+    const RED: Rgb = Rgb { red: 0xff, green: 0, blue: 0 };
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn render(
+        window: &MinimalSoftwareWindow,
+        definition: &ComponentDefinition,
+        desktop: DesktopAppearance,
+    ) -> Vec<PremultipliedRgbaColor> {
+        let instance = definition.create().expect("create the overlay");
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        let state = SharedState {
+            gui_state: GuiState::Listening,
+            spectrum_values: vec![1.0; 8],
+            desktop_appearance: desktop,
+            ..SharedState::default()
+        };
+        apply_state(&instance, &state, true, true, 0.0);
+        instance.show().expect("show the overlay");
+        let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * HEIGHT) as usize];
+        window.request_redraw();
+        assert!(window.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, WIDTH as usize);
+        }));
+        instance.hide().expect("hide the overlay");
+        buffer
+    }
+
+    fn surface(buffer: &[PremultipliedRgbaColor]) -> (u8, u8, u8) {
+        let mut counts: HashMap<(u8, u8, u8, u8), usize> = HashMap::new();
+        for pixel in buffer.iter().filter(|pixel| pixel.alpha > 0) {
+            *counts.entry((pixel.red, pixel.green, pixel.blue, pixel.alpha)).or_default() += 1;
+        }
+        let ((red, green, blue, _), _) =
+            counts.into_iter().max_by_key(|(_, count)| *count).expect("the overlay drew nothing");
+        (red, green, blue)
+    }
+
+    fn red_pixels(buffer: &[PremultipliedRgbaColor]) -> usize {
+        buffer.iter().filter(|p| p.red > 150 && p.green < 40 && p.blue < 40).count()
+    }
+
+    #[test]
+    fn shipped_uis_draw_todays_dark_overlay_by_default_and_follow_scheme_and_accent() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone())))
+            .expect("headless platform");
+
+        for (ui_file, source) in [
+            (BUILT_IN_UI_NAME, BUILT_IN_UI),
+            ("style2-minimal.slint", include_str!("../ui/examples/style2-minimal.slint")),
+        ] {
+            let overlay = compile_overlay(ui_file, Some(source.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+
+            let fallback = render(&window, &overlay.definition, DesktopAppearance::default());
+            let (red, green, blue) = surface(&fallback);
+            assert!(
+                red < 10 && green < 10 && blue < 10,
+                "{ui_file} fallback surface {red},{green},{blue}"
+            );
+            assert_eq!(red_pixels(&fallback), 0, "{ui_file} drew an accent without one");
+
+            let light = DesktopAppearance { scheme: Some(ColorScheme::Light), accent: None };
+            let (red, green, blue) = surface(&render(&window, &overlay.definition, light));
+            assert!(
+                red > 200 && green > 200 && blue > 200,
+                "{ui_file} light surface {red},{green},{blue}"
+            );
+
+            let accented = DesktopAppearance { scheme: None, accent: Some(RED) };
+            let drawn = render(&window, &overlay.definition, accented);
+            assert!(red_pixels(&drawn) > 100, "{ui_file} ignored the accent color");
+        }
     }
 }

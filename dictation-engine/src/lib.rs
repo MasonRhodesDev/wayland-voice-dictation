@@ -695,8 +695,12 @@ async fn daemon() -> Result<()> {
     device_manager.spawn_device_watcher();
 
     info!("Spawning integrated GUI...");
-    let overlay =
-        platform::spawn_overlay(gui_control_tx.clone(), spectrum_tx.clone(), gui_status_tx);
+    let overlay = platform::spawn_overlay(
+        gui_control_tx.clone(),
+        spectrum_tx.clone(),
+        gui_status_tx,
+        slint_gui::AppearancePreference::from_config(&config.appearance),
+    );
 
     let gui_init_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut gui_available = false;
