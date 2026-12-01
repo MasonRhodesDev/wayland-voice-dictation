@@ -254,6 +254,32 @@ To compare engines or stage lists on one recording, convert it to 16 kHz mono an
 voice-dictation transcribe-file clip.wav --model parakeet:default --stages none --paced
 ```
 
+### Context biasing
+
+Context biasing makes one recording prefer the unusual words on your screen, such as `hotword_trie` or `hyprctl`. It is off by default:
+
+```toml
+[daemon]
+enable_context_biasing = true
+context_focused_field = true
+context_terminal_pane = true
+context_window_title = true
+context_max_words = 40
+```
+
+When a recording starts, audio capture begins first. In the background the daemon reads the window it will type into: up to 2000 characters around the cursor of the focused text field over AT-SPI (password fields are skipped), the visible text of the active wezterm pane, and the window title. A source that takes longer than 300 ms is skipped. The daemon keeps up to `context_max_words` distinctive words: identifiers and words outside the English dictionary. Common words, typos of common words, numbers, hashes and terminal noise are dropped. When the list is full, the focused field ranks above the terminal pane, and the pane ranks above the title.
+
+The words bias that recording only:
+
+- The `parakeet:ctc-direct` engine boosts them in beam search at half the weight of a `hotwords.txt` entry.
+- The `fuzzy_vocab` stage matches them exactly, or as a split identifier, and restores their on-screen spelling, so "hotword trie" becomes `hotword_trie`. They are never matched fuzzily, so a similar on-screen word cannot pull correct speech toward it. Your dictionary wins when both have the same word.
+
+The words stay in memory and are dropped when the recording ends. They are never written to the user dictionary or any file, and only their count is logged at info level.
+
+Nothing leaves the machine unless you also set `keywords_from_context = true` under `[openai]` while using an OpenAI engine. Then each batch transcription request (the `gpt-transcribe` models, and the realtime engine's batch fallback) carries this recording's context words as `keywords[]` hints, within the 100 keyword limit after your own keywords. OpenAI gets only the filtered words, never the raw title, pane or field text. The realtime websocket session never receives them, and the `llm_correction` stage never receives them either.
+
+The focused field source is Linux only and needs accessibility on for GTK apps (`enable_accessibility_bridge`). On macOS the window title is not read, so the terminal pane source has no pane to match there yet.
+
 ### LLM correction
 
 The `llm_correction` stage sends the final text to a model on Amazon Bedrock. It applies spoken self-corrections such as "scratch that" and fixes glossary terms. Add it to a `[pipeline]` list and set the model:

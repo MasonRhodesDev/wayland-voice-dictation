@@ -7,12 +7,14 @@ use tokenizers::Tokenizer;
 use tracing::{debug, info};
 
 use crate::chunking::{transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult};
+use crate::context::ContextBias;
 use crate::ctc_features;
 use crate::engine::TranscriptionEngine;
-use crate::hotword_trie::{self, HotwordTrie};
+use crate::hotword_trie::{self, HotwordEntry, HotwordTrie};
 
 const BLANK_TOKEN_ID: u32 = 1024;
 const DEFAULT_BEAM_WIDTH: usize = 10;
+const CONTEXT_BOOST_SCORE: f32 = 1.0;
 
 const MIN_AUDIO_SAMPLES: usize = 2400;
 const RETRANSCRIBE_THRESHOLD: usize = 4800;
@@ -20,7 +22,10 @@ const RETRANSCRIBE_THRESHOLD: usize = 4800;
 pub struct CtcDirectEngine {
     session: Arc<Mutex<Session>>,
     tokenizer: Arc<Tokenizer>,
-    hotword_trie: Arc<HotwordTrie>,
+    user_hotwords: Vec<(HotwordEntry, Vec<u32>)>,
+    base_trie: Arc<HotwordTrie>,
+    context: ContextBias,
+    context_trie: Mutex<(u64, Arc<HotwordTrie>)>,
     beam_width: usize,
     audio_buffer: Arc<Mutex<Vec<i16>>>,
     sample_rate: u32,
@@ -30,7 +35,7 @@ pub struct CtcDirectEngine {
 }
 
 impl CtcDirectEngine {
-    pub fn new(model_dir: PathBuf, sample_rate: u32) -> Result<Self> {
+    pub fn new(model_dir: PathBuf, sample_rate: u32, context: ContextBias) -> Result<Self> {
         if sample_rate != 16000 {
             anyhow::bail!("CtcDirectEngine requires 16 kHz audio, got {} Hz", sample_rate);
         }
@@ -52,16 +57,20 @@ impl CtcDirectEngine {
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e))?;
         info!("Tokenizer loaded from {:?}", tokenizer_path);
 
-        let hotwords_path = hotword_trie::default_hotwords_path();
-        let hotword_trie = load_hotword_trie(Some(hotwords_path), &tokenizer_path)?;
-        info!("Hotword trie loaded ({} entries)", hotword_trie.len());
+        let user_hotwords =
+            load_hotword_entries(&hotword_trie::default_hotwords_path(), &tokenizer)?;
+        let base_trie = Arc::new(HotwordTrie::from_token_sequences(&user_hotwords));
+        info!("Hotword trie loaded ({} entries)", base_trie.len());
 
         let chunk_config = ChunkConfig::new(30, 2, sample_rate);
 
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
             tokenizer: Arc::new(tokenizer),
-            hotword_trie: Arc::new(hotword_trie),
+            user_hotwords,
+            context_trie: Mutex::new((0, Arc::clone(&base_trie))),
+            base_trie,
+            context,
             beam_width: DEFAULT_BEAM_WIDTH,
             audio_buffer: Arc::new(Mutex::new(Vec::with_capacity(480_000))),
             sample_rate,
@@ -69,6 +78,30 @@ impl CtcDirectEngine {
             last_transcribed_len: Arc::new(Mutex::new(0)),
             chunk_config,
         })
+    }
+
+    fn active_trie(&self) -> Arc<HotwordTrie> {
+        let (version, words) = self.context.snapshot();
+        let Ok(mut cached) = self.context_trie.lock() else {
+            return Arc::clone(&self.base_trie);
+        };
+        if cached.0 != version {
+            let hotwords = words.hotwords();
+            let trie = if hotwords.is_empty() {
+                Arc::clone(&self.base_trie)
+            } else {
+                let context = tokenize_hotwords(
+                    &self.tokenizer,
+                    hotwords
+                        .into_iter()
+                        .map(|text| HotwordEntry { text, boost_score: CONTEXT_BOOST_SCORE }),
+                );
+                Arc::new(merge_hotwords(context, &self.user_hotwords))
+            };
+            debug!("CtcDirect: hotword trie now has {} entries", trie.len());
+            *cached = (version, trie);
+        }
+        Arc::clone(&cached.1)
     }
 
     fn transcribe_chunk(&self, samples: &[i16]) -> Result<String> {
@@ -114,7 +147,7 @@ impl CtcDirectEngine {
                 .map_err(|e| anyhow::anyhow!("Failed to create logits array: {}", e))?
         };
 
-        let token_ids = ctc_beam_search_decode(&logits_2d, &self.hotword_trie, self.beam_width)?;
+        let token_ids = ctc_beam_search_decode(&logits_2d, &self.active_trie(), self.beam_width)?;
 
         if token_ids.is_empty() {
             return Ok(String::new());
@@ -430,26 +463,23 @@ fn top_k_tokens(log_probs: &[f32], k: usize, blank_id: u32) -> Vec<(u32, f32)> {
     indexed
 }
 
-fn load_hotword_trie(
-    hotwords_path: Option<PathBuf>,
-    tokenizer_path: &std::path::Path,
-) -> Result<HotwordTrie> {
-    let path = hotwords_path.unwrap_or_else(hotword_trie::default_hotwords_path);
-
+fn load_hotword_entries(
+    path: &std::path::Path,
+    tokenizer: &Tokenizer,
+) -> Result<Vec<(HotwordEntry, Vec<u32>)>> {
     if !path.exists() {
         info!("No hotwords file at {}, hotword boosting disabled", path.display());
-        return Ok(HotwordTrie::empty());
+        return Ok(Vec::new());
     }
+    let entries = hotword_trie::parse_hotwords_file(path)?;
+    Ok(tokenize_hotwords(tokenizer, entries))
+}
 
-    let entries = hotword_trie::parse_hotwords_file(&path)?;
-    if entries.is_empty() {
-        return Ok(HotwordTrie::empty());
-    }
-
-    let tokenizer = Tokenizer::from_file(tokenizer_path)
-        .map_err(|e| anyhow::anyhow!("Failed to load tokenizer for hotwords: {}", e))?;
-
-    let mut token_sequences: Vec<(hotword_trie::HotwordEntry, Vec<u32>)> = Vec::new();
+fn tokenize_hotwords(
+    tokenizer: &Tokenizer,
+    entries: impl IntoIterator<Item = HotwordEntry>,
+) -> Vec<(HotwordEntry, Vec<u32>)> {
+    let mut token_sequences = Vec::new();
     for entry in entries {
         match tokenizer.encode(entry.text.as_str(), false) {
             Ok(encoding) => {
@@ -462,8 +492,15 @@ fn load_hotword_trie(
             }
         }
     }
+    token_sequences
+}
 
-    Ok(HotwordTrie::from_token_sequences(&token_sequences))
+fn merge_hotwords(
+    mut context: Vec<(HotwordEntry, Vec<u32>)>,
+    user: &[(HotwordEntry, Vec<u32>)],
+) -> HotwordTrie {
+    context.extend_from_slice(user);
+    HotwordTrie::from_token_sequences(&context)
 }
 
 #[cfg(test)]
@@ -606,6 +643,58 @@ mod tests {
             });
 
         Ok(best.tokens)
+    }
+
+    fn ambiguous_logits() -> Array2<f32> {
+        let mut logits = Array2::<f32>::from_elem((2, BLANK_TOKEN_ID as usize + 1), -10.0);
+        logits[[0, 5]] = 5.0;
+        logits[[0, 3]] = 4.5;
+        logits[[1, BLANK_TOKEN_ID as usize]] = 10.0;
+        logits
+    }
+
+    fn entry(text: &str, boost_score: f32, ids: Vec<u32>) -> (HotwordEntry, Vec<u32>) {
+        (HotwordEntry { text: text.into(), boost_score }, ids)
+    }
+
+    #[test]
+    fn a_context_hotword_wins_an_ambiguous_frame() {
+        let base = merge_hotwords(Vec::new(), &[]);
+        assert_eq!(ctc_beam_search_decode(&ambiguous_logits(), &base, 10).unwrap(), vec![5]);
+
+        let with_context =
+            merge_hotwords(vec![entry("hyprctl", CONTEXT_BOOST_SCORE, vec![3])], &[]);
+        assert_eq!(
+            ctc_beam_search_decode(&ambiguous_logits(), &with_context, 10).unwrap(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn without_context_decoding_matches_the_user_trie() {
+        let user = vec![entry("kubectl", 2.0, vec![7, 8])];
+        let base = HotwordTrie::from_token_sequences(&user);
+        let merged = merge_hotwords(Vec::new(), &user);
+        assert_eq!(
+            ctc_beam_search_decode(&ambiguous_logits(), &base, 10).unwrap(),
+            ctc_beam_search_decode(&ambiguous_logits(), &merged, 10).unwrap()
+        );
+        assert_eq!(merged.len(), base.len());
+    }
+
+    #[test]
+    fn merged_trie_holds_context_and_user_hotwords() {
+        let user = vec![entry("kubectl", 2.0, vec![1, 2])];
+        let context = vec![
+            entry("hyprctl", CONTEXT_BOOST_SCORE, vec![3]),
+            entry("kubectl", CONTEXT_BOOST_SCORE, vec![1, 2]),
+        ];
+        let trie = merge_hotwords(context, &user);
+        assert_eq!(trie.len(), 3);
+        assert!(trie.query(&[3]).is_complete);
+        assert!(trie.query(&[1, 2]).is_complete);
+        assert_eq!(trie.boost_for_token(&[], 1), 1.0);
+        assert_eq!(trie.boost_for_token(&[], 3), CONTEXT_BOOST_SCORE);
     }
 
     #[test]

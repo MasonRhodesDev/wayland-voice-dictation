@@ -32,8 +32,12 @@ mod text_edits;
 mod tray_menu;
 
 #[cfg(feature = "correction")]
+pub(crate) use correction::wezterm_cli;
+#[cfg(feature = "correction")]
 pub use correction::CorrectionLearning;
 pub use idle::{inhibit_idle, IdleInhibitor};
+#[cfg(feature = "correction")]
+pub(crate) use imp::correction::WEZTERM_APP_ID;
 pub use imp::{
     audio_hotplug_dir, check_runtime_dependencies, copy_to_clipboard, daemon_exe, daemon_running,
     missing_permissions, notify_ready, notify_watchdog, pause_media_if_playing,

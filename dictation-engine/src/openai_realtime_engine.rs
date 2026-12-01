@@ -512,6 +512,56 @@ mod tests {
         assert!(request.to_lowercase().contains("authorization: bearer test-key"));
     }
 
+    fn bias_with(word: &str) -> crate::context::ContextBias {
+        let bias = crate::context::ContextBias::default();
+        let words = crate::context::ContextWords::spelled(&[(word, word)]);
+        assert!(bias.begin_session().publish(words));
+        bias
+    }
+
+    async fn batch_request(options: &OpenAiOptions) -> String {
+        let (url, server) = mock_batch_server().await;
+        let options = OpenAiOptions { transcriptions_url: Some(url), ..options.clone() };
+        let text = openai_engine::transcribe(
+            &reqwest::Client::new(),
+            "test-key",
+            FALLBACK_MODEL,
+            &[100i16; 1600],
+            16_000,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "fallback text");
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_requests_carry_context_words_only_when_enabled() {
+        let bias = bias_with("hyprctl");
+        let off = OpenAiOptions { keywords: vec!["WorkOS".into()], ..OpenAiOptions::default() };
+        let request = batch_request(&off).await;
+        assert!(request.contains("WorkOS"));
+        assert!(!request.contains("hyprctl"));
+
+        let on = OpenAiOptions { context: Some(bias), ..off };
+        let request = batch_request(&on).await;
+        assert!(request.contains("WorkOS"));
+        assert!(request.contains("hyprctl"));
+    }
+
+    #[test]
+    fn the_realtime_session_never_carries_context_words() {
+        let opts = OpenAiOptions {
+            keywords: vec!["WorkOS".into()],
+            context: Some(bias_with("hyprctl")),
+            ..OpenAiOptions::default()
+        };
+        let update = session_update("gpt-live-transcribe", &opts).to_string();
+        assert!(update.contains("WorkOS"));
+        assert!(!update.contains("hyprctl"));
+    }
+
     #[tokio::test]
     async fn reset_discards_the_session() {
         let opts = OpenAiOptions {
