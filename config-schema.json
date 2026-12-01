@@ -126,6 +126,16 @@
           "ui_widget": "number_input"
         },
         {
+          "id": "min_hold_ms",
+          "label": "Push-to-Talk Minimum Hold",
+          "description": "A push-to-talk release (voice-dictation release) sooner than this many milliseconds after the press is an accidental tap: the session is cancelled and nothing is typed. Toggle and confirm are not affected. Set to 0 to turn the check off.",
+          "type": "number",
+          "default": 250,
+          "min": 0,
+          "max": 2000,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "media_resume_delay_ms",
           "label": "Media Resume Delay",
           "description": "Delay in milliseconds before resuming paused media after recording stops",

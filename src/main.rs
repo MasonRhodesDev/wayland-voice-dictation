@@ -34,6 +34,10 @@ enum Commands {
     Confirm,
     #[command(about = "Toggle recording (start if stopped, confirm if recording)")]
     Toggle,
+    #[command(
+        about = "Push-to-talk release: confirm a held start, cancel a tap shorter than min_hold_ms"
+    )]
+    Release,
     #[command(about = "Show current status")]
     Status,
     #[command(about = "Open configuration TUI")]
@@ -311,6 +315,10 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
     }
     Ok(())
+}
+
+fn release_recording() -> Result<(), Box<dyn std::error::Error>> {
+    send(ControlRequest::Release)
 }
 
 fn show_status() {
@@ -1061,6 +1069,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Toggle => {
             toggle_recording()?;
+        }
+        Commands::Release => {
+            release_recording()?;
         }
         Commands::Status => {
             show_status();

@@ -28,6 +28,7 @@ pub struct DaemonConfig {
     pub vad_enabled: bool,
     pub vad_threshold: f32,
     pub trailing_buffer_ms: u64,
+    pub min_hold_ms: u64,
     pub audio_backend: String,
     pub idle_release_timeout_secs: u64,
     pub media_resume_delay_ms: u64,
@@ -55,6 +56,7 @@ impl Default for DaemonConfig {
             vad_enabled: true,
             vad_threshold: 0.5,
             trailing_buffer_ms: 750,
+            min_hold_ms: 250,
             audio_backend: "auto".to_string(),
             idle_release_timeout_secs: 30,
             media_resume_delay_ms: 25,
@@ -198,6 +200,13 @@ mod tests {
         assert_eq!(cfg.daemon.audio_device, "default");
         assert_eq!(cfg.daemon.sample_rate, "16000");
         assert_eq!(cfg.daemon.model, "parakeet:default");
+    }
+
+    #[test]
+    fn min_hold_defaults_to_250_ms_and_zero_turns_it_off() {
+        assert_eq!(Config::default().daemon.min_hold_ms, 250);
+        let cfg = Config::parse("[daemon]\nmin_hold_ms = 0\n").unwrap();
+        assert_eq!(cfg.daemon.min_hold_ms, 0);
     }
 
     #[test]

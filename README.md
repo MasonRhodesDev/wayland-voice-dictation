@@ -127,7 +127,8 @@ that binary under System Settings > Privacy & Security: **Microphone** and
 need the permissions granted again.
 
 For push to talk, bind a hotkey tool to run `voice-dictation start` on key press and
-`voice-dictation confirm` on release, or `voice-dictation toggle` on a single key. Media
+`voice-dictation release` on release, or `voice-dictation toggle` on a single key. See
+[Push-to-talk](#push-to-talk) for how the release behaves. Media
 pause covers Music and Spotify.
 
 ## Download the Model
@@ -176,9 +177,50 @@ Press `Super+V` to start recording. Press again to confirm and type the transcri
 > than the daemon) or a wedged daemon — `systemctl --user restart voice-dictation` clears
 > the latter.
 
+### Push-to-talk
+
+Hold a key to dictate and let go to type. Run `voice-dictation start` on key press and
+`voice-dictation release` on key release. For hands-free dictation, put
+`voice-dictation toggle` on a second key: press it once to start and again to type.
+
+Hyprland, push-to-talk on `Super+V` and hands-free on `Super+B`. These lines replace the
+`toggle` bind on `Super+V` from the section above, so remove that one first:
+
+```
+bind  = SUPER, V, exec, voice-dictation start
+bindr = SUPER, V, exec, voice-dictation release
+bind  = SUPER, B, exec, voice-dictation toggle
+```
+
+Sway, the same two keys. Keep `--no-repeat`, because without it Sway runs `start` again at
+the key repeat rate for as long as the key is held:
+
+```
+bindsym --no-repeat $mod+v exec voice-dictation start
+bindsym --release $mod+v exec voice-dictation release
+bindsym $mod+b exec voice-dictation toggle
+```
+
+- A release sooner than `min_hold_ms` after the press (default 250 ms) is an accidental tap.
+  The session is cancelled and nothing is typed. Set `min_hold_ms = 0` in `[daemon]` to
+  turn the check off.
+- A second `start` while recording, or while the first press is still starting, does
+  nothing. The hold is timed from the first press.
+- `release` only ends a session that `start` began. A stray release, or one after a
+  hands-free `toggle` start, a tray start, or a session that `stop`, `confirm` or the tray
+  already ended, does nothing, so the two keys never end each other's sessions.
+- A cancelled tap resumes any media it paused and stops listening at once, so the next
+  press starts a new session right away.
+- If the compositor misses a release, for example because the modifier came up first,
+  recording keeps going. Press and release the key again to type, or run
+  `voice-dictation stop` to cancel.
+- `toggle` and `confirm` ignore `min_hold_ms` and behave as before.
+
 ### Other compositors
 
-Any Wayland compositor supporting `wtype` works. Map `voice-dictation toggle` to a key using your compositor's keybind system.
+Any Wayland compositor supporting `wtype` works. Map `voice-dictation toggle` to a key
+using your compositor's keybind system, or `start` and `release` to the press and release
+of one key for push-to-talk.
 
 ## CLI Usage
 
@@ -191,6 +233,7 @@ Commands:
   stop                Cancel recording
   confirm             Finalize and type the transcription
   toggle              Start if idle, confirm if recording
+  release             Push-to-talk release: type a held session, cancel a tap
   status              Show daemon and subsystem status
   config              Open the configuration TUI
   download-model      Download Parakeet model from HuggingFace
