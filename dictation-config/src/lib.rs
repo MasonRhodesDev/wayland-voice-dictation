@@ -36,7 +36,13 @@ pub struct DaemonConfig {
     pub correction_max_age_days: u32,
     pub enable_accessibility_bridge: bool,
     pub correction_backend_wezterm: bool,
+    pub text_writer: String,
+    pub keep_result_in_clipboard: bool,
+    pub ime_in_terminals: bool,
+    pub paste_restore_delay_ms: u64,
 }
+
+pub const DEFAULT_TEXT_WRITER: &str = "ime";
 
 impl Default for DaemonConfig {
     fn default() -> Self {
@@ -61,6 +67,10 @@ impl Default for DaemonConfig {
             correction_max_age_days: 30,
             enable_accessibility_bridge: true,
             correction_backend_wezterm: true,
+            text_writer: DEFAULT_TEXT_WRITER.to_string(),
+            keep_result_in_clipboard: false,
+            ime_in_terminals: false,
+            paste_restore_delay_ms: 500,
         }
     }
 }
@@ -208,6 +218,15 @@ mod tests {
     fn retired_keys_still_parse() {
         let cfg = Config::parse("[daemon]\ndebug_audio = true\n").unwrap();
         assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn a_config_from_before_the_writer_chain_starts_at_the_input_method_and_spares_the_clipboard() {
+        let cfg = Config::parse("[daemon]\naudio_device = \"default\"\n").unwrap();
+        assert_eq!(cfg.daemon.text_writer, "ime");
+        assert!(!cfg.daemon.keep_result_in_clipboard);
+        assert!(!cfg.daemon.ime_in_terminals);
+        assert_eq!(cfg.daemon.paste_restore_delay_ms, 500);
     }
 
     #[test]

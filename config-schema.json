@@ -201,6 +201,44 @@
           "type": "boolean",
           "default": true,
           "ui_widget": "toggle"
+        },
+        {
+          "id": "text_writer",
+          "label": "Text Writer",
+          "description": "How dictated text reaches the focused window on Linux. 'ime' commits it in one step through the Wayland input-method protocol, then falls back to a clipboard paste and then wtype. 'paste' starts at the clipboard paste, which puts your clipboard back afterwards. 'wtype' only types. 'voice-dictation diagnose' shows which writer the last dictation used. macOS always types.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["ime", "paste", "wtype"]
+          },
+          "default": "ime",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "keep_result_in_clipboard",
+          "label": "Keep Result in Clipboard",
+          "description": "Also leave the dictated text on the clipboard, replacing whatever was there. Off: your clipboard is left alone, or put back after a paste.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "ime_in_terminals",
+          "label": "Input Method and Paste in Terminals",
+          "description": "Let terminals (kitty, foot, wezterm and others) use the input-method and paste writers. Off: terminals are typed into with wtype, as before.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "paste_restore_delay_ms",
+          "label": "Paste Restore Delay",
+          "description": "Milliseconds to wait after the paste keystroke before putting your clipboard back. Raise it if a slow app pastes your old clipboard instead of the dictation.",
+          "type": "number",
+          "default": 500,
+          "min": 50,
+          "max": 5000,
+          "ui_widget": "number_input"
         }
       ]
     },
