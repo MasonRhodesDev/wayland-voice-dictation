@@ -126,6 +126,16 @@
           "ui_widget": "number_input"
         },
         {
+          "id": "recent_utterances",
+          "label": "Recent Utterances Kept",
+          "description": "Number of recent utterances whose audio and final text the daemon keeps in memory for 'voice-dictation retry'. Nothing is written to disk and the audio is gone when the daemon stops. 0 keeps no audio, so only a plain retry of the last text works",
+          "type": "number",
+          "default": 5,
+          "min": 0,
+          "max": 20,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "media_resume_delay_ms",
           "label": "Media Resume Delay",
           "description": "Delay in milliseconds before resuming paused media after recording stops",

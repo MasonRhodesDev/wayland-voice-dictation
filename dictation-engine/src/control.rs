@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 
 use crate::platform::Permission;
@@ -48,9 +48,36 @@ pub enum DaemonCommand {
     Restart,
     SwitchDevice(Option<String>),
     SnapshotCorrection,
+    Retry { retranscribe: bool, model: Option<String>, reply: RetryReply },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub type RetryResult = Result<String, String>;
+
+#[derive(Debug, Clone)]
+pub struct RetryReply(Arc<std::sync::Mutex<Option<oneshot::Sender<RetryResult>>>>);
+
+impl RetryReply {
+    pub fn new() -> (Self, oneshot::Receiver<RetryResult>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
+    }
+
+    pub fn send(&self, result: RetryResult) {
+        if let Some(tx) = self.0.lock().ok().and_then(|mut slot| slot.take()) {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+impl PartialEq for RetryReply {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RetryReply {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlRequest {
     Toggle,
     StartRecording,
@@ -60,11 +87,13 @@ pub enum ControlRequest {
     HealthCheck,
     SnapshotCorrection,
     Shutdown,
+    Retry { retranscribe: bool, model: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlReply {
     Ok,
+    Retried { text: String },
     Status { state: DaemonState, session_active: bool },
     Toggled { from: DaemonState },
     Health { gui: String, engine: String, audio: String },
@@ -120,6 +149,25 @@ pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
             ControlReply::Status { state, session_active: state != DaemonState::Idle }
         }
         ControlRequest::HealthCheck => health(ctx),
+        ControlRequest::Retry { retranscribe, model } => retry(ctx, retranscribe, model).await,
+    }
+}
+
+async fn retry(ctx: &ControlContext, retranscribe: bool, model: Option<String>) -> ControlReply {
+    let state = *ctx.state.borrow();
+    if state != DaemonState::Idle {
+        return ControlReply::Error(format!("the daemon is {state}; retry once it is idle"));
+    }
+    let (reply, answer) = RetryReply::new();
+    if let ControlReply::Error(message) =
+        forward(ctx, DaemonCommand::Retry { retranscribe, model, reply }).await
+    {
+        return ControlReply::Error(message);
+    }
+    match answer.await {
+        Ok(Ok(text)) => ControlReply::Retried { text },
+        Ok(Err(message)) => ControlReply::Error(message),
+        Err(_) => ControlReply::Error("the daemon was busy and dropped the retry".into()),
     }
 }
 
@@ -276,6 +324,77 @@ pub(crate) mod tests {
         assert_eq!(audio(handle(ControlRequest::HealthCheck, &ctx).await), "idle");
         state.send(DaemonState::Recording).unwrap();
         assert_eq!(audio(handle(ControlRequest::HealthCheck, &ctx).await), "unhealthy");
+    }
+
+    pub(crate) fn answer_retry(
+        mut commands: mpsc::Receiver<DaemonCommand>,
+        result: RetryResult,
+    ) -> tokio::task::JoinHandle<(bool, Option<String>)> {
+        tokio::spawn(async move {
+            match commands.recv().await {
+                Some(DaemonCommand::Retry { retranscribe, model, reply }) => {
+                    reply.send(result);
+                    (retranscribe, model)
+                }
+                other => panic!("expected a retry command, got {other:?}"),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn retry_is_forwarded_and_answers_with_the_typed_text() {
+        let (ctx, commands, _state) = context(granted);
+        let daemon = answer_retry(commands, Ok("hello there".into()));
+        let request = ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()) };
+        assert_eq!(
+            handle(request, &ctx).await,
+            ControlReply::Retried { text: "hello there".into() }
+        );
+        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into())));
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_comes_back_as_an_error() {
+        let (ctx, commands, _state) = context(granted);
+        let _daemon = answer_retry(commands, Err("nothing to retry".into()));
+        let request = ControlRequest::Retry { retranscribe: false, model: None };
+        assert_eq!(handle(request, &ctx).await, ControlReply::Error("nothing to retry".into()));
+    }
+
+    #[tokio::test]
+    async fn retry_is_refused_unless_idle() {
+        let (ctx, mut rx, state) = context(granted);
+        for busy in [DaemonState::Recording, DaemonState::Processing] {
+            state.send(busy).unwrap();
+            let request = ControlRequest::Retry { retranscribe: false, model: None };
+            let ControlReply::Error(message) = handle(request, &ctx).await else {
+                panic!("expected an error reply");
+            };
+            assert!(message.contains(&busy.to_string()), "{message}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing may be queued");
+    }
+
+    #[tokio::test]
+    async fn a_retry_the_daemon_drops_is_an_error() {
+        let (ctx, mut commands, _state) = context(granted);
+        let daemon = tokio::spawn(async move {
+            drop(commands.recv().await);
+        });
+        let request = ControlRequest::Retry { retranscribe: false, model: None };
+        assert!(matches!(handle(request, &ctx).await, ControlReply::Error(_)));
+        daemon.await.unwrap();
+    }
+
+    #[test]
+    fn retry_requests_round_trip_through_json() {
+        let request =
+            ControlRequest::Retry { retranscribe: true, model: Some("parakeet:x".into()) };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<ControlRequest>(&json).unwrap(), request);
+        let reply = ControlReply::Retried { text: "typed".into() };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<ControlReply>(&json).unwrap(), reply);
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub struct DaemonConfig {
     pub correction_max_age_days: u32,
     pub enable_accessibility_bridge: bool,
     pub correction_backend_wezterm: bool,
+    pub recent_utterances: usize,
 }
 
 impl Default for DaemonConfig {
@@ -65,6 +66,7 @@ impl Default for DaemonConfig {
             correction_max_age_days: 30,
             enable_accessibility_bridge: true,
             correction_backend_wezterm: true,
+            recent_utterances: DEFAULT_RECENT_UTTERANCES,
         }
     }
 }
@@ -88,6 +90,8 @@ pub struct OpenAiConfig {
     pub delay: String,
     pub realtime_url: String,
 }
+
+pub const DEFAULT_RECENT_UTTERANCES: usize = 5;
 
 pub const DEFAULT_OPENAI_DELAY: &str = "low";
 pub const DEFAULT_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
@@ -218,6 +222,13 @@ mod tests {
     fn preview_model_alias_still_reads() {
         let cfg = Config::parse("[daemon]\npreview_model = \"openai:gpt-transcribe\"\n").unwrap();
         assert_eq!(cfg.daemon.model, "openai:gpt-transcribe");
+    }
+
+    #[test]
+    fn recent_utterances_defaults_to_five_and_zero_disables() {
+        assert_eq!(Config::default().daemon.recent_utterances, DEFAULT_RECENT_UTTERANCES);
+        let off = Config::parse("[daemon]\nrecent_utterances = 0\n").unwrap();
+        assert_eq!(off.daemon.recent_utterances, 0);
     }
 
     #[test]

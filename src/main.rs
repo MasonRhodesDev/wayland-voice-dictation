@@ -36,6 +36,24 @@ enum Commands {
     Toggle,
     #[command(about = "Show current status")]
     Status,
+    #[command(
+        about = "Type the last dictation again into the focused window",
+        long_about = "Type the last dictation's final text again into the window that has focus\n\
+                      now. With --retranscribe, first run the last dictation's audio through the\n\
+                      engine again, or through another engine with --model. The daemon keeps the\n\
+                      audio of the last `recent_utterances` dictations (default 5) in memory only;\n\
+                      0 keeps none."
+    )]
+    Retry {
+        #[arg(long, help = "Transcribe the kept audio again instead of reusing the last text")]
+        retranscribe: bool,
+        #[arg(
+            long,
+            requires = "retranscribe",
+            help = "Model spec for the new transcription, e.g. parakeet:default or openai:gpt-live-transcribe"
+        )]
+        model: Option<String>,
+    },
     #[command(about = "Open configuration TUI")]
     Config,
     #[command(about = "List available models")]
@@ -309,6 +327,19 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
         ControlReply::Toggled { .. } => println!("Confirming transcription"),
         ControlReply::Error(message) => return Err(message.into()),
         other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
+    }
+    Ok(())
+}
+
+fn retry(retranscribe: bool, model: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    require_daemon()?;
+    if retranscribe {
+        println!("Transcribing the last dictation again...");
+    }
+    match request(ControlRequest::Retry { retranscribe, model })? {
+        ControlReply::Retried { text } => println!("Typed: {}", text),
+        ControlReply::Error(message) => return Err(message.into()),
+        other => return Err(format!("Unexpected retry reply: {:?}", other).into()),
     }
     Ok(())
 }
@@ -1065,6 +1096,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Status => {
             show_status();
         }
+        Commands::Retry { retranscribe, model } => {
+            platform::check_runtime_dependencies(true, false)?;
+            retry(retranscribe, model)?;
+        }
         Commands::Config => {
             open_config()?;
         }
@@ -1203,5 +1238,24 @@ mod tests {
         for id in ["vad_enabled", "vad_threshold", "silence_threshold_db"] {
             assert!(daemon_fields.contains(&id), "schema is missing daemon.{id}");
         }
+    }
+
+    #[test]
+    fn retry_takes_a_model_only_with_retranscribe() {
+        assert!(Cli::try_parse_from(["voice-dictation", "retry", "--model", "openai:x"]).is_err());
+        let cli = Cli::try_parse_from([
+            "voice-dictation",
+            "retry",
+            "--retranscribe",
+            "--model",
+            "openai:x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Retry { retranscribe: true, model: Some(ref m) } if m == "openai:x"
+        ));
+        let plain = Cli::try_parse_from(["voice-dictation", "retry"]).unwrap();
+        assert!(matches!(plain.command, Commands::Retry { retranscribe: false, model: None }));
     }
 }

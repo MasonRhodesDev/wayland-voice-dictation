@@ -23,6 +23,7 @@ pub mod openai_realtime_engine;
 pub mod parakeet_engine;
 pub mod platform;
 pub mod post_processing;
+pub mod recent_utterances;
 mod resample;
 pub mod stream_engine;
 pub mod user_dictionary;
@@ -40,6 +41,7 @@ use post_processing::{
     Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext, StageSwitches,
     TextProcessor, WordSubstitutionProcessor,
 };
+use recent_utterances::{NoAudio, RecentUtterances};
 use stream_engine::{StreamingEngine, TranscriptEvent};
 use user_dictionary::UserDictionary;
 
@@ -646,6 +648,14 @@ async fn daemon() -> Result<()> {
 
     let health_state = Arc::new(HealthState::new());
 
+    let mut recent = RecentUtterances::new(config.daemon.recent_utterances);
+    if recent.keeps_audio() {
+        info!(
+            "Keeping the last {} utterances in memory for retry",
+            config.daemon.recent_utterances
+        );
+    }
+
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
@@ -1111,6 +1121,42 @@ async fn daemon() -> Result<()> {
                             break;
                         }
                         DaemonCommand::SnapshotCorrection => corrections.snapshot(),
+                        DaemonCommand::Retry { retranscribe, model, reply } => {
+                            info!(
+                                "Received Retry command (retranscribe={}, model={:?})",
+                                retranscribe, model
+                            );
+                            let _ = state_tx.send(DaemonState::Processing);
+                            let result = retry_last(
+                                RetryRequest { retranscribe, model: model.as_deref() },
+                                &mut RetryContext {
+                                    recent: &mut recent,
+                                    config: &config,
+                                    model_spec: &model_spec,
+                                    preview_engine: &mut preview_engine,
+                                    user_dict: &user_dict,
+                                    word_sub: &word_sub,
+                                    gui_control_tx: &gui_control_tx,
+                                    corrections: &mut corrections,
+                                },
+                            )
+                            .await;
+                            if retranscribe && preview_engine.is_some() {
+                                health_state.engine_healthy.store(true, Ordering::Relaxed);
+                                engine_stopped_at = Some(Instant::now());
+                            }
+                            let _ = state_tx.send(DaemonState::Idle);
+                            match result {
+                                Ok(typed) => {
+                                    info!("Retry typed {} chars", typed.len());
+                                    reply.send(Ok(typed));
+                                }
+                                Err(e) => {
+                                    warn!("Retry failed: {:#}", e);
+                                    reply.send(Err(format!("{:#}", e)));
+                                }
+                            }
+                        }
                         DaemonCommand::Confirm => {
                             debug!("Ignoring Confirm in Idle state (no recording was queued)");
                         }
@@ -1269,7 +1315,8 @@ async fn daemon() -> Result<()> {
                     .engine
                     .clone();
 
-                let audio_buffer_len = session_engine.get_audio_buffer().len();
+                let captured = session_engine.get_audio_buffer();
+                let audio_buffer_len = captured.len();
                 info!("Audio buffer contains {} samples", audio_buffer_len);
 
                 if audio_buffer_len > 0 {
@@ -1293,12 +1340,11 @@ async fn daemon() -> Result<()> {
                     }
 
                     if debug_audio::is_debug_audio_enabled() {
-                        let audio_buffer = session_engine.get_audio_buffer();
                         let metadata = debug_audio::AudioMetadata {
                             timestamp: chrono::Utc::now(),
-                            duration_ms: (audio_buffer.len() as u64 * 1000) / sample_rate as u64,
+                            duration_ms: (captured.len() as u64 * 1000) / sample_rate as u64,
                             sample_rate,
-                            sample_count: audio_buffer.len(),
+                            sample_count: captured.len(),
                             devices: vec![config.daemon.audio_device.clone()],
                             active_device: Some(config.daemon.audio_device.clone()),
                             preview_text: preview_text.clone(),
@@ -1308,11 +1354,13 @@ async fn daemon() -> Result<()> {
                             same_model_used: true,
                         };
                         if let Err(e) =
-                            debug_audio::save_debug_audio(&audio_buffer, sample_rate, metadata)
+                            debug_audio::save_debug_audio(&captured, sample_rate, metadata)
                         {
                             warn!("Failed to save debug audio: {}", e);
                         }
                     }
+
+                    recent.record(captured, sample_rate, processed_result.clone());
 
                     let profile = match &focus_target {
                         Some(target) => app_profile::AppProfile::from_window_class(target.class()),
@@ -1357,7 +1405,7 @@ async fn daemon() -> Result<()> {
                     );
                     let typing_tx = gui_control_tx.clone();
                     let mut last_sent = 0usize;
-                    platform::type_text_with_progress(
+                    let typed = platform::type_text_with_progress(
                         &sanitized_result,
                         profile.word_delay_ms,
                         move |done, total| {
@@ -1368,14 +1416,21 @@ async fn daemon() -> Result<()> {
                             }
                         },
                     )
-                    .await?;
-                    info!("Typed!");
-
-                    corrections.record_injection(
-                        &sanitized_result,
-                        focus_target.as_ref().map(|t| t.class()).unwrap_or_default(),
-                        focus_target.as_ref().and_then(|t| t.pid()),
-                    );
+                    .await;
+                    match typed {
+                        Ok(()) => {
+                            info!("Typed!");
+                            corrections.record_injection(
+                                &sanitized_result,
+                                focus_target.as_ref().map(|t| t.class()).unwrap_or_default(),
+                                focus_target.as_ref().and_then(|t| t.pid()),
+                            );
+                        }
+                        Err(e) => error!(
+                            "Typing failed; focus the right window and run `voice-dictation retry`: {:#}",
+                            e
+                        ),
+                    }
 
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
 
@@ -1410,6 +1465,164 @@ async fn daemon() -> Result<()> {
         std::process::exit(64);
     }
     Ok(())
+}
+
+struct RetryRequest<'a> {
+    retranscribe: bool,
+    model: Option<&'a str>,
+}
+
+struct RetryContext<'a> {
+    recent: &'a mut RecentUtterances,
+    config: &'a Config,
+    model_spec: &'a ModelSpec,
+    preview_engine: &'a mut Option<Arc<dyn StreamingEngine>>,
+    user_dict: &'a Arc<UserDictionary>,
+    word_sub: &'a Option<WordSubstitutionProcessor>,
+    gui_control_tx: &'a broadcast::Sender<GuiControl>,
+    corrections: &'a mut platform::CorrectionLearning,
+}
+
+async fn retry_last(req: RetryRequest<'_>, ctx: &mut RetryContext<'_>) -> Result<String> {
+    let mut overlay: Option<ProcessingGuard> = None;
+    let text = if req.retranscribe {
+        retranscribe_latest(req.model, ctx, &mut overlay).await?
+    } else {
+        ctx.recent
+            .latest_text()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("{}", NoAudio::NothingRecorded))?
+    };
+    if text.trim().is_empty() {
+        anyhow::bail!(
+            "the last dictation has no text to type{}",
+            if req.retranscribe { "" } else { " (try --retranscribe)" }
+        );
+    }
+    let guard = overlay.get_or_insert_with(|| ProcessingGuard::new(ctx.gui_control_tx.clone()));
+    let typed = type_into_focused_window(&text, ctx).await?;
+    guard.disarm();
+    Ok(typed)
+}
+
+async fn retranscribe_latest(
+    model: Option<&str>,
+    ctx: &mut RetryContext<'_>,
+    overlay: &mut Option<ProcessingGuard>,
+) -> Result<String> {
+    let (audio, audio_rate) = ctx.recent.latest_audio().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let spec = match model {
+        Some(m) => ModelSpec::parse(m).map_err(|e| anyhow::anyhow!("invalid model '{m}': {e}"))?,
+        None => ctx.model_spec.clone(),
+    };
+    if let Some(problem) = spec.unavailable_reason() {
+        anyhow::bail!("{spec} cannot run: {problem}");
+    }
+
+    *overlay = Some(ProcessingGuard::new(ctx.gui_control_tx.clone()));
+    let _ = ctx.gui_control_tx.send(GuiControl::SetTranscribing);
+
+    let options = ctx.config.engine_options(ctx.user_dict);
+    let engine = if spec.to_string() == ctx.model_spec.to_string() {
+        match ctx.preview_engine {
+            Some(engine) => Arc::clone(engine),
+            None => {
+                let engine = load_engine(spec.clone(), audio_rate, options).await?;
+                *ctx.preview_engine = Some(Arc::clone(&engine));
+                engine
+            }
+        }
+    } else {
+        load_engine(spec.clone(), audio_rate, options).await?
+    };
+
+    engine.reset();
+    let mut events = engine.subscribe();
+    for chunk in audio.chunks(1_600) {
+        engine.process_audio(chunk)?;
+    }
+    engine.finish();
+    let raw = final_transcript(&mut events).await;
+    engine.reset();
+    let raw = raw?;
+
+    let stage_ctx = StageContext {
+        user_dict: Some(Arc::clone(ctx.user_dict)),
+        word_sub: ctx.word_sub.clone(),
+        llm: Some(ctx.config.llm_correction.clone()),
+    };
+    let stages = ctx.config.session_stages(&spec, engine.as_ref());
+    let processed =
+        Pipeline::from_stages(&stages, &stage_ctx, PipelinePass::Final).process(&raw)?;
+    info!("Retry: re-transcribed with {}: '{}'", spec, processed);
+    if !processed.trim().is_empty() {
+        ctx.recent.replace_latest_text(processed.clone());
+    }
+    Ok(processed)
+}
+
+async fn load_engine(
+    spec: ModelSpec,
+    sample_rate: u32,
+    options: EngineOptions,
+) -> Result<Arc<dyn StreamingEngine>> {
+    info!("Loading {} for retry...", spec);
+    tokio::task::spawn_blocking(move || spec.create_streaming_engine(sample_rate, &options))
+        .await
+        .map_err(|e| anyhow::anyhow!("engine load task failed: {e}"))?
+}
+
+async fn final_transcript(events: &mut stream_engine::EventStream) -> Result<String> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(120), events.recv()).await {
+            Ok(Some(TranscriptEvent::Final(text))) => return Ok(text),
+            Ok(Some(TranscriptEvent::Partial(_))) => continue,
+            Ok(Some(TranscriptEvent::Error(e))) => anyhow::bail!("engine error: {e}"),
+            Ok(None) => anyhow::bail!("engine event stream closed before the final transcript"),
+            Err(_) => anyhow::bail!("timed out waiting for the final transcript"),
+        }
+    }
+}
+
+async fn type_into_focused_window(text: &str, ctx: &mut RetryContext<'_>) -> Result<String> {
+    let target = platform::FocusTarget::capture().await;
+    let profile = match &target {
+        Some(target) => app_profile::AppProfile::from_window_class(target.class()),
+        None => app_profile::AppProfile::for_category(window_detect::AppCategory::General),
+    };
+    let typed =
+        SanitizationProcessor::new(profile.sanitization.clone(), profile.category).process(text)?;
+
+    if let Err(e) = platform::copy_to_clipboard(&typed) {
+        warn!("{:#}", e);
+    }
+
+    info!(
+        "Retry: typing into {:?} ({:?} mode)",
+        target.as_ref().map(|t| t.class()),
+        profile.category
+    );
+    let typing_tx = ctx.gui_control_tx.clone();
+    let mut last_sent = 0usize;
+    platform::type_text_with_progress(&typed, profile.word_delay_ms, move |done, total| {
+        let step = (total / 50).max(1);
+        if done == 0 || done == total || done - last_sent >= step {
+            last_sent = done;
+            let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+        }
+    })
+    .await?;
+
+    ctx.corrections.record_injection(
+        &typed,
+        target.as_ref().map(|t| t.class()).unwrap_or_default(),
+        target.as_ref().and_then(|t| t.pid()),
+    );
+
+    let _ = ctx.gui_control_tx.send(GuiControl::SetClosing);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = ctx.gui_control_tx.send(GuiControl::SetHidden);
+    Ok(typed)
 }
 
 #[derive(Debug)]

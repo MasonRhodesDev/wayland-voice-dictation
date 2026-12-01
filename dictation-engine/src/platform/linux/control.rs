@@ -75,6 +75,15 @@ impl VoiceDictationService {
     async fn shutdown(&self) -> zbus::fdo::Result<()> {
         self.unit(ControlRequest::Shutdown).await
     }
+
+    async fn retry(&self, retranscribe: bool, model: String) -> zbus::fdo::Result<String> {
+        let model = (!model.is_empty()).then_some(model);
+        match handle(ControlRequest::Retry { retranscribe, model }, &self.ctx).await {
+            ControlReply::Retried { text } => Ok(text),
+            ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
+            other => Err(unexpected(other)),
+        }
+    }
 }
 
 pub async fn serve_control(ctx: ControlContext) -> Result<ControlServer> {
@@ -89,7 +98,7 @@ pub async fn serve_control(ctx: ControlContext) -> Result<ControlServer> {
     Ok(ControlServer { _connection: connection })
 }
 
-fn method_name(req: ControlRequest) -> &'static str {
+fn method_name(req: &ControlRequest) -> &'static str {
     match req {
         ControlRequest::Toggle => "Toggle",
         ControlRequest::StartRecording => "StartRecording",
@@ -99,6 +108,7 @@ fn method_name(req: ControlRequest) -> &'static str {
         ControlRequest::HealthCheck => "HealthCheck",
         ControlRequest::SnapshotCorrection => "SnapshotCorrection",
         ControlRequest::Shutdown => "Shutdown",
+        ControlRequest::Retry { .. } => "Retry",
     }
 }
 
@@ -112,7 +122,14 @@ pub async fn send_request(req: ControlRequest) -> Result<ControlReply> {
 
 async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Result<ControlReply> {
     let proxy = proxy(connection).await?;
-    let reply = match proxy.call_method(method_name(req), &()).await {
+    let call = match &req {
+        ControlRequest::Retry { retranscribe, model } => {
+            let model = model.as_deref().unwrap_or_default();
+            proxy.call_method(method_name(&req), &(*retranscribe, model)).await
+        }
+        _ => proxy.call_method(method_name(&req), &()).await,
+    };
+    let reply = match call {
         Ok(reply) => reply,
         Err(zbus::Error::MethodError(name, _, _))
             if matches!(
@@ -141,6 +158,7 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
             let from: String = reply.body().deserialize()?;
             ControlReply::Toggled { from: from.parse()? }
         }
+        ControlRequest::Retry { .. } => ControlReply::Retried { text: reply.body().deserialize()? },
         _ => ControlReply::Ok,
     })
 }
@@ -172,7 +190,7 @@ pub async fn daemon_exe() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::tests::context;
+    use crate::control::tests::{answer_retry, context};
     use crate::control::{DaemonCommand, DaemonState};
     use crate::platform::Permission;
     use tokio::net::UnixStream;
@@ -217,6 +235,29 @@ mod tests {
         let proxy = proxy(&client).await.unwrap();
         let raw: (String, String, String) = proxy.call("HealthCheck", &()).await.unwrap();
         assert_eq!(raw, ("unavailable".into(), "not loaded".into(), "idle".into()));
+    }
+
+    #[tokio::test]
+    async fn dbus_retry_carries_its_arguments_and_the_typed_text() {
+        let (ctx, commands, _state) = context(Vec::new);
+        let daemon = answer_retry(commands, Ok("typed again".into()));
+        let (_server, client) = connected(ctx).await;
+        let request = ControlRequest::Retry { retranscribe: true, model: None };
+        assert_eq!(
+            request_on(&client, request).await.unwrap(),
+            ControlReply::Retried { text: "typed again".into() }
+        );
+        assert_eq!(daemon.await.unwrap(), (true, None));
+
+        let (ctx, commands, _state) = context(Vec::new);
+        let daemon = answer_retry(commands, Err("nothing to retry".into()));
+        let (_server, client) = connected(ctx).await;
+        let request = ControlRequest::Retry { retranscribe: false, model: Some("openai:x".into()) };
+        assert_eq!(
+            request_on(&client, request).await.unwrap(),
+            ControlReply::Error("nothing to retry".into())
+        );
+        assert_eq!(daemon.await.unwrap(), (false, Some("openai:x".into())));
     }
 
     #[tokio::test]
