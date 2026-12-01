@@ -530,15 +530,15 @@ mod idle_tests {
     }
 
     #[test]
-    fn every_shipped_ui_loads_as_a_frameless_dictation_window() {
+    fn every_shipped_ui_is_a_frameless_dictation_window_with_the_full_contract() {
         for (ui_file, source) in [
             ("dictation.slint", DEFAULT_UI),
             ("style1-default.slint", include_str!("../ui/examples/style1-default.slint")),
             ("style2-minimal.slint", include_str!("../ui/examples/style2-minimal.slint")),
         ] {
-            if let Err(e) = compile_overlay(ui_file, Some(source.to_string())) {
-                panic!("{e}");
-            }
+            let definition = compile_overlay(ui_file, Some(source.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(check_ui_contract(ui_file, &definition), Ok(()));
             assert!(source.contains("no-frame: true;"), "{ui_file} would show a title bar");
         }
     }
