@@ -105,6 +105,14 @@
           "ui_widget": "number_input"
         },
         {
+          "id": "incremental_finalize",
+          "label": "Incremental Finalization",
+          "description": "With a local model and the Silero VAD, transcribe each part of the recording once you pause for half a second, while you keep talking. Confirming then only has the words since your last pause left to transcribe. Off transcribes the whole recording after you confirm.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
           "id": "silence_threshold_db",
           "label": "Silence Threshold (dB)",
           "description": "Level in dBFS a buffer must exceed to count as sound. A session where nothing exceeds it is treated as no audio captured and types nothing. Also the speech threshold of the fallback VAD.",

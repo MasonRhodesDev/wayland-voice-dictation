@@ -393,7 +393,7 @@ impl SessionVad {
         &self.tracker
     }
 
-    pub fn observe(&mut self, samples: &[i16]) {
+    pub fn observe(&mut self, samples: &[i16]) -> Option<bool> {
         let mut detector = lock(&self.detector);
         let is_speech = match detector.process(samples) {
             Ok(is_speech) => is_speech,
@@ -412,6 +412,7 @@ impl SessionVad {
         };
         drop(detector);
         self.tracker.observe(samples.len(), is_speech);
+        (self.name == SILERO).then_some(is_speech)
     }
 
     pub fn summary(&self, sample_rate: u32) -> String {
@@ -665,14 +666,41 @@ mod tests {
         );
     }
 
+    struct ScriptedSilero;
+
+    impl VoiceActivityDetector for ScriptedSilero {
+        fn process(&mut self, samples: &[i16]) -> Result<bool> {
+            Ok(samples.iter().any(|&s| s != 0))
+        }
+
+        fn reset(&mut self) {}
+
+        fn name(&self) -> &'static str {
+            SILERO
+        }
+    }
+
+    #[test]
+    fn test_session_vad_gives_segmenting_verdicts_only_from_silero() {
+        let silero: SharedVad = Arc::new(Mutex::new(Box::new(ScriptedSilero)));
+        let mut session = SessionVad::begin(&silero, -40.0);
+        assert_eq!(session.observe(&tone(1600)), Some(true));
+        assert_eq!(session.observe(&[0i16; 1600]), Some(false));
+
+        let db = settings(false, 16000).shared_fallback();
+        let mut session = SessionVad::begin(&db, -40.0);
+        assert_eq!(session.observe(&tone(1600)), None);
+        assert_eq!(session.observe(&[0i16; 1600]), None);
+    }
+
     #[test]
     fn test_session_vad_replaces_failing_detector_with_db_threshold() {
         let shared: SharedVad = Arc::new(Mutex::new(Box::new(FailingVad)));
         let mut session = SessionVad::begin(&shared, -40.0);
         assert_eq!(session.name(), SILERO);
 
-        session.observe(&tone(1600));
-        session.observe(&[0i16; 1600]);
+        assert_eq!(session.observe(&tone(1600)), None);
+        assert_eq!(session.observe(&[0i16; 1600]), None);
 
         assert_eq!(session.name(), DB_THRESHOLD);
         assert_eq!(lock(&shared).name(), DB_THRESHOLD);
