@@ -936,6 +936,7 @@ async fn daemon() -> Result<()> {
                             let mut session_vad =
                                 vad::SessionVad::begin(&vad, silence_threshold_db);
                             let mut audible_gate = vad::AudibleGate::new(silence_threshold_db);
+                            let incremental_finalize = config.daemon.incremental_finalize;
                             info!(
                                 "Session VAD: {} (audio is kept from the first buffer above {:.1} dB)",
                                 session_vad.name(),
@@ -983,9 +984,11 @@ async fn daemon() -> Result<()> {
                                                         let _ = spectrum_tx_clone.send(chunk);
                                                     }
 
-                                                    session_vad.observe(&samples);
+                                                    let verdict = session_vad
+                                                        .observe(&samples)
+                                                        .filter(|_| incremental_finalize);
                                                     if let Some(audio) = audible_gate.admit(samples) {
-                                                        if let Err(e) = engine_clone.process_audio(&audio) {
+                                                        if let Err(e) = engine_clone.process_audio_with_vad(&audio, verdict) {
                                                             error!("Processing error: {}", e);
                                                         }
                                                     }
@@ -1416,6 +1419,7 @@ async fn daemon() -> Result<()> {
 pub struct FileTranscription {
     pub model: String,
     pub stages: String,
+    pub vad: String,
     pub raw: String,
     pub processed: String,
     pub partials: usize,
@@ -1457,13 +1461,25 @@ pub async fn transcribe_file(
         None => config.session_stages(&spec, engine.as_ref()),
     };
 
+    let mut session_vad = if config.daemon.incremental_finalize {
+        let settings = config.vad_settings(16_000);
+        let silence_threshold_db = settings.silence_threshold_db;
+        let detector = tokio::task::spawn_blocking(move || vad::create_vad(&settings)).await?;
+        let shared: vad::SharedVad = Arc::new(std::sync::Mutex::new(detector));
+        Some(vad::SessionVad::begin(&shared, silence_threshold_db))
+    } else {
+        None
+    };
+    let vad_name = session_vad.as_ref().map_or("off", |v| v.name()).to_string();
+
     engine.reset();
     let mut rx = engine.subscribe();
     let started = Instant::now();
     let mut partials = 0usize;
     let mut first_partial_ms = None;
     for chunk in samples.chunks(1_600) {
-        engine.process_audio(chunk)?;
+        let verdict = session_vad.as_mut().and_then(|v| v.observe(chunk));
+        engine.process_audio_with_vad(chunk, verdict)?;
         if paced {
             let tick = tokio::time::sleep(Duration::from_millis(100));
             tokio::pin!(tick);
@@ -1505,6 +1521,7 @@ pub async fn transcribe_file(
     Ok(FileTranscription {
         model: spec.to_string(),
         stages: describe_stages(&stages),
+        vad: vad_name,
         raw,
         processed,
         partials,
