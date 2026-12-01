@@ -114,8 +114,6 @@ fn correct(
     glossary: &[String],
     timeout: Duration,
 ) -> Result<String> {
-    let creds = cached_credentials(config, creds_cache)?;
-
     let mut user = String::new();
     if !glossary.is_empty() {
         user.push_str("Glossary: ");
@@ -127,12 +125,28 @@ fn correct(
     user.push_str("\n</dictation>");
 
     let max_tokens = (text.len() / 2 + 64).clamp(64, 4096);
-    let body = serde_json::json!({
-        "system": [{ "text": SYSTEM_PROMPT }],
+    converse(config, creds_cache, SYSTEM_PROMPT, &user, max_tokens, timeout)
+}
+
+fn converse_body(system: &str, user: &str, max_tokens: usize) -> String {
+    serde_json::json!({
+        "system": [{ "text": system }],
         "messages": [{ "role": "user", "content": [{ "text": user }] }],
         "inferenceConfig": { "maxTokens": max_tokens, "temperature": 0 },
     })
-    .to_string();
+    .to_string()
+}
+
+pub(crate) fn converse(
+    config: &LlmCorrectionConfig,
+    creds_cache: &Mutex<Option<Credentials>>,
+    system: &str,
+    user: &str,
+    max_tokens: usize,
+    timeout: Duration,
+) -> Result<String> {
+    let creds = cached_credentials(config, creds_cache)?;
+    let body = converse_body(system, user, max_tokens);
 
     let host = format!("bedrock-runtime.{}.amazonaws.com", config.region);
     let path = format!("/model/{}/converse", uri_encode(config.model.trim()));
@@ -192,7 +206,7 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct Credentials {
+pub(crate) struct Credentials {
     access_key_id: String,
     secret_access_key: String,
     session_token: Option<String>,
@@ -395,6 +409,15 @@ mod tests {
             accept_correction(input, " Should we import the legacy IDs first? ").as_deref(),
             Some("Should we import the legacy IDs first?")
         );
+    }
+
+    #[test]
+    fn converse_body_carries_the_system_prompt_user_text_and_token_cap() {
+        let body: serde_json::Value =
+            serde_json::from_str(&converse_body("sys", "hello", 512)).unwrap();
+        assert_eq!(body["system"][0]["text"], "sys");
+        assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
+        assert_eq!(body["inferenceConfig"]["maxTokens"], 512);
     }
 
     #[test]

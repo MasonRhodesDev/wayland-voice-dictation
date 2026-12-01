@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
@@ -49,6 +50,7 @@ pub enum DaemonCommand {
     SwitchDevice(Option<String>),
     SnapshotCorrection,
     Retry { retranscribe: bool, model: Option<String>, back: u32, reply: RetryReply },
+    StartCommand(String),
 }
 
 pub type RetryResult = Result<String, String>;
@@ -88,6 +90,7 @@ pub enum ControlRequest {
     SnapshotCorrection,
     Shutdown,
     Retry { retranscribe: bool, model: Option<String>, back: u32 },
+    Command,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,16 @@ pub struct ControlContext {
     pub health: Arc<HealthState>,
     pub missing_permissions: fn() -> Vec<Permission>,
     pub model_problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    pub command_mode: CommandModeHooks,
+}
+
+pub type SelectionReader =
+    Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
+
+pub struct CommandModeHooks {
+    pub problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    pub read_selection: SelectionReader,
+    pub max_selection_chars: usize,
 }
 
 fn start_blocker(ctx: &ControlContext) -> Option<String> {
@@ -153,6 +166,20 @@ pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
             let (reply, answer) = RetryReply::new();
             retry(ctx, DaemonCommand::Retry { retranscribe, model, back, reply }, answer).await
         }
+        ControlRequest::Command => {
+            let from = *ctx.state.borrow();
+            let reply = match from {
+                DaemonState::Idle => start_command(ctx).await,
+                DaemonState::Recording => forward(ctx, DaemonCommand::Confirm).await,
+                DaemonState::Processing => {
+                    ControlReply::Error("still processing the last request".into())
+                }
+            };
+            match reply {
+                ControlReply::Ok => ControlReply::Toggled { from },
+                other => other,
+            }
+        }
     }
 }
 
@@ -173,6 +200,27 @@ async fn retry(
         Ok(Err(message)) => ControlReply::Error(message),
         Err(_) => ControlReply::Error("the daemon was busy and dropped the retry".into()),
     }
+}
+
+async fn start_command(ctx: &ControlContext) -> ControlReply {
+    let hooks = &ctx.command_mode;
+    if let Some(problem) = (hooks.problem)() {
+        return ControlReply::Error(problem);
+    }
+    if let Some(message) = start_blocker(ctx) {
+        return ControlReply::Error(message);
+    }
+    let selection = match (hooks.read_selection)().await {
+        Ok(selection) => selection,
+        Err(e) => return ControlReply::Error(format!("cannot read the selected text: {e:#}")),
+    };
+    if let Err(message) =
+        crate::command_mode::check_selection(&selection, hooks.max_selection_chars)
+    {
+        return ControlReply::Error(message);
+    }
+    info!("Command mode: captured a selection of {} characters", selection.chars().count());
+    forward(ctx, DaemonCommand::StartCommand(selection)).await
 }
 
 async fn start(ctx: &ControlContext) -> ControlReply {
@@ -215,6 +263,32 @@ fn health(ctx: &ControlContext) -> ControlReply {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(crate) fn command_mode_off() -> CommandModeHooks {
+        CommandModeHooks {
+            problem: Arc::new(|| Some("command mode is off".into())),
+            read_selection: Arc::new(|| {
+                Box::pin(async { anyhow::bail!("tests never read a real selection") })
+            }),
+            max_selection_chars: 4000,
+        }
+    }
+
+    fn fake_selection(text: &'static str, reads: Arc<AtomicUsize>) -> SelectionReader {
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(text.to_string()) })
+        })
+    }
+
+    fn command_mode_on(text: &'static str, reads: Arc<AtomicUsize>) -> CommandModeHooks {
+        CommandModeHooks {
+            problem: Arc::new(|| None),
+            read_selection: fake_selection(text, reads),
+            max_selection_chars: 20,
+        }
+    }
 
     pub(crate) fn context(
         missing_permissions: fn() -> Vec<Permission>,
@@ -227,6 +301,7 @@ pub(crate) mod tests {
             health: Arc::new(HealthState::new()),
             missing_permissions,
             model_problem: Arc::new(|| None),
+            command_mode: command_mode_off(),
         };
         (ctx, command_rx, state_tx)
     }
@@ -400,6 +475,63 @@ pub(crate) mod tests {
         let reply = ControlReply::Retried { text: "typed".into() };
         let json = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<ControlReply>(&json).unwrap(), reply);
+    }
+
+    #[tokio::test]
+    async fn command_is_refused_without_reading_the_selection_when_off() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode.read_selection = fake_selection("secret text", Arc::clone(&reads));
+        let ControlReply::Error(message) = handle(ControlRequest::Command, &ctx).await else {
+            panic!("expected an error reply");
+        };
+        assert!(message.contains("command mode is off"), "{message}");
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "the selection must not be read");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn command_is_refused_without_reading_the_selection_when_start_is_blocked() {
+        let (mut ctx, mut rx, _state) = context(microphone_denied);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode = command_mode_on("text", Arc::clone(&reads));
+        assert!(matches!(handle(ControlRequest::Command, &ctx).await, ControlReply::Error(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn command_starts_with_the_selection_then_confirms() {
+        let (mut ctx, mut rx, state) = context(granted);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode = command_mode_on("hey guys", Arc::clone(&reads));
+        assert_eq!(
+            handle(ControlRequest::Command, &ctx).await,
+            ControlReply::Toggled { from: DaemonState::Idle }
+        );
+        assert_eq!(rx.try_recv().unwrap(), DaemonCommand::StartCommand("hey guys".into()));
+        state.send(DaemonState::Recording).unwrap();
+        assert_eq!(
+            handle(ControlRequest::Command, &ctx).await,
+            ControlReply::Toggled { from: DaemonState::Recording }
+        );
+        assert_eq!(rx.try_recv().unwrap(), DaemonCommand::Confirm);
+        state.send(DaemonState::Processing).unwrap();
+        assert!(matches!(handle(ControlRequest::Command, &ctx).await, ControlReply::Error(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn command_refuses_an_empty_or_oversized_selection() {
+        for text in ["   ", "this selection is far too long"] {
+            let (mut ctx, mut rx, _state) = context(granted);
+            ctx.command_mode = command_mode_on(text, Arc::new(AtomicUsize::new(0)));
+            let ControlReply::Error(message) = handle(ControlRequest::Command, &ctx).await else {
+                panic!("expected an error reply for {text:?}");
+            };
+            assert!(message.contains("select") || message.contains("characters"), "{message}");
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
