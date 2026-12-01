@@ -1,4 +1,5 @@
 use super::TextProcessor;
+use crate::context::ContextBias;
 use crate::user_dictionary::UserDictionary;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -6,6 +7,7 @@ use std::sync::Arc;
 
 pub struct FuzzyVocabularyProcessor {
     dictionary: Arc<UserDictionary>,
+    context: ContextBias,
 }
 
 const MIN_FUZZY_LEN: usize = 5;
@@ -26,7 +28,11 @@ struct FuzzyEntry {
 
 impl FuzzyVocabularyProcessor {
     pub fn new(dictionary: Arc<UserDictionary>) -> Self {
-        Self { dictionary }
+        Self::with_context(dictionary, ContextBias::default())
+    }
+
+    pub fn with_context(dictionary: Arc<UserDictionary>, context: ContextBias) -> Self {
+        Self { dictionary, context }
     }
 
     fn build_glossary(&self) -> Glossary {
@@ -44,6 +50,12 @@ impl FuzzyVocabularyProcessor {
                     phonetic: phonetic_key(&normalized),
                     normalized,
                 });
+            }
+        }
+        for word in self.context.words().glossary() {
+            let normalized = normalize(&word);
+            if !normalized.is_empty() {
+                exact.entry(normalized).or_insert(word);
             }
         }
         Glossary { exact, fuzzy }
@@ -236,6 +248,64 @@ mod tests {
         let p = processor_with(&["stardust", "hyprland"]);
         assert_eq!(p.process("let's start a new scheme").unwrap(), "let's start a new scheme");
         assert_eq!(p.process("open hyperland config").unwrap(), "open hyprland config");
+    }
+
+    fn processor_with_context(words: &[&str], context: &[&str]) -> FuzzyVocabularyProcessor {
+        let p = processor_with(words);
+        let bias = ContextBias::default();
+        let pairs: Vec<(&str, &str)> = context.iter().map(|w| (*w, *w)).collect();
+        let found = crate::context::ContextWords::spelled(&pairs);
+        assert!(bias.begin_session().publish(found));
+        FuzzyVocabularyProcessor::with_context(p.dictionary, bias)
+    }
+
+    #[test]
+    fn context_word_restores_identifier_spelling() {
+        let p = processor_with_context(&[], &["hotword_trie", "WindowTarget"]);
+        assert_eq!(p.process("open hotword trie now").unwrap(), "open hotword_trie now");
+        assert_eq!(p.process("the window target.").unwrap(), "the WindowTarget.");
+    }
+
+    #[test]
+    fn context_words_are_never_fuzzy_matched() {
+        let p = processor_with_context(&[], &["recieve"]);
+        assert_eq!(p.process("i receive mail").unwrap(), "i receive mail");
+        let p = processor_with_context(&[], &["Katharine"]);
+        assert_eq!(p.process("ask Katherine").unwrap(), "ask Katherine");
+        let p = processor_with_context(&[], &["postgresql"]);
+        assert_eq!(p.process("restart postgres now").unwrap(), "restart postgres now");
+        let p = processor_with_context(&[], &["hyprctl"]);
+        assert_eq!(p.process("run hyprctrl").unwrap(), "run hyprctrl");
+        let p = processor_with(&["hyprctl"]);
+        assert_eq!(p.process("run hiprctl").unwrap(), "run hyprctl");
+    }
+
+    #[test]
+    fn user_dictionary_wins_over_context() {
+        let p = processor_with_context(&["hyprland"], &["Hyprland"]);
+        assert_eq!(p.process("open Hyprland").unwrap(), "open hyprland");
+    }
+
+    #[test]
+    fn context_words_follow_the_shared_handle() {
+        let p = processor_with_context(&[], &["hotword_trie"]);
+        assert_eq!(p.process("hotword trie").unwrap(), "hotword_trie");
+        p.context.clear();
+        assert_eq!(p.process("hotword trie").unwrap(), "hotword trie");
+    }
+
+    #[test]
+    fn context_words_are_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_words.txt");
+        let dict = Arc::new(UserDictionary::with_paths(path.clone(), None).unwrap());
+        let bias = ContextBias::default();
+        bias.begin_session()
+            .publish(crate::context::ContextWords::spelled(&[("kubectl", "kubectl")]));
+        let p = FuzzyVocabularyProcessor::with_context(Arc::clone(&dict), bias);
+        assert_eq!(p.process("Kubectl").unwrap(), "kubectl");
+        assert!(dict.app_words().is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

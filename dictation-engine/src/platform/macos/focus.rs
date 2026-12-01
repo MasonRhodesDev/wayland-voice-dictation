@@ -45,6 +45,10 @@ impl FocusTarget {
         &self.class
     }
 
+    pub fn title(&self) -> &str {
+        ""
+    }
+
     pub fn pid(&self) -> Option<u32> {
         u32::try_from(self.pid).ok()
     }

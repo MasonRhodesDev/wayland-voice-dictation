@@ -6,6 +6,7 @@ use dictation_config::{OpenAiConfig, DEFAULT_OPENAI_DELAY, DEFAULT_REALTIME_URL}
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
+use crate::context::ContextBias;
 use crate::post_processing::Stage;
 use crate::stream_engine::{EngineError, EventStream, StreamingEngine, TranscriptEvent};
 
@@ -21,25 +22,43 @@ pub struct OpenAiOptions {
     pub delay: String,
     pub realtime_url: String,
     pub transcriptions_url: Option<String>,
+    pub context: Option<ContextBias>,
 }
 
-pub fn options(config: &OpenAiConfig, dictionary_words: &[String]) -> OpenAiOptions {
-    let mut keywords: Vec<String> = Vec::new();
-    let mut push = |w: &str| {
-        let w = w.trim();
-        let valid = w.chars().count() >= 3
-            && !w.contains(['<', '>', '\r', '\n'])
-            && !keywords.iter().any(|k| k.eq_ignore_ascii_case(w));
-        if valid && keywords.len() < MAX_KEYWORDS {
-            keywords.push(w.to_string());
+impl OpenAiOptions {
+    pub fn request_keywords(&self) -> Vec<String> {
+        let mut keywords = self.keywords.clone();
+        if let Some(context) = &self.context {
+            for word in context.words().glossary() {
+                push_keyword(&mut keywords, &word);
+            }
         }
-    };
+        keywords
+    }
+}
+
+fn push_keyword(keywords: &mut Vec<String>, word: &str) {
+    let word = word.trim();
+    let valid = word.chars().count() >= 3
+        && !word.contains(['<', '>', '\r', '\n'])
+        && !keywords.iter().any(|k| k.eq_ignore_ascii_case(word));
+    if valid && keywords.len() < MAX_KEYWORDS {
+        keywords.push(word.to_string());
+    }
+}
+
+pub fn options(
+    config: &OpenAiConfig,
+    dictionary_words: &[String],
+    context: &ContextBias,
+) -> OpenAiOptions {
+    let mut keywords: Vec<String> = Vec::new();
     for w in config.extra_keywords.split(',') {
-        push(w);
+        push_keyword(&mut keywords, w);
     }
     if config.keywords_from_dictionary {
         for w in dictionary_words {
-            push(w);
+            push_keyword(&mut keywords, w);
         }
     }
     let languages = config
@@ -56,7 +75,16 @@ pub fn options(config: &OpenAiConfig, dictionary_words: &[String]) -> OpenAiOpti
     let realtime_url = Some(config.realtime_url.trim().to_string())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| DEFAULT_REALTIME_URL.to_string());
-    OpenAiOptions { prompt, keywords, languages, delay, realtime_url, transcriptions_url: None }
+    let context = config.keywords_from_context.then(|| context.clone());
+    OpenAiOptions {
+        prompt,
+        keywords,
+        languages,
+        delay,
+        realtime_url,
+        transcriptions_url: None,
+        context,
+    }
 }
 
 pub fn supports_context_lists(model: &str) -> bool {
@@ -189,8 +217,8 @@ pub(crate) async fn transcribe(
         }
     }
     if supports_context_lists(model) {
-        for k in &options.keywords {
-            form = form.text("keywords[]", k.clone());
+        for k in options.request_keywords() {
+            form = form.text("keywords[]", k);
         }
         for l in &options.languages {
             form = form.text("languages[]", l.clone());
@@ -252,7 +280,7 @@ mod tests {
             "bad<word".to_string(),
             "lifemd".to_string(),
         ];
-        let o = options(&cfg, &dict);
+        let o = options(&cfg, &dict, &ContextBias::default());
         assert_eq!(o.keywords, vec!["WorkOS", "JWKS", "lifemd"]);
         assert_eq!(o.languages, vec!["en", "fr"]);
         assert_eq!(o.delay, "low");
@@ -263,7 +291,50 @@ mod tests {
     #[test]
     fn dictionary_keywords_can_be_disabled() {
         let cfg = OpenAiConfig { keywords_from_dictionary: false, ..OpenAiConfig::default() };
-        assert!(options(&cfg, &["lifemd".to_string()]).keywords.is_empty());
+        assert!(options(&cfg, &["lifemd".to_string()], &ContextBias::default())
+            .keywords
+            .is_empty());
+    }
+
+    fn bias_with(words: &[&str]) -> ContextBias {
+        let bias = ContextBias::default();
+        let pairs: Vec<(&str, &str)> = words.iter().map(|w| (*w, *w)).collect();
+        assert!(bias.begin_session().publish(crate::context::ContextWords::spelled(&pairs)));
+        bias
+    }
+
+    #[test]
+    fn context_words_are_not_sent_unless_enabled() {
+        let bias = bias_with(&["hyprctl"]);
+        let off = options(&OpenAiConfig::default(), &[], &bias);
+        assert!(off.context.is_none());
+        assert!(off.request_keywords().is_empty());
+
+        let cfg = OpenAiConfig { keywords_from_context: true, ..OpenAiConfig::default() };
+        let on = options(&cfg, &[], &bias);
+        assert_eq!(on.request_keywords(), vec!["hyprctl"]);
+        assert!(on.keywords.is_empty());
+    }
+
+    #[test]
+    fn context_keywords_follow_the_session_and_respect_the_cap() {
+        let cfg = OpenAiConfig {
+            keywords_from_context: true,
+            extra_keywords: "WorkOS".into(),
+            ..OpenAiConfig::default()
+        };
+        let bias = bias_with(&["workos", "hyprctl"]);
+        let o = options(&cfg, &[], &bias);
+        assert_eq!(o.request_keywords(), vec!["WorkOS", "hyprctl"]);
+        bias.clear();
+        assert_eq!(o.request_keywords(), vec!["WorkOS"]);
+
+        let many: Vec<String> = (0..MAX_KEYWORDS).map(|i| format!("word{i:03}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let o = options(&cfg, &[], &bias_with(&refs));
+        let sent = o.request_keywords();
+        assert_eq!(sent.len(), MAX_KEYWORDS);
+        assert_eq!(sent[0], "WorkOS");
     }
 
     #[test]

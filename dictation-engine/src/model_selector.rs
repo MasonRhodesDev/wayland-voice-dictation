@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
 
+use crate::context::ContextBias;
 use crate::ctc_direct_engine::CtcDirectEngine;
 use crate::ctc_engine::CtcEngine;
 use crate::engine::TranscriptionEngine;
@@ -30,6 +31,7 @@ impl Provider {
 #[derive(Debug, Clone, Default)]
 pub struct EngineOptions {
     pub openai: OpenAiOptions,
+    pub context: ContextBias,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +129,7 @@ impl ModelSpec {
                 self.model_name
             );
             let model_path = self.model_path();
-            let engine = CtcDirectEngine::new(model_path, sample_rate)?;
+            let engine = CtcDirectEngine::new(model_path, sample_rate, ContextBias::default())?;
             Ok(Arc::new(engine))
         } else if self.is_ctc() {
             info!("Creating parakeet CTC engine with model '{}'", self.model_name);
@@ -176,20 +178,24 @@ impl ModelSpec {
                 )?))
             }
             Provider::Parakeet => {
-                let model = self.build_local_model(sample_rate)?;
+                let model = self.build_local_model(sample_rate, &options.context)?;
                 Ok(Arc::new(LocalEngineDriver::new(model)))
             }
         }
     }
 
-    fn build_local_model(&self, sample_rate: u32) -> Result<Arc<dyn LocalModel>> {
+    fn build_local_model(
+        &self,
+        sample_rate: u32,
+        context: &ContextBias,
+    ) -> Result<Arc<dyn LocalModel>> {
         let model_path = self.model_path();
         if self.is_ctc_direct() {
             info!(
                 "Creating CTC Direct engine (ONNX + beam search) for model '{}'",
                 self.model_name
             );
-            Ok(Arc::new(CtcDirectEngine::new(model_path, sample_rate)?))
+            Ok(Arc::new(CtcDirectEngine::new(model_path, sample_rate, context.clone())?))
         } else if self.is_ctc() {
             info!("Creating parakeet CTC engine with model '{}'", self.model_name);
             let hotwords_path = Some(hotword_trie::default_hotwords_path());
