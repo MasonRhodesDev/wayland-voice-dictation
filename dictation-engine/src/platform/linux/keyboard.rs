@@ -9,9 +9,19 @@ fn wtype_args(text: &str) -> [&str; 2] {
 async fn run_wtype(text: &str) -> Result<()> {
     let output = tokio::process::Command::new("wtype").args(wtype_args(text)).output().await?;
     if !output.status.success() {
-        anyhow::bail!("wtype failed with {}", output.status);
+        let stderr = redact(&String::from_utf8_lossy(&output.stderr), text);
+        anyhow::bail!("wtype failed with {}: {}", output.status, stderr.trim());
     }
     Ok(())
+}
+
+fn redact(stderr: &str, text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        stderr.to_string()
+    } else {
+        stderr.replace(text, "<dictated text>")
+    }
 }
 
 pub async fn type_text_with_progress(
@@ -49,5 +59,15 @@ mod tests {
         assert_eq!(wtype_args("- first item"), ["--", "- first item"]);
         assert_eq!(wtype_args("--version"), ["--", "--version"]);
         assert_eq!(wtype_args("plain"), ["--", "plain"]);
+    }
+
+    #[test]
+    fn stderr_keeps_the_reason_but_not_the_dictated_text() {
+        let out = redact("Missing argument to secret words\n", "secret words");
+        assert_eq!(out, "Missing argument to <dictated text>\n");
+        assert_eq!(
+            redact("Compositor does not support the virtual keyboard protocol", "hi"),
+            "Compositor does not support the virtual keyboard protocol"
+        );
     }
 }
