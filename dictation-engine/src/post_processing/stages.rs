@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use tracing::{debug, warn};
 
+use dictation_config::LlmCorrectionConfig;
+
 use super::{
-    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionConfig,
-    LlmCorrectionProcessor, Pipeline, PunctuationProcessor, WordSubstitutionProcessor,
+    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionProcessor, Pipeline,
+    PunctuationProcessor, WordSubstitutionProcessor,
 };
 use crate::user_dictionary::UserDictionary;
 

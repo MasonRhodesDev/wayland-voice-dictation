@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub use acronym::AcronymProcessor;
 pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
-pub use llm_correction::{LlmCorrectionConfig, LlmCorrectionProcessor};
+pub use llm_correction::LlmCorrectionProcessor;
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;

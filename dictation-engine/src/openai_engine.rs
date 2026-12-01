@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use serde::Deserialize;
+use dictation_config::{OpenAiConfig, DEFAULT_OPENAI_DELAY, DEFAULT_REALTIME_URL};
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
@@ -12,45 +12,6 @@ use crate::stream_engine::{EngineError, EventStream, StreamingEngine, Transcript
 const TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 
 const MAX_KEYWORDS: usize = 100;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct OpenAiConfig {
-    #[serde(default)]
-    pub prompt: String,
-    #[serde(default = "default_true")]
-    pub keywords_from_dictionary: bool,
-    #[serde(default)]
-    pub extra_keywords: String,
-    #[serde(default)]
-    pub languages: String,
-    #[serde(default = "default_delay")]
-    pub delay: String,
-    #[serde(default = "default_realtime_url")]
-    pub realtime_url: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_delay() -> String {
-    "low".to_string()
-}
-pub fn default_realtime_url() -> String {
-    "wss://api.openai.com/v1/realtime?intent=transcription".to_string()
-}
-
-impl Default for OpenAiConfig {
-    fn default() -> Self {
-        Self {
-            prompt: String::new(),
-            keywords_from_dictionary: true,
-            extra_keywords: String::new(),
-            languages: String::new(),
-            delay: default_delay(),
-            realtime_url: default_realtime_url(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct OpenAiOptions {
@@ -62,42 +23,40 @@ pub struct OpenAiOptions {
     pub transcriptions_url: Option<String>,
 }
 
-impl OpenAiConfig {
-    pub fn to_options(&self, dictionary_words: &[String]) -> OpenAiOptions {
-        let mut keywords: Vec<String> = Vec::new();
-        let mut push = |w: &str| {
-            let w = w.trim();
-            let valid = w.chars().count() >= 3
-                && !w.contains(['<', '>', '\r', '\n'])
-                && !keywords.iter().any(|k| k.eq_ignore_ascii_case(w));
-            if valid && keywords.len() < MAX_KEYWORDS {
-                keywords.push(w.to_string());
-            }
-        };
-        for w in self.extra_keywords.split(',') {
+pub fn options(config: &OpenAiConfig, dictionary_words: &[String]) -> OpenAiOptions {
+    let mut keywords: Vec<String> = Vec::new();
+    let mut push = |w: &str| {
+        let w = w.trim();
+        let valid = w.chars().count() >= 3
+            && !w.contains(['<', '>', '\r', '\n'])
+            && !keywords.iter().any(|k| k.eq_ignore_ascii_case(w));
+        if valid && keywords.len() < MAX_KEYWORDS {
+            keywords.push(w.to_string());
+        }
+    };
+    for w in config.extra_keywords.split(',') {
+        push(w);
+    }
+    if config.keywords_from_dictionary {
+        for w in dictionary_words {
             push(w);
         }
-        if self.keywords_from_dictionary {
-            for w in dictionary_words {
-                push(w);
-            }
-        }
-        let languages = self
-            .languages
-            .split(',')
-            .map(|l| l.trim().to_lowercase())
-            .filter(|l| !l.is_empty())
-            .collect();
-        let delay = match self.delay.trim() {
-            d @ ("minimal" | "low" | "medium" | "high" | "xhigh") => d.to_string(),
-            _ => default_delay(),
-        };
-        let prompt = Some(self.prompt.trim().to_string()).filter(|p| !p.is_empty());
-        let realtime_url = Some(self.realtime_url.trim().to_string())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(default_realtime_url);
-        OpenAiOptions { prompt, keywords, languages, delay, realtime_url, transcriptions_url: None }
     }
+    let languages = config
+        .languages
+        .split(',')
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let delay = match config.delay.trim() {
+        d @ ("minimal" | "low" | "medium" | "high" | "xhigh") => d.to_string(),
+        _ => DEFAULT_OPENAI_DELAY.to_string(),
+    };
+    let prompt = Some(config.prompt.trim().to_string()).filter(|p| !p.is_empty());
+    let realtime_url = Some(config.realtime_url.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| DEFAULT_REALTIME_URL.to_string());
+    OpenAiOptions { prompt, keywords, languages, delay, realtime_url, transcriptions_url: None }
 }
 
 pub fn supports_context_lists(model: &str) -> bool {
@@ -293,18 +252,18 @@ mod tests {
             "bad<word".to_string(),
             "lifemd".to_string(),
         ];
-        let o = cfg.to_options(&dict);
+        let o = options(&cfg, &dict);
         assert_eq!(o.keywords, vec!["WorkOS", "JWKS", "lifemd"]);
         assert_eq!(o.languages, vec!["en", "fr"]);
         assert_eq!(o.delay, "low");
         assert!(o.prompt.is_none());
-        assert_eq!(o.realtime_url, default_realtime_url());
+        assert_eq!(o.realtime_url, DEFAULT_REALTIME_URL);
     }
 
     #[test]
     fn dictionary_keywords_can_be_disabled() {
         let cfg = OpenAiConfig { keywords_from_dictionary: false, ..OpenAiConfig::default() };
-        assert!(cfg.to_options(&["lifemd".to_string()]).keywords.is_empty());
+        assert!(options(&cfg, &["lifemd".to_string()]).keywords.is_empty());
     }
 
     #[test]

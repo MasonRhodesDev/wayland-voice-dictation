@@ -86,6 +86,17 @@
           "ui_widget": "toggle"
         },
         {
+          "id": "silence_threshold_db",
+          "label": "Silence Threshold",
+          "description": "Input level in dBFS below which audio counts as silence. Raise it (toward 0) in a noisy room, lower it for a quiet microphone.",
+          "type": "float",
+          "default": -60.0,
+          "min": -90.0,
+          "max": 0.0,
+          "step": 1.0,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "trailing_buffer_ms",
           "label": "Trailing Audio Buffer",
           "description": "Duration in milliseconds to continue recording after stop command (captures final words that might otherwise be cut off)",
@@ -125,6 +136,16 @@
           "default": 30,
           "min": 0,
           "max": 300,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "engine_idle_timeout_secs",
+          "label": "Engine Idle Timeout",
+          "description": "Seconds an idle transcription engine stays loaded before it is released to free memory. The next recording loads it again. 0 releases it right after each recording.",
+          "type": "number",
+          "default": 300,
+          "min": 0,
+          "max": 3600,
           "ui_widget": "number_input"
         },
         {

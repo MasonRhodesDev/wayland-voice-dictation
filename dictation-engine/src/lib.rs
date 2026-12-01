@@ -1,7 +1,5 @@
 use anyhow::Result;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde::Deserialize;
-use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,12 +33,12 @@ pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
 use control::{ControlContext, DaemonCommand, DaemonState};
+use dictation_config::Config;
 use model_selector::{EngineOptions, ModelSpec, Provider};
-use openai_engine::OpenAiConfig;
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
-    LlmCorrectionConfig, Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext,
-    StageSwitches, TextProcessor, WordSubstitutionProcessor,
+    Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext, StageSwitches,
+    TextProcessor, WordSubstitutionProcessor,
 };
 use stream_engine::{StreamingEngine, TranscriptEvent};
 use user_dictionary::UserDictionary;
@@ -51,35 +49,22 @@ struct RecordingSession {
     engine: Arc<dyn StreamingEngine>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Config {
-    daemon: DaemonConfig,
-    #[serde(default)]
-    pipeline: PipelineConfig,
-    #[serde(default)]
-    openai: OpenAiConfig,
-    #[serde(default)]
-    llm_correction: LlmCorrectionConfig,
+trait EngineConfig {
+    fn pipeline_for(&self, provider: Provider) -> Option<&str>;
+    fn stage_switches(&self) -> StageSwitches;
+    fn session_stages(&self, spec: &ModelSpec, engine: &dyn StreamingEngine) -> Vec<Stage>;
+    fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions;
+    fn correction_settings(&self) -> platform::CorrectionSettings;
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct PipelineConfig {
-    #[serde(default)]
-    parakeet: Option<String>,
-    #[serde(default)]
-    openai: Option<String>,
-}
-
-impl PipelineConfig {
-    fn for_provider(&self, provider: Provider) -> Option<&str> {
+impl EngineConfig for Config {
+    fn pipeline_for(&self, provider: Provider) -> Option<&str> {
         match provider {
-            Provider::Parakeet => self.parakeet.as_deref(),
-            Provider::OpenAi => self.openai.as_deref(),
+            Provider::Parakeet => self.pipeline.parakeet.as_deref(),
+            Provider::OpenAi => self.pipeline.openai.as_deref(),
         }
     }
-}
 
-impl Config {
     fn stage_switches(&self) -> StageSwitches {
         StageSwitches {
             acronyms: self.daemon.enable_acronyms,
@@ -93,162 +78,30 @@ impl Config {
     fn session_stages(&self, spec: &ModelSpec, engine: &dyn StreamingEngine) -> Vec<Stage> {
         resolve_stages(
             &engine.default_stages(),
-            self.pipeline.for_provider(spec.provider),
+            self.pipeline_for(spec.provider),
             self.stage_switches(),
         )
     }
 
     fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions {
-        EngineOptions { openai: self.openai.to_options(&user_dict.app_words()) }
+        EngineOptions { openai: openai_engine::options(&self.openai, &user_dict.app_words()) }
     }
-}
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DaemonConfig {
-    audio_device: String,
-    sample_rate: String,
-
-    #[serde(default = "default_model", alias = "preview_model")]
-    model: String,
-
-    #[serde(default = "default_enable_acronyms")]
-    enable_acronyms: bool,
-    #[serde(default = "default_enable_punctuation")]
-    enable_punctuation: bool,
-    #[serde(default = "default_enable_grammar")]
-    enable_grammar: bool,
-    #[serde(default = "default_enable_word_substitution")]
-    enable_word_substitution: bool,
-
-    #[serde(default = "default_enable_fuzzy_vocab")]
-    enable_fuzzy_vocab: bool,
-
-    #[serde(default = "default_silence_threshold_db")]
-    silence_threshold_db: f32,
-    #[serde(default = "default_debug_audio")]
-    debug_audio: bool,
-
-    #[serde(default = "default_trailing_buffer_ms")]
-    trailing_buffer_ms: u64,
-
-    #[serde(default = "default_audio_backend")]
-    audio_backend: String,
-
-    #[serde(default = "default_idle_release_timeout_secs")]
-    idle_release_timeout_secs: u64,
-
-    #[serde(default = "default_media_resume_delay_ms")]
-    media_resume_delay_ms: u64,
-
-    #[serde(default = "default_engine_idle_timeout_secs")]
-    engine_idle_timeout_secs: u64,
-
-    #[serde(default = "default_enable_correction_learning")]
-    enable_correction_learning: bool,
-
-    #[serde(default = "default_correction_monitor_duration_secs")]
-    correction_monitor_duration_secs: u64,
-
-    #[serde(default = "default_correction_auto_promote_threshold")]
-    correction_auto_promote_threshold: u32,
-
-    #[serde(default = "default_correction_max_age_days")]
-    correction_max_age_days: u32,
-
-    #[serde(default = "default_enable_accessibility_bridge")]
-    enable_accessibility_bridge: bool,
-
-    #[serde(default = "default_correction_backend_wezterm")]
-    correction_backend_wezterm: bool,
-}
-
-impl DaemonConfig {
     fn correction_settings(&self) -> platform::CorrectionSettings {
+        let daemon = &self.daemon;
         platform::CorrectionSettings {
-            enabled: self.enable_correction_learning,
-            monitor_duration_secs: self.correction_monitor_duration_secs,
-            auto_promote_threshold: self.correction_auto_promote_threshold,
-            max_age_days: self.correction_max_age_days,
-            accessibility_bridge: self.enable_accessibility_bridge,
-            wezterm_backend: self.correction_backend_wezterm,
+            enabled: daemon.enable_correction_learning,
+            monitor_duration_secs: daemon.correction_monitor_duration_secs,
+            auto_promote_threshold: daemon.correction_auto_promote_threshold,
+            max_age_days: daemon.correction_max_age_days,
+            accessibility_bridge: daemon.enable_accessibility_bridge,
+            wezterm_backend: daemon.correction_backend_wezterm,
         }
     }
 }
 
-fn default_model() -> String {
-    "parakeet:default".to_string()
-}
-fn default_enable_acronyms() -> bool {
-    true
-}
-fn default_enable_punctuation() -> bool {
-    true
-}
-fn default_enable_grammar() -> bool {
-    true
-}
-fn default_enable_fuzzy_vocab() -> bool {
-    true
-}
-fn default_enable_word_substitution() -> bool {
-    true
-}
-fn default_silence_threshold_db() -> f32 {
-    -60.0
-}
-fn default_debug_audio() -> bool {
-    false
-}
-fn default_trailing_buffer_ms() -> u64 {
-    750
-}
-fn default_audio_backend() -> String {
-    "auto".to_string()
-}
-fn default_idle_release_timeout_secs() -> u64 {
-    30
-}
-fn default_media_resume_delay_ms() -> u64 {
-    25
-}
-fn default_engine_idle_timeout_secs() -> u64 {
-    300
-}
-fn default_enable_correction_learning() -> bool {
-    true
-}
-fn default_correction_monitor_duration_secs() -> u64 {
-    60
-}
-fn default_correction_auto_promote_threshold() -> u32 {
-    3
-}
-fn default_correction_max_age_days() -> u32 {
-    30
-}
-fn default_enable_accessibility_bridge() -> bool {
-    true
-}
-fn default_correction_backend_wezterm() -> bool {
-    true
-}
-
 fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
-}
-
-fn load_config() -> Result<Config> {
-    let home = std::env::var("HOME")?;
-    let config_path = format!("{}/.config/voice-dictation/config.toml", home);
-
-    let config_str = fs::read_to_string(&config_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read config file {}: {}", config_path, e))?;
-
-    let config: Config = toml::from_str(&config_str)
-        .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-
-    Ok(config)
 }
 
 async fn watch_dictionary_files(user_dict: Arc<UserDictionary>) -> Result<()> {
@@ -673,36 +526,9 @@ pub fn run() -> Result<()> {
 async fn daemon() -> Result<()> {
     info!("Starting Parakeet dictation engine");
 
-    let config = load_config().unwrap_or_else(|e| {
-        warn!("Failed to load config: {}, using defaults", e);
-        Config {
-            daemon: DaemonConfig {
-                audio_device: "default".to_string(),
-                sample_rate: "16000".to_string(),
-                model: default_model(),
-                enable_acronyms: default_enable_acronyms(),
-                enable_punctuation: default_enable_punctuation(),
-                enable_grammar: default_enable_grammar(),
-                enable_word_substitution: default_enable_word_substitution(),
-                enable_fuzzy_vocab: default_enable_fuzzy_vocab(),
-                silence_threshold_db: default_silence_threshold_db(),
-                debug_audio: default_debug_audio(),
-                trailing_buffer_ms: default_trailing_buffer_ms(),
-                audio_backend: default_audio_backend(),
-                idle_release_timeout_secs: default_idle_release_timeout_secs(),
-                media_resume_delay_ms: default_media_resume_delay_ms(),
-                engine_idle_timeout_secs: default_engine_idle_timeout_secs(),
-                enable_correction_learning: default_enable_correction_learning(),
-                correction_monitor_duration_secs: default_correction_monitor_duration_secs(),
-                correction_auto_promote_threshold: default_correction_auto_promote_threshold(),
-                correction_max_age_days: default_correction_max_age_days(),
-                enable_accessibility_bridge: default_enable_accessibility_bridge(),
-                correction_backend_wezterm: default_correction_backend_wezterm(),
-            },
-            pipeline: PipelineConfig::default(),
-            openai: OpenAiConfig::default(),
-            llm_correction: LlmCorrectionConfig::default(),
-        }
+    let config = Config::load().unwrap_or_else(|e| {
+        warn!("{e}, using defaults");
+        Config::default()
     });
 
     let sample_rate: u32 = config.daemon.sample_rate.parse().unwrap_or_else(|_| {
@@ -758,8 +584,7 @@ async fn daemon() -> Result<()> {
         });
     }
 
-    let mut corrections =
-        platform::CorrectionLearning::start(&config.daemon.correction_settings()).await;
+    let mut corrections = platform::CorrectionLearning::start(&config.correction_settings()).await;
 
     let model_spec = ModelSpec::parse(&config.daemon.model)
         .map_err(|e| anyhow::anyhow!("Invalid model '{}': {}", config.daemon.model, e))?;
@@ -1539,7 +1364,7 @@ pub async fn transcribe_file(
     stages_override: Option<&str>,
     paced: bool,
 ) -> Result<FileTranscription> {
-    let config = load_config()?;
+    let config = Config::load()?;
     let mut reader = hound::WavReader::open(wav)
         .map_err(|e| anyhow::anyhow!("opening {}: {e}", wav.display()))?;
     let spec_wav = reader.spec();
@@ -1629,7 +1454,7 @@ mod config_tests {
 
     #[test]
     fn legacy_config_parses_and_keeps_local_chain() {
-        let cfg: Config = toml::from_str(
+        let cfg = Config::parse(
             r#"
             [daemon]
             audio_device = "all"
@@ -1643,7 +1468,7 @@ mod config_tests {
         let switches = cfg.stage_switches();
         let stages = resolve_stages(
             post_processing::LOCAL_MODEL_STAGES,
-            cfg.pipeline.for_provider(Provider::Parakeet),
+            cfg.pipeline_for(Provider::Parakeet),
             switches,
         );
         assert_eq!(stages, post_processing::LOCAL_MODEL_STAGES);
@@ -1653,7 +1478,7 @@ mod config_tests {
 
     #[test]
     fn tui_written_config_parses() {
-        let cfg: Config = toml::from_str(
+        let cfg = Config::parse(
             r#"
             [daemon]
             audio_device = "default"
@@ -1681,32 +1506,16 @@ mod config_tests {
             "#,
         )
         .unwrap();
-        let stages =
-            resolve_stages(&[], cfg.pipeline.for_provider(Provider::OpenAi), cfg.stage_switches());
+        let stages = resolve_stages(&[], cfg.pipeline_for(Provider::OpenAi), cfg.stage_switches());
         assert!(stages.is_empty());
         let local = resolve_stages(
             post_processing::LOCAL_MODEL_STAGES,
-            cfg.pipeline.for_provider(Provider::Parakeet),
+            cfg.pipeline_for(Provider::Parakeet),
             cfg.stage_switches(),
         );
         assert!(!local.contains(&Stage::Grammar));
-        let opts = cfg.openai.to_options(&[]);
+        let opts = openai_engine::options(&cfg.openai, &[]);
         assert_eq!(opts.keywords, vec!["WorkOS", "JWKS"]);
         assert_eq!(opts.languages, vec!["en"]);
-    }
-
-    #[test]
-    fn schema_covers_all_config_sections() {
-        let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
-        let ids: Vec<&str> = schema["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["id"].as_str().unwrap())
-            .collect();
-        for section in ["daemon", "pipeline", "openai", "llm_correction"] {
-            assert!(ids.contains(&section), "schema is missing section [{section}]");
-        }
     }
 }

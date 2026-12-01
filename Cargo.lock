@@ -2332,6 +2332,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dictation-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "dictation-engine"
 version = "0.8.6"
 dependencies = [
@@ -2344,6 +2353,7 @@ dependencies = [
  "correction-engine",
  "cpal",
  "crossbeam-channel",
+ "dictation-config",
  "dictation-types",
  "dirs 5.0.1",
  "futures-util",
@@ -2377,7 +2387,6 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-tungstenite",
- "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
@@ -8441,13 +8450,13 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "dictation-config",
  "dictation-engine",
  "hound",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
- "toml 0.8.23",
 ]
 
 [[package]]
