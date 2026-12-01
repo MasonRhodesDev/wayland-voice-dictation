@@ -90,12 +90,7 @@ impl CtcDirectEngine {
             let trie = if hotwords.is_empty() {
                 Arc::clone(&self.base_trie)
             } else {
-                let context = tokenize_hotwords(
-                    &self.tokenizer,
-                    hotwords
-                        .into_iter()
-                        .map(|text| HotwordEntry { text, boost_score: CONTEXT_BOOST_SCORE }),
-                );
+                let context = tokenize_context_hotwords(&self.tokenizer, hotwords);
                 Arc::new(merge_hotwords(context, &self.user_hotwords))
             };
             debug!("CtcDirect: hotword trie now has {} entries", trie.len());
@@ -482,6 +477,9 @@ fn tokenize_hotwords(
     let mut token_sequences = Vec::new();
     for entry in entries {
         match tokenizer.encode(entry.text.as_str(), false) {
+            Ok(encoding) if encoding.get_ids().is_empty() => {
+                tracing::warn!("Hotword '{}' produced no tokens, skipping", entry.text);
+            }
             Ok(encoding) => {
                 let ids: Vec<u32> = encoding.get_ids().to_vec();
                 debug!("Hotword '{}' -> {} tokens: {:?}", entry.text, ids.len(), ids);
@@ -491,6 +489,26 @@ fn tokenize_hotwords(
                 tracing::warn!("Failed to tokenize hotword '{}': {}", entry.text, e);
             }
         }
+    }
+    token_sequences
+}
+
+fn tokenize_context_hotwords(
+    tokenizer: &Tokenizer,
+    words: Vec<String>,
+) -> Vec<(HotwordEntry, Vec<u32>)> {
+    let offered = words.len();
+    let token_sequences: Vec<_> = words
+        .into_iter()
+        .filter_map(|text| {
+            let ids = tokenizer.encode(text.as_str(), false).ok()?.get_ids().to_vec();
+            (!ids.is_empty())
+                .then_some((HotwordEntry { text, boost_score: CONTEXT_BOOST_SCORE }, ids))
+        })
+        .collect();
+    let skipped = offered - token_sequences.len();
+    if skipped > 0 {
+        debug!("CtcDirect: {} context hotwords produced no tokens", skipped);
     }
     token_sequences
 }

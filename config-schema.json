@@ -313,7 +313,7 @@
         {
           "id": "keywords_from_context",
           "label": "Context Keywords",
-          "description": "Only with context biasing on. Also send this recording's context words to OpenAI as keyword hints: at most the 'Context: Max Words' filtered tokens (identifiers and rare words, such as hyprctl or fetch_user_data), never the raw window title, pane or field text. They go with batch transcription requests to gpt-transcribe models, including the realtime engine's batch fallback; the realtime websocket session never receives them. Off by default, so on-screen words never leave the machine.",
+          "description": "Only with context biasing on. Also send some of this recording's context words to OpenAI as keyword hints with batch transcription requests to gpt-transcribe models, including the realtime engine's batch fallback. The realtime websocket session never receives them. Only words made of letters with every part at least three letters long are sent, such as hyprctl or fetch_user_data, and token-shaped strings are dropped. This is a heuristic and does not make on-screen text safe: a name, a word in another language or a password shown in clear text can still be sent. Off by default, so on-screen words never leave the machine.",
           "type": "boolean",
           "default": false,
           "ui_widget": "toggle"

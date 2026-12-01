@@ -29,7 +29,7 @@ impl OpenAiOptions {
     pub fn request_keywords(&self) -> Vec<String> {
         let mut keywords = self.keywords.clone();
         if let Some(context) = &self.context {
-            for word in context.words().glossary() {
+            for word in context.words().shareable_glossary() {
                 push_keyword(&mut keywords, &word);
             }
         }
@@ -317,6 +317,27 @@ mod tests {
     }
 
     #[test]
+    fn token_shaped_context_words_are_never_sent() {
+        let cfg = OpenAiConfig { keywords_from_context: true, ..OpenAiConfig::default() };
+        let bias = bias_with(&[
+            "ghp_FAKEaB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0",
+            "sk_live_FAKE4aB7cD0eF3gH6iJ9",
+            "AKIAIOSFODNN7EXAMPLE",
+            "glpat-FAKEnotAtoken",
+            "Tr0ub4dor3x",
+            "hunter2Secret",
+            "xkcd-plmq-7trw-zzvb",
+            "wJalrXUtnFEMI",
+            "K7MDENG",
+            "get_user_id",
+            "hyprctl",
+            "fetch_user_data",
+        ]);
+        let sent = options(&cfg, &[], &bias).request_keywords();
+        assert_eq!(sent, vec!["hyprctl", "fetch_user_data"]);
+    }
+
+    #[test]
     fn context_keywords_follow_the_session_and_respect_the_cap() {
         let cfg = OpenAiConfig {
             keywords_from_context: true,
@@ -329,7 +350,12 @@ mod tests {
         bias.clear();
         assert_eq!(o.request_keywords(), vec!["WorkOS"]);
 
-        let many: Vec<String> = (0..MAX_KEYWORDS).map(|i| format!("word{i:03}")).collect();
+        let many: Vec<String> = (0..MAX_KEYWORDS)
+            .map(|i| {
+                let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+                format!("word{}{}", letter(i / 26), letter(i))
+            })
+            .collect();
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
         let o = options(&cfg, &[], &bias_with(&refs));
         let sent = o.request_keywords();

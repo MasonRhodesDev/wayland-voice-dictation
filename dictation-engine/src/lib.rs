@@ -666,13 +666,16 @@ async fn daemon() -> Result<()> {
     let health_state = Arc::new(HealthState::new());
 
     let context_bias = ContextBias::default();
-    let context_gatherer = ContextGatherer::new(context_bias.clone(), config.context_settings());
+    let context_settings = config.context_settings();
+    let context_gatherer = ContextGatherer::new(context_bias.clone(), context_settings);
     context_gatherer.warm();
     if context_gatherer.is_active() {
         info!(
             "Context biasing on (up to {} words per recording, OpenAI keywords: {})",
             config.daemon.context_max_words, config.openai.keywords_from_context
         );
+    } else if context_settings.enabled {
+        info!("Context biasing is enabled but no context source is available, so it stays off");
     }
     let mut context_gathering: Option<tokio::task::JoinHandle<()>> = None;
 

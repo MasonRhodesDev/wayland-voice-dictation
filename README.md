@@ -44,6 +44,7 @@ flowchart TD
 
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
+- **Opt-in context keywords:** with `enable_context_biasing = true` and `keywords_from_context = true` under `[openai]`, an OpenAI engine also sends unusual words read from the window you dictate into as keyword hints (see [Context biasing](#context-biasing)). Common words, words with digits and token-shaped strings are dropped first, but a name, a word in another language or a password in clear text can still be sent.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
 
@@ -375,9 +376,11 @@ The words bias that recording only:
 
 The words stay in memory and are dropped when the recording ends. They are never written to the user dictionary or any file, and only their count is logged at info level.
 
-Nothing leaves the machine unless you also set `keywords_from_context = true` under `[openai]` while using an OpenAI engine. Then each batch transcription request (the `gpt-transcribe` models, and the realtime engine's batch fallback) carries this recording's context words as `keywords[]` hints, within the 100 keyword limit after your own keywords. OpenAI gets only the filtered words, never the raw title, pane or field text. The realtime websocket session never receives them, and the `llm_correction` stage never receives them either.
+Nothing leaves the machine unless you also set `keywords_from_context = true` under `[openai]` while using an OpenAI engine. Then each batch transcription request (the `gpt-transcribe` models, and the realtime engine's batch fallback) carries some of this recording's context words as `keywords[]` hints, within the 100 keyword limit after your own keywords. The raw title, pane or field text is not sent. The realtime websocket session never receives context words, and the `llm_correction` stage never receives them either.
 
-The focused field source is Linux only and needs accessibility on for GTK apps (`enable_accessibility_bridge`). On macOS the window title is not read, so the terminal pane source has no pane to match there yet.
+Only words made of letters, with every part at least three letters long, go to OpenAI. So `hyprctl` and `fetch_user_data` can be sent, while `get_user_id`, `utf8Decode` and anything else with a digit stay local. Tokens shaped like API keys, access tokens or recovery codes are dropped before that. These rules are a heuristic and do not make on-screen text safe to send. An unusual word made only of letters looks like any other rare word, so a name, a word in another language, or a password shown in clear text can be sent. Turn this on only if you accept that unusual words visible in the window you dictate into may reach OpenAI.
+
+The focused field source is Linux only and needs accessibility on for GTK apps (`enable_accessibility_bridge`). On macOS no source can read context yet, so context biasing stays off there and the daemon logs that at startup.
 
 ### LLM correction
 

@@ -10,6 +10,8 @@ pub struct FocusTarget {
 }
 
 impl FocusTarget {
+    pub const REPORTS_TITLE: bool = true;
+
     pub async fn capture() -> Option<Self> {
         let output = tokio::process::Command::new("hyprctl")
             .args(["activewindow", "-j"])

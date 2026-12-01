@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const DEFAULT_BOOST_SCORE: f32 = 2.0;
 
@@ -41,7 +41,6 @@ impl HotwordTrie {
 
         for (entry, token_ids) in entries {
             if token_ids.is_empty() {
-                warn!("Hotword '{}' produced no tokens, skipping", entry.text);
                 continue;
             }
 
@@ -59,7 +58,6 @@ impl HotwordTrie {
             trie.num_hotwords += 1;
         }
 
-        info!("Built hotword trie with {} hotwords", trie.num_hotwords);
         trie
     }
 

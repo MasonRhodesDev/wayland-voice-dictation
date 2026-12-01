@@ -20,6 +20,8 @@ async fn lsappinfo(args: &[&str]) -> Option<String> {
 }
 
 impl FocusTarget {
+    pub const REPORTS_TITLE: bool = false;
+
     pub async fn capture() -> Option<Self> {
         let front = lsappinfo(&["front"]).await?;
         let asn = front.trim();

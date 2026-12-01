@@ -30,7 +30,7 @@ impl FocusedTextReader {
             return Ok(None);
         };
         let focused = focused.as_accessible_proxy(conn).await?;
-        if focused.get_role().await? == Role::PasswordText {
+        if !readable(focused.get_role().await?) {
             return Ok(None);
         }
         let Ok(text) = focused.proxies().await?.text().await else {
@@ -116,6 +116,10 @@ async fn walk_for_focused(
     Ok(None)
 }
 
+fn readable(role: Role) -> bool {
+    role != Role::PasswordText
+}
+
 fn caret_window(count: i32, caret: i32, max_chars: usize) -> (i32, i32) {
     let max = i32::try_from(max_chars).unwrap_or(i32::MAX);
     if count <= 0 || max <= 0 {
@@ -132,6 +136,14 @@ fn caret_window(count: i32, caret: i32, max_chars: usize) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_fields_are_never_read() {
+        assert!(!readable(Role::PasswordText));
+        assert!(readable(Role::Entry));
+        assert!(readable(Role::Text));
+        assert!(readable(Role::Terminal));
+    }
 
     #[test]
     fn short_text_is_read_whole() {

@@ -468,6 +468,9 @@ fn load_hotword_trie(
 
     for entry in entries {
         match tokenizer.encode(entry.text.as_str(), false) {
+            Ok(encoding) if encoding.get_ids().is_empty() => {
+                warn!("Hotword '{}' produced no tokens, skipping", entry.text);
+            }
             Ok(encoding) => {
                 let ids: Vec<u32> = encoding.get_ids().to_vec();
                 debug!("Hotword '{}' -> {} tokens: {:?}", entry.text, ids.len(), ids);
@@ -479,7 +482,9 @@ fn load_hotword_trie(
         }
     }
 
-    Ok(HotwordTrie::from_token_sequences(&token_sequences))
+    let trie = HotwordTrie::from_token_sequences(&token_sequences);
+    info!("Built hotword trie with {} hotwords", trie.len());
+    Ok(trie)
 }
 
 fn normalize_audio(samples: &[i16], target_rms: f32, max_gain: f32) -> Vec<i16> {

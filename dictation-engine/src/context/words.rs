@@ -54,6 +54,31 @@ const STOPWORDS: &[&str] = &[
     "zsh",
 ];
 
+const CREDENTIAL_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk_",
+    "sk-",
+    "pk_",
+    "rk_",
+    "npm_",
+    "xoxa-",
+    "xoxb-",
+    "xoxe-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+];
+
+const CLOUD_KEY_ID_PREFIXES: &[&str] = &["AKIA", "ASIA"];
+
+const MIN_SHARED_PART: usize = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextWord {
     pub text: String,
@@ -114,10 +139,26 @@ impl ContextWords {
     pub fn glossary(&self) -> Vec<String> {
         self.words.iter().map(|w| w.text.clone()).collect()
     }
+
+    pub fn shareable_glossary(&self) -> Vec<String> {
+        self.words.iter().filter(|w| w.shareable()).map(|w| w.text.clone()).collect()
+    }
+}
+
+impl ContextWord {
+    pub fn shareable(&self) -> bool {
+        let parts = split_identifier(&self.text);
+        !parts.is_empty()
+            && !looks_like_credential(&self.text)
+            && parts
+                .iter()
+                .all(|p| p.chars().count() >= MIN_SHARED_PART && p.chars().all(char::is_alphabetic))
+    }
 }
 
 pub fn extract(sources: &[&str], cap: usize) -> Vec<ContextWord> {
     let mut seen: HashSet<String> = HashSet::new();
+    let mut rejected: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
     for source in sources {
@@ -128,18 +169,23 @@ pub fn extract(sources: &[&str], cap: usize) -> Vec<ContextWord> {
 
         let mut found: HashMap<String, (ContextWord, usize, usize)> = HashMap::new();
         for (pos, token) in tokens(source).enumerate() {
-            let Some(word) = classify(token) else { continue };
-            let key = normalize(&word.text);
-            if seen.contains(&key) {
+            let key = normalize(token);
+            if seen.contains(&key) || rejected.contains(&key) {
                 continue;
             }
-            found
-                .entry(key)
-                .and_modify(|(_, count, last)| {
-                    *count += 1;
-                    *last = pos;
-                })
-                .or_insert((word, 1, pos));
+            if let Some((_, count, last)) = found.get_mut(&key) {
+                *count += 1;
+                *last = pos;
+                continue;
+            }
+            match classify(token) {
+                Some(word) => {
+                    found.insert(key, (word, 1, pos));
+                }
+                None => {
+                    rejected.insert(key);
+                }
+            }
         }
 
         let mut ranked: Vec<_> = found.into_iter().collect();
@@ -182,7 +228,7 @@ fn classify(token: &str) -> Option<ContextWord> {
     if letters < 2 || digits > letters {
         return None;
     }
-    if looks_like_hash(token) {
+    if looks_like_hash(token) || looks_like_credential(token) {
         return None;
     }
     let lower = token.to_lowercase();
@@ -191,7 +237,7 @@ fn classify(token: &str) -> Option<ContextWord> {
     }
 
     let parts = split_identifier(token);
-    if parts.is_empty() {
+    if parts.is_empty() || mostly_fragments(&parts) {
         return None;
     }
     let rare = parts.iter().any(|p| is_rare(p));
@@ -217,6 +263,63 @@ fn looks_like_hash(token: &str) -> bool {
     token.len() >= 7
         && token.chars().all(|c| c.is_ascii_hexdigit())
         && (token.len() >= 8 || token.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn looks_like_credential(token: &str) -> bool {
+    CREDENTIAL_PREFIXES.iter().any(|p| token.starts_with(p))
+        || looks_like_cloud_key_id(token)
+        || churns_like_random(token)
+        || looks_like_recovery_code(token)
+}
+
+fn looks_like_cloud_key_id(token: &str) -> bool {
+    token.len() >= 16
+        && CLOUD_KEY_ID_PREFIXES.iter().any(|p| token.starts_with(p))
+        && token.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharShape {
+    Lower,
+    Upper,
+    Digit,
+    Other,
+}
+
+fn shape(c: char) -> CharShape {
+    if c.is_ascii_digit() {
+        CharShape::Digit
+    } else if c.is_uppercase() {
+        CharShape::Upper
+    } else if c.is_lowercase() {
+        CharShape::Lower
+    } else {
+        CharShape::Other
+    }
+}
+
+fn churns_like_random(token: &str) -> bool {
+    let mut changes = 0;
+    let mut length = 0;
+    for chunk in token.split(['_', '-']) {
+        let shapes: Vec<CharShape> = chunk.chars().map(shape).collect();
+        length += shapes.len();
+        changes += shapes.windows(2).filter(|w| w[0] != w[1]).count();
+    }
+    changes >= 4 && changes * 3 >= length
+}
+
+fn looks_like_recovery_code(token: &str) -> bool {
+    let chunks: Vec<&str> = token.split(['_', '-']).collect();
+    let Some(first) = chunks.first() else { return false };
+    chunks.len() >= 3
+        && chunks.iter().all(|c| c.len() == first.len())
+        && chunks.iter().any(|c| c.chars().any(|ch| ch.is_ascii_digit()))
+}
+
+fn mostly_fragments(parts: &[String]) -> bool {
+    let short = parts.iter().filter(|p| p.chars().count() <= 2).count();
+    parts.len() >= 4 && short * 2 >= parts.len()
 }
 
 fn split_identifier(token: &str) -> Vec<String> {
@@ -422,6 +525,66 @@ mod tests {
         let b = bounded(&s);
         assert!(b.len() <= MAX_SOURCE_CHARS);
         assert!(b.ends_with("kubectl"));
+    }
+
+    const FAKE_SECRETS: &[&str] = &[
+        "ghp_FAKEaB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0",
+        "github_pat_FAKE0EXAMPLE1TOKEN",
+        "sk_live_FAKE4aB7cD0eF3gH6iJ9",
+        "sk-proj-FAKEexampleKEY",
+        "glpat-FAKEnotAtoken",
+        "npm_FAKEexample0token",
+        "xoxb-0000-FAKE-EXAMPLE",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAFAKEFAKEEXAMPLE0",
+        "Tr0ub4dor3x",
+        "F4k3P4ssw0rd",
+        "fake-7exa-mple-code",
+        "bPxRfiCYEXAMPLEKEY",
+        "wJalrXUtnFEMI",
+    ];
+
+    #[test]
+    fn credential_shaped_tokens_are_dropped() {
+        for fake in FAKE_SECRETS {
+            assert!(classify(fake).is_none(), "{fake} was kept");
+        }
+        let screen = format!("export TOKEN={} && kubectl apply", FAKE_SECRETS.join(" "));
+        assert_eq!(texts(&extract(&[&screen], 40)), vec!["kubectl"]);
+        let aws_doc_example = "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let kept = texts(&extract(&[aws_doc_example], 40)).join(" ");
+        assert!(!kept.contains("wJalr") && !kept.contains("bPxRfi"), "{kept}");
+    }
+
+    #[test]
+    fn only_alphabetic_words_with_long_parts_are_shareable() {
+        let screen = format!(
+            "{} hunter2Secret K7MDENG utf8Decode get_user_id hotword_trie hyprctl Hyprland \
+             fetch_user_data",
+            FAKE_SECRETS.join(" ")
+        );
+        let words = ContextWords::new(extract(&[&screen], 100));
+        let all = words.glossary();
+        assert!(all.contains(&"hunter2Secret".to_string()), "{all:?}");
+        let mut shared = words.shareable_glossary();
+        shared.sort();
+        assert_eq!(shared, vec!["Hyprland", "fetch_user_data", "hotword_trie", "hyprctl"]);
+        for word in &all {
+            if FAKE_SECRETS.iter().chain(&["hunter2Secret", "K7MDENG"]).any(|f| f == word) {
+                assert!(!shared.contains(word), "{word} would be sent");
+            }
+        }
+    }
+
+    #[test]
+    fn hand_built_secret_words_are_not_shareable() {
+        let words = ContextWords::spelled(&[
+            ("hunter2Secret", "hunter 2 secret"),
+            ("ghp_FAKEFAKEFAKEFAKE", "ghp fakefakefakefake"),
+            ("xkcd-plmq-7trw-zzvb", "xkcd plmq 7 trw zzvb"),
+            ("hyprctl", "hyprctl"),
+        ]);
+        assert_eq!(words.shareable_glossary(), vec!["hyprctl"]);
     }
 
     #[test]

@@ -96,9 +96,11 @@ pub fn providers(switches: SourceSwitches) -> Vec<Box<dyn ContextProvider>> {
     let mut available: Vec<Box<dyn ContextProvider>> = Vec::new();
     #[cfg(all(feature = "correction", target_os = "linux"))]
     available.push(Box::new(AtspiFocusProvider::default()));
-    #[cfg(feature = "correction")]
-    available.push(Box::new(WeztermPaneProvider));
-    available.push(Box::new(WindowTitleProvider));
+    if crate::platform::FocusTarget::REPORTS_TITLE {
+        #[cfg(feature = "correction")]
+        available.push(Box::new(WeztermPaneProvider));
+        available.push(Box::new(WindowTitleProvider));
+    }
     available.retain(|p| switches.allows(p.kind()));
     available
 }
@@ -183,7 +185,12 @@ impl ContextProvider for AtspiFocusProvider {
             match reader.read(pid, MAX_FOCUSED_CHARS).await {
                 Ok(text) => text,
                 Err(e) => {
-                    debug!("context: focused field read failed: {}", e);
+                    debug!("context: focused field read failed, reconnecting next time: {}", e);
+                    let mut slot = self.reader.lock().await;
+                    if slot.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, &reader))
+                    {
+                        *slot = None;
+                    }
                     None
                 }
             }
@@ -277,7 +284,12 @@ pub(crate) mod tests {
             SourceSwitches { focused_field: false, terminal_pane: false, window_title: false };
         assert!(providers(none).is_empty());
         let title_only = SourceSwitches { window_title: true, ..none };
-        assert_eq!(kinds(&providers(title_only)), vec![ContextKind::WindowTitle]);
+        let expected = if crate::platform::FocusTarget::REPORTS_TITLE {
+            vec![ContextKind::WindowTitle]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(kinds(&providers(title_only)), expected);
     }
 
     #[cfg(feature = "correction")]
