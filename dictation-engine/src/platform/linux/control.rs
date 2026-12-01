@@ -68,6 +68,14 @@ impl VoiceDictationService {
         }
     }
 
+    async fn command(&self) -> zbus::fdo::Result<String> {
+        match handle(ControlRequest::Command, &self.ctx).await {
+            ControlReply::Toggled { from } => Ok(from.to_string()),
+            ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
+            other => Err(unexpected(other)),
+        }
+    }
+
     async fn snapshot_correction(&self) -> zbus::fdo::Result<()> {
         self.unit(ControlRequest::SnapshotCorrection).await
     }
@@ -99,6 +107,7 @@ fn method_name(req: ControlRequest) -> &'static str {
         ControlRequest::HealthCheck => "HealthCheck",
         ControlRequest::SnapshotCorrection => "SnapshotCorrection",
         ControlRequest::Shutdown => "Shutdown",
+        ControlRequest::Command => "Command",
     }
 }
 
@@ -137,7 +146,7 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
             let (gui, engine, audio) = reply.body().deserialize()?;
             ControlReply::Health { gui, engine, audio }
         }
-        ControlRequest::Toggle => {
+        ControlRequest::Toggle | ControlRequest::Command => {
             let from: String = reply.body().deserialize()?;
             ControlReply::Toggled { from: from.parse()? }
         }
@@ -229,5 +238,18 @@ mod tests {
             panic!("expected an error reply");
         };
         assert!(message.contains("Microphone"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn dbus_command_reports_why_it_cannot_start() {
+        let (ctx, mut commands, _state) = context(Vec::new);
+        let (_server, client) = connected(ctx).await;
+        let ControlReply::Error(message) =
+            request_on(&client, ControlRequest::Command).await.unwrap()
+        else {
+            panic!("expected an error reply");
+        };
+        assert!(message.contains("command mode is off"), "{message}");
+        assert!(commands.try_recv().is_err());
     }
 }

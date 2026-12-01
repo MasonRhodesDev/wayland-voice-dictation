@@ -345,6 +345,69 @@
           "ui_widget": "number_input"
         }
       ]
+    },
+    {
+      "id": "command_mode",
+      "title": "Command Mode",
+      "description": "The voice-dictation command verb rewrites the selected text from a spoken instruction and types the LLM reply over the selection. It is off by default. When invoked, the selected text, the transcribed instruction and a fixed system prompt are sent to the backend below, and nothing else.",
+      "fields": [
+        {
+          "id": "backend",
+          "label": "Backend",
+          "description": "off disables command mode. openai_compatible posts to a chat completions endpoint (llama.cpp server, Ollama, or any OpenAI compatible server). bedrock reuses the model, region and profile from LLM Correction.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["off", "openai_compatible", "bedrock"]
+          },
+          "default": "off",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "endpoint",
+          "label": "Endpoint",
+          "description": "Full chat completions URL for openai_compatible, for example http://localhost:11434/v1/chat/completions for a local Ollama.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "model",
+          "label": "Model",
+          "description": "Model name sent to the openai_compatible endpoint.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "api_key_env",
+          "label": "API Key Variable",
+          "description": "Name of an environment variable that holds a bearer token for the endpoint. Empty sends no Authorization header. The key itself never goes in this file.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "timeout_ms",
+          "label": "Timeout",
+          "description": "Milliseconds to wait for the rewrite. On timeout or any error the selection is left unchanged.",
+          "type": "number",
+          "default": 20000,
+          "min": 1000,
+          "max": 120000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "max_selection_chars",
+          "label": "Max Selection",
+          "description": "Longest selection, in characters, that command mode sends. A longer selection is refused rather than cut.",
+          "type": "number",
+          "default": 4000,
+          "min": 100,
+          "max": 100000,
+          "ui_widget": "number_input"
+        }
+      ]
     }
   ]
 }
