@@ -127,7 +127,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
         let (mut ctx, mut commands, _state) = context(Vec::new);
-        ctx.hold = HoldTimer::new(Duration::from_secs(3600));
+        ctx.hold = Arc::new(HoldTimer::new(Duration::from_secs(3600)));
         let _server = serve(&path, ctx).await.unwrap();
 
         assert_eq!(request(&path, ControlRequest::StartRecording).await.unwrap(), ControlReply::Ok);

@@ -183,7 +183,8 @@ Hold a key to dictate and let go to type. Run `voice-dictation start` on key pre
 `voice-dictation release` on key release. For hands-free dictation, put
 `voice-dictation toggle` on a second key: press it once to start and again to type.
 
-Hyprland, push-to-talk on `Super+V` and hands-free on `Super+B`:
+Hyprland, push-to-talk on `Super+V` and hands-free on `Super+B`. These lines replace the
+`toggle` bind on `Super+V` from the section above, so remove that one first:
 
 ```
 bind  = SUPER, V, exec, voice-dictation start
@@ -191,10 +192,11 @@ bindr = SUPER, V, exec, voice-dictation release
 bind  = SUPER, B, exec, voice-dictation toggle
 ```
 
-Sway, the same two keys:
+Sway, the same two keys. Keep `--no-repeat`, because without it Sway runs `start` again at
+the key repeat rate for as long as the key is held:
 
 ```
-bindsym $mod+v exec voice-dictation start
+bindsym --no-repeat $mod+v exec voice-dictation start
 bindsym --release $mod+v exec voice-dictation release
 bindsym $mod+b exec voice-dictation toggle
 ```
@@ -202,9 +204,13 @@ bindsym $mod+b exec voice-dictation toggle
 - A release sooner than `min_hold_ms` after the press (default 250 ms) is an accidental tap.
   The session is cancelled and nothing is typed. Set `min_hold_ms = 0` in `[daemon]` to
   turn the check off.
-- `start` while already recording does nothing, so key repeat is harmless.
+- A second `start` while recording, or while the first press is still starting, does
+  nothing. The hold is timed from the first press.
 - `release` only ends a session that `start` began. A stray release, or one after a
-  hands-free `toggle` start, does nothing, so the two keys never end each other's sessions.
+  hands-free `toggle` start, a tray start, or a session that `stop`, `confirm` or the tray
+  already ended, does nothing, so the two keys never end each other's sessions.
+- A cancelled tap resumes any media it paused and stops listening at once, so the next
+  press starts a new session right away.
 - If the compositor misses a release, for example because the modifier came up first,
   recording keeps going. Press and release the key again to type, or run
   `voice-dictation stop` to cancel.
