@@ -95,12 +95,26 @@ pub mod silero {
     use ort::value::Value;
     use sha2::{Digest, Sha256};
     use std::path::Path;
+    use std::time::Duration;
 
     pub const MODEL_FILE: &str = "silero_vad.onnx";
     const MODEL_URL: &str =
         "https://github.com/snakers4/silero-vad/raw/v6.2/src/silero_vad/data/silero_vad.onnx";
     const MODEL_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
     const STATE_SHAPE: (usize, usize, usize) = (2, 1, 128);
+    const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[derive(Debug)]
+    pub struct RuntimeUnavailable;
+
+    impl fmt::Display for RuntimeUnavailable {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "ONNX Runtime failed to initialize")
+        }
+    }
+
+    impl std::error::Error for RuntimeUnavailable {}
 
     pub struct Framer {
         window: usize,
@@ -149,6 +163,8 @@ pub mod silero {
         pub fn new(model_path: &Path, threshold: f32, sample_rate: u32) -> Result<Self> {
             let session = Session::builder()?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_intra_threads(1)?
+                .with_inter_threads(1)?
                 .commit_from_file(model_path)?;
 
             Ok(Self {
@@ -242,7 +258,11 @@ pub mod silero {
 
         std::fs::create_dir_all(model_dir)?;
         info!("Downloading the Silero VAD model from {}", MODEL_URL);
-        let bytes = reqwest::blocking::get(MODEL_URL)?.error_for_status()?.bytes()?;
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .build()?;
+        let bytes = client.get(MODEL_URL).send()?.error_for_status()?.bytes()?;
         let actual = sha256_hex(&bytes);
         anyhow::ensure!(
             actual == MODEL_SHA256,
@@ -261,7 +281,7 @@ pub mod silero {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             SileroVadDetector::new(&model_path, settings.silero_threshold, settings.sample_rate)
         }))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("ONNX Runtime failed to initialize")))
+        .unwrap_or_else(|_| Err(RuntimeUnavailable.into()))
     }
 }
 

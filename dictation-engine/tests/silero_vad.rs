@@ -2,10 +2,11 @@ use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
 use dictation_engine::vad::silero::{
-    ensure_model, model_is_current, SileroVadDetector, MODEL_FILE,
+    ensure_model, load, model_is_current, RuntimeUnavailable, SileroVadDetector, MODEL_FILE,
 };
 use dictation_engine::vad::{
-    silero_model_path, SessionVad, SharedVad, VoiceActivityDetector, SILERO,
+    silero_model_dir, silero_model_path, SessionVad, SharedVad, VadSettings, VoiceActivityDetector,
+    SILERO,
 };
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -91,7 +92,20 @@ fn silero() -> Option<SileroVadDetector> {
         eprintln!("skipped: the pinned Silero model is not at {}", model_path.display());
         return None;
     }
-    Some(SileroVadDetector::new(&model_path, 0.5, SAMPLE_RATE).expect("Silero model loads"))
+    let settings = VadSettings {
+        silero_enabled: true,
+        silero_threshold: 0.5,
+        silence_threshold_db: -60.0,
+        sample_rate: SAMPLE_RATE,
+    };
+    match load(&silero_model_dir(), &settings) {
+        Ok(detector) => Some(detector),
+        Err(e) if e.is::<RuntimeUnavailable>() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("Silero model does not load: {e:#}"),
+    }
 }
 
 fn speech_chunks(detector: &mut SileroVadDetector, samples: &[i16]) -> (usize, usize) {
