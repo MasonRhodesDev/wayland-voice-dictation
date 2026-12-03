@@ -101,6 +101,22 @@ sudo dnf install wayland-voice-dictation
 
 Both packages install the binary to `/usr/bin/voice-dictation`, the systemd user unit, and the standalone model download script under `/usr/share/wayland-voice-dictation/`.
 
+### Nix
+
+The repository is a flake for x86_64-linux, aarch64-linux and aarch64-darwin. Try it without installing:
+
+```bash
+nix run github:MasonRhodesDev/wayland-voice-dictation -- --help
+```
+
+Install it into your profile, or add the flake as an input and use `packages.<system>.default` or `overlays.default`, which adds `pkgs.voice-dictation`:
+
+```bash
+nix profile add github:MasonRhodesDev/wayland-voice-dictation
+```
+
+The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
+
 ### From source on Linux
 
 Build dependencies: Rust, `pkg-config`, `clang`, and the development files for ONNX Runtime, PipeWire, ALSA, fontconfig, freetype, libxkbcommon and Wayland. `scripts/check-deps.sh` reports what is missing.
@@ -472,6 +488,7 @@ dist/
   voice-dictation.service     systemd user unit
   macos/                      LaunchAgent template and the Info.plist embedded in the binary
 packaging/                    Arch PKGBUILD and Fedora spec
+flake.nix, nix/package.nix      Nix flake and package
 scripts/                      Dependency check, model download, audio device listing
 config-schema.json            Every config key, used by the config editor
 ```
