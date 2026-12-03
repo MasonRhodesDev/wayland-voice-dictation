@@ -115,7 +115,7 @@ Install it into your profile, or add the flake as an input and use `packages.<sy
 nix profile add github:MasonRhodesDev/wayland-voice-dictation
 ```
 
-The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, pointing at the Nix store binary. On NixOS, add the package to `systemd.packages` and enable the unit with `systemd.user.services.voice-dictation.wantedBy = [ "graphical-session.target" ];`. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
+The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
 
 ### From source on Linux
 
