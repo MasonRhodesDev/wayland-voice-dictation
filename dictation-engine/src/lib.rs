@@ -945,7 +945,6 @@ async fn daemon() -> Result<()> {
                             info!("Audio capture started (pre-loaded streams)");
                             health_state.audio_healthy.store(true, Ordering::Relaxed);
                             in_command_session.store(command_selection.is_some(), Ordering::SeqCst);
-                            let _ = state_tx.send(DaemonState::Recording);
                             let _ = gui_control_tx.send(GuiControl::SetListening);
                             if let Some(selection) = &command_selection {
                                 let _ = gui_control_tx.send(GuiControl::UpdateTranscription {
@@ -955,7 +954,7 @@ async fn daemon() -> Result<()> {
                             }
 
                             let prepared = commands
-                                .begin_session(start_reply, async {
+                                .begin_session(&state_tx, start_reply, async {
                                     let target = platform::FocusTarget::capture().await;
                                     let engine = match &preview_engine {
                                         Some(engine) => Arc::clone(engine),
@@ -981,7 +980,6 @@ async fn daemon() -> Result<()> {
                                 let _ = device_manager.stop();
                                 let _ = device_manager.flush();
                                 let _ = gui_control_tx.send(GuiControl::SetHidden);
-                                let _ = state_tx.send(DaemonState::Idle);
                                 continue;
                             };
                             focus_target = target;

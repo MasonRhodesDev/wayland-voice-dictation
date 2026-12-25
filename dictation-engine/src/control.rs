@@ -178,9 +178,11 @@ impl CommandQueue {
 
     pub async fn begin_session<Ready>(
         &mut self,
+        state: &watch::Sender<DaemonState>,
         reply: Option<CommandReply>,
         prepare: impl Future<Output = anyhow::Result<Ready>>,
     ) -> Option<Ready> {
+        state.send_replace(DaemonState::Recording);
         let outcome = match self.run_until_stopped(Confirms::Keep, prepare).await {
             Some(Ok(ready)) => Ok(ready),
             Some(Err(e)) => {
@@ -192,6 +194,9 @@ impl CommandQueue {
                 Err(CANCELLED_START.to_string())
             }
         };
+        if outcome.is_err() {
+            state.send_replace(DaemonState::Idle);
+        }
         if let Some(reply) = reply {
             reply.send(outcome.as_ref().map(|_| ()).map_err(Clone::clone));
         }
@@ -979,8 +984,11 @@ pub(crate) mod tests {
             let (tx, mut commands) = queue();
             let (reply, answer) = CommandReply::new();
             tx.send(command.clone()).await.unwrap();
+            let state = watch::channel(DaemonState::Idle).0;
             let loading = std::future::pending::<anyhow::Result<()>>();
-            let started = within_seconds(commands.begin_session(Some(reply), loading)).await;
+            let start = commands.begin_session(&state, Some(reply), loading);
+            let started = within_seconds(start).await;
+            assert_eq!(*state.borrow(), DaemonState::Idle);
             assert!(started.is_none(), "{command:?}");
             assert_eq!(answer.await.unwrap(), Err(CANCELLED_START.to_string()));
             drop(tx);
@@ -993,24 +1001,30 @@ pub(crate) mod tests {
     async fn a_command_start_is_answered_once_it_is_ready_or_has_failed() {
         let (_tx, mut commands) = queue();
         let (reply, answer) = CommandReply::new();
-        assert_eq!(commands.begin_session(Some(reply), async { Ok("ready") }).await, Some("ready"));
+        let state = watch::channel(DaemonState::Idle).0;
+        let loading = async { Ok(*state.borrow()) };
+        let state_while_loading = commands.begin_session(&state, Some(reply), loading).await;
+        assert_eq!(state_while_loading, Some(DaemonState::Recording));
+        assert_eq!(*state.borrow(), DaemonState::Recording);
         assert_eq!(answer.await.unwrap(), Ok(()));
 
         let (reply, answer) = CommandReply::new();
         let failing = async { anyhow::bail!("no model") };
-        assert_eq!(commands.begin_session::<()>(Some(reply), failing).await, None);
+        assert_eq!(commands.begin_session::<()>(&state, Some(reply), failing).await, None);
         assert_eq!(answer.await.unwrap(), Err("no model".to_string()));
+        assert_eq!(*state.borrow(), DaemonState::Idle);
     }
 
     #[tokio::test]
     async fn a_confirm_while_the_start_is_loading_waits_for_the_recording() {
         let (tx, mut commands) = queue();
         let (reply, _answer) = CommandReply::new();
+        let state = watch::channel(DaemonState::Idle).0;
         let confirms = [DaemonCommand::Confirm, DaemonCommand::ConfirmCommand(reply)];
         for confirm in confirms.clone() {
             tx.send(confirm).await.unwrap();
         }
-        assert_eq!(commands.begin_session(None, async { Ok(()) }).await, Some(()));
+        assert_eq!(commands.begin_session(&state, None, async { Ok(()) }).await, Some(()));
         for confirm in confirms {
             assert_eq!(commands.recv().await, Some(confirm));
         }
