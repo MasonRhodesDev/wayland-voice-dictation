@@ -7,11 +7,7 @@ fn wtype_args(text: &str) -> [&str; 2] {
 }
 
 async fn run_wtype(text: &str) -> Result<()> {
-    let output = tokio::process::Command::new("wtype")
-        .args(wtype_args(text))
-        .kill_on_drop(true)
-        .output()
-        .await?;
+    let output = tokio::process::Command::new("wtype").args(wtype_args(text)).output().await?;
     if !output.status.success() {
         let stderr = redact(&String::from_utf8_lossy(&output.stderr), text);
         anyhow::bail!("wtype failed with {}: {}", output.status, stderr.trim());

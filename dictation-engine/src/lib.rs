@@ -1401,20 +1401,21 @@ async fn daemon() -> Result<()> {
                     session_engine.finish();
                     let instruction = recv_final_transcript(&mut final_rx).await;
                     let applied = commands
-                        .run_until_stopped(apply_command(
-                            &config,
-                            selection,
-                            instruction,
-                            focus_target.as_ref(),
-                            &gui_control_tx,
-                        ))
+                        .run_with_stop(|stop| {
+                            apply_command(
+                                &config,
+                                selection,
+                                instruction,
+                                focus_target.as_ref(),
+                                stop,
+                                &gui_control_tx,
+                            )
+                        })
                         .await;
                     match applied {
-                        Some(Ok(())) => {}
-                        Some(Err(e)) => error!("{}", e),
-                        None => warn!(
-                            "Command mode was cancelled. If typing had begun, the selection may be partly replaced"
-                        ),
+                        Ok(()) => {}
+                        Err(e @ command_mode::CommandFailure::Cancelled { .. }) => warn!("{}", e),
+                        Err(e) => error!("{}", e),
                     }
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
@@ -1724,8 +1725,13 @@ async fn apply_command(
     selection: String,
     instruction: String,
     focus_target: Option<&platform::FocusTarget>,
+    stop: control::StopSignal,
     gui_control_tx: &broadcast::Sender<GuiControl>,
 ) -> Result<(), command_mode::CommandFailure> {
+    let cancelled = command_mode::CommandFailure::Cancelled { typed_chars: 0, total_chars: 0 };
+    if stop.is_requested() {
+        return Err(cancelled);
+    }
     let Some(window) = focus_target else {
         notify_in_background(command_mode::NO_WINDOW);
         return Err(anyhow::anyhow!(command_mode::NO_WINDOW).into());
@@ -1743,7 +1749,13 @@ async fn apply_command(
     );
     let timeout = Duration::from_millis(config.command_mode.timeout_ms.max(1000));
     let started = Instant::now();
-    let rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction).await?;
+    let rewritten = tokio::select! {
+        biased;
+        () = stop.requested() => return Err(cancelled),
+        rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction) => {
+            rewritten?
+        }
+    };
     info!(
         "Command mode: rewrite of {} characters arrived in {} ms",
         rewritten.chars().count(),
@@ -1753,6 +1765,7 @@ async fn apply_command(
     command_mode::deliver(
         &rewritten,
         window,
+        &stop,
         |piece| async move { platform::type_text_with_progress(&piece, 0, |_, _| {}).await },
         |done, total| {
             let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });

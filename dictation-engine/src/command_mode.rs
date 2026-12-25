@@ -11,6 +11,7 @@ use dictation_config::{
 use tracing::warn;
 
 use crate::app_profile::AppProfile;
+use crate::control::StopSignal;
 use crate::platform::{self, FocusTarget};
 use crate::post_processing::{
     bedrock_converse, BedrockCredentials, ConverseError, SanitizationProcessor, TextProcessor,
@@ -292,7 +293,7 @@ fn accept_rewrite(reply: &str) -> Result<String> {
     Ok(text.to_string())
 }
 
-pub(crate) trait CapturedWindow {
+pub trait CapturedWindow {
     fn class(&self) -> &str;
     fn refocus(&self) -> impl Future<Output = Result<()>>;
     fn is_active(&self) -> impl Future<Output = bool>;
@@ -313,8 +314,9 @@ impl CapturedWindow for FocusTarget {
 }
 
 #[derive(Debug)]
-pub(crate) enum CommandFailure {
+pub enum CommandFailure {
     SelectionUnchanged(anyhow::Error),
+    Cancelled { typed_chars: usize, total_chars: usize },
     PartlyTyped { typed_chars: usize, total_chars: usize, cause: anyhow::Error },
 }
 
@@ -330,6 +332,14 @@ impl fmt::Display for CommandFailure {
             Self::SelectionUnchanged(cause) => {
                 write!(f, "Command mode left the selection unchanged because {cause:#}")
             }
+            Self::Cancelled { typed_chars: 0, .. } => {
+                f.write_str("Command mode was cancelled and left the selection unchanged")
+            }
+            Self::Cancelled { typed_chars, total_chars } => write!(
+                f,
+                "Command mode was cancelled while typing, after {typed_chars} of {total_chars} \
+                 characters, so the selection may be partly replaced"
+            ),
             Self::PartlyTyped { typed_chars, total_chars, cause } => write!(
                 f,
                 "Command mode stopped while typing, after {typed_chars} of {total_chars} \
@@ -355,9 +365,10 @@ fn typing_pieces(text: &str) -> Vec<&str> {
     pieces
 }
 
-pub(crate) async fn deliver<W, T, TypeFut>(
+pub async fn deliver<W, T, TypeFut>(
     rewritten: &str,
     window: &W,
+    stop: &StopSignal,
     mut type_text: T,
     on_progress: impl Fn(usize, usize),
 ) -> Result<(), CommandFailure>
@@ -391,7 +402,11 @@ where
     let mut typed_chars = 0;
     on_progress(typed_chars, total_chars);
     for piece in typing_pieces(&text) {
-        let typed = if typed_chars > 0 && !window.is_active().await {
+        let window_lost = typed_chars > 0 && !window.is_active().await;
+        if stop.is_requested() {
+            return Err(CommandFailure::Cancelled { typed_chars, total_chars });
+        }
+        let typed = if window_lost {
             Err(anyhow!("another window became active"))
         } else {
             type_text(piece.to_string()).await
@@ -750,6 +765,10 @@ mod tests {
         }
     }
 
+    fn never_stopped() -> StopSignal {
+        StopSignal::new().1
+    }
+
     async fn typed_into(
         window: &FakeWindow,
         text: &str,
@@ -758,6 +777,7 @@ mod tests {
         let result = deliver(
             text,
             window,
+            &never_stopped(),
             |piece| {
                 typed.get_or_insert_with(String::new).push_str(&piece);
                 async { Ok(()) }
@@ -789,6 +809,7 @@ mod tests {
         deliver(
             &reply,
             &window,
+            &never_stopped(),
             |piece| {
                 typed.borrow_mut().push_str(&piece);
                 async { Ok(()) }
@@ -813,6 +834,7 @@ mod tests {
         let failure = deliver(
             reply,
             &window,
+            &never_stopped(),
             |piece| {
                 typed.push_str(&piece);
                 if typed.ends_with(last_piece) {
@@ -846,6 +868,7 @@ mod tests {
         let result = deliver(
             &"word ".repeat(200),
             &window,
+            &never_stopped(),
             |piece| {
                 assert!(piece.chars().count() <= 32);
                 calls += 1;
@@ -860,10 +883,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_ends_the_typing_after_the_current_piece() {
+        for (stop_before_typing, expected) in [(true, ""), (false, "first")] {
+            let (request, stop) = StopSignal::new();
+            request.send_replace(stop_before_typing);
+            let mut typed = String::new();
+            let failure = deliver(
+                "first\nsecond",
+                &focused("mousepad"),
+                &stop,
+                |piece| {
+                    typed.push_str(&piece);
+                    request.send_replace(true);
+                    async { Ok(()) }
+                },
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(typed, expected);
+            assert!(matches!(failure, CommandFailure::Cancelled { .. }), "{failure:?}");
+            assert!(failure.to_string().contains("was cancelled"), "{failure}");
+            assert_eq!(failure.to_string().contains("partly replaced"), !stop_before_typing);
+        }
+    }
+
+    #[tokio::test]
     async fn a_typing_error_is_reported_as_partly_typed() {
         let failure = deliver(
             "some text",
             &focused("foot"),
+            &never_stopped(),
             |_| async { bail!("wtype was killed") },
             |_, _| {},
         )

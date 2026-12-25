@@ -109,6 +109,26 @@ impl<T> PartialEq for Reply<T> {
 
 impl<T> Eq for Reply<T> {}
 
+#[derive(Debug, Clone)]
+pub struct StopSignal(watch::Receiver<bool>);
+
+impl StopSignal {
+    pub fn new() -> (watch::Sender<bool>, Self) {
+        let (request, requested) = watch::channel(false);
+        (request, Self(requested))
+    }
+
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn requested(&self) {
+        if self.0.clone().wait_for(|requested| *requested).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 pub struct CommandQueue {
     incoming: mpsc::Receiver<DaemonCommand>,
     deferred: VecDeque<DaemonCommand>,
@@ -126,19 +146,26 @@ impl CommandQueue {
         }
     }
 
-    pub async fn run_until_stopped<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+    pub async fn run_with_stop<Work: Future>(
+        &mut self,
+        start: impl FnOnce(StopSignal) -> Work,
+    ) -> Work::Output {
+        let (stop, stop_signal) = StopSignal::new();
+        let work = start(stop_signal);
         tokio::pin!(work);
         loop {
             let command = tokio::select! {
                 biased;
                 Some(command) = self.incoming.recv() => command,
-                done = &mut work => return Some(done),
+                done = &mut work => return done,
             };
             match command {
-                DaemonCommand::StopRecording => return None,
+                DaemonCommand::StopRecording => {
+                    stop.send_replace(true);
+                }
                 DaemonCommand::Shutdown | DaemonCommand::Restart => {
                     self.deferred.push_back(command);
-                    return None;
+                    stop.send_replace(true);
                 }
                 DaemonCommand::StartCommand { .. } | DaemonCommand::ConfirmCommand(_) => {
                     warn!("Refusing a command mode request while a rewrite is running");
@@ -721,25 +748,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_ends_running_work_and_a_queued_stop_keeps_it_from_starting() {
+    async fn a_stop_reaches_running_work_and_the_work_is_awaited() {
         let (tx, mut commands) = queue();
         let (started, has_started) = oneshot::channel();
-        let (result, ()) = tokio::join!(
-            commands.run_until_stopped(async {
+        let mut finished = false;
+        let has_finished = &mut finished;
+        tokio::join!(
+            commands.run_with_stop(|stop| async move {
                 started.send(()).unwrap();
-                std::future::pending::<()>().await
+                stop.requested().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                *has_finished = true;
             }),
             async {
                 has_started.await.unwrap();
                 tx.send(DaemonCommand::StopRecording).await.unwrap();
             }
         );
-        assert_eq!(result, None);
+        assert!(finished);
+        drop(tx);
+        assert_eq!(commands.recv().await, None);
+    }
 
+    #[tokio::test]
+    async fn work_sees_a_stop_that_was_queued_before_it_started() {
+        let (tx, mut commands) = queue();
         tx.send(DaemonCommand::StopRecording).await.unwrap();
-        let mut ran = false;
-        assert_eq!(commands.run_until_stopped(async { ran = true }).await, None);
-        assert!(!ran);
+        assert!(commands.run_with_stop(|stop| async move { stop.is_requested() }).await);
     }
 
     #[tokio::test]
@@ -753,7 +788,7 @@ pub(crate) mod tests {
         for command in later.clone() {
             tx.send(command).await.unwrap();
         }
-        assert_eq!(commands.run_until_stopped(async { "typed" }).await, Some("typed"));
+        assert_eq!(commands.run_with_stop(|_| async { "typed" }).await, "typed");
         tx.send(DaemonCommand::Confirm).await.unwrap();
         for command in later {
             assert_eq!(commands.recv().await, Some(command));
@@ -766,8 +801,7 @@ pub(crate) mod tests {
         for command in [DaemonCommand::Shutdown, DaemonCommand::Restart] {
             let (tx, mut commands) = queue();
             tx.send(command.clone()).await.unwrap();
-            let work = std::future::pending::<()>();
-            assert_eq!(commands.run_until_stopped(work).await, None);
+            commands.run_with_stop(|stop| async move { stop.requested().await }).await;
             assert_eq!(commands.recv().await, Some(command));
         }
     }
@@ -777,7 +811,14 @@ pub(crate) mod tests {
         let (tx, mut commands) = queue();
         drop(tx);
         let work = tokio::time::sleep(std::time::Duration::from_millis(5));
-        assert_eq!(commands.run_until_stopped(work).await, Some(()));
+        assert!(
+            !commands
+                .run_with_stop(|stop| async move {
+                    work.await;
+                    stop.is_requested()
+                })
+                .await
+        );
     }
 
     #[tokio::test]
@@ -786,8 +827,7 @@ pub(crate) mod tests {
         let (reply, answer) = CommandReply::new();
         let start = DaemonCommand::StartCommand { selection: "text".into(), reply };
         tx.send(start).await.unwrap();
-        let refused = commands.run_until_stopped(async { answer.await.is_err() }).await;
-        assert_eq!(refused, Some(true));
+        assert!(commands.run_with_stop(|_| async { answer.await.is_err() }).await);
         drop(tx);
         assert_eq!(commands.recv().await, None);
     }
