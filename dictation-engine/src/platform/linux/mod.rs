@@ -95,6 +95,22 @@ pub fn copy_to_clipboard(text: &str) -> Result<bool> {
     Ok(true)
 }
 
+pub async fn read_primary_selection() -> Result<String> {
+    let read = tokio::process::Command::new("wl-paste")
+        .args(["--primary", "--no-newline", "--type", "text"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .context("wl-paste did not answer within 2 seconds")?
+        .context("Failed to run wl-paste")?;
+    if !output.status.success() {
+        anyhow::bail!("wl-paste: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    String::from_utf8(output.stdout).context("the selected text is not UTF-8")
+}
+
 pub fn audio_hotplug_dir() -> Option<&'static Path> {
     Some(Path::new("/dev/snd"))
 }
