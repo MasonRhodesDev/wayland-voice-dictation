@@ -34,7 +34,7 @@ mod window_detect;
 pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
-use control::{ControlContext, DaemonCommand, DaemonState};
+use control::{CommandQueue, ControlContext, DaemonCommand, DaemonState};
 use dictation_config::Config;
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
@@ -795,7 +795,8 @@ async fn daemon() -> Result<()> {
     let mut engine_stopped_at: Option<Instant> = None;
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
-    let (command_tx, mut command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let (command_tx, command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let mut commands = CommandQueue::new(command_rx);
 
     let _control_server = platform::serve_control(ControlContext {
         commands: command_tx.clone(),
@@ -881,13 +882,15 @@ async fn daemon() -> Result<()> {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        start
-                        @ (DaemonCommand::StartRecording | DaemonCommand::StartCommand(_)) => {
-                            let command_selection = match start {
-                                DaemonCommand::StartCommand(selection) => Some(selection),
-                                _ => None,
+                        start @ (DaemonCommand::StartRecording
+                        | DaemonCommand::StartCommand { .. }) => {
+                            let (command_selection, start_reply) = match start {
+                                DaemonCommand::StartCommand { selection, reply } => {
+                                    (Some(selection), Some(reply))
+                                }
+                                _ => (None, None),
                             };
                             info!(
                                 "Received {} command",
@@ -911,6 +914,9 @@ async fn daemon() -> Result<()> {
 
                             if let Err(e) = device_manager.start() {
                                 error!("Cannot start recording, audio capture failed: {:#}", e);
+                                if let Some(reply) = start_reply {
+                                    reply.send(Err(format!("audio capture failed: {e:#}")));
+                                }
                                 continue;
                             }
                             info!("Audio capture started (pre-loaded streams)");
@@ -944,6 +950,11 @@ async fn daemon() -> Result<()> {
                                         );
                                         let _ = device_manager.stop();
                                         let _ = gui_control_tx.send(GuiControl::SetHidden);
+                                        if let Some(reply) = start_reply {
+                                            reply.send(Err(format!(
+                                                "engine {model_spec} failed to load: {e:#}"
+                                            )));
+                                        }
                                         continue;
                                     }
                                 }
@@ -1148,6 +1159,9 @@ async fn daemon() -> Result<()> {
 
                             daemon_state = DaemonState::Recording;
                             let _ = state_tx.send(daemon_state);
+                            if let Some(reply) = start_reply {
+                                reply.send(Ok(()));
+                            }
                             info!("Entered Recording state");
                         }
                         DaemonCommand::SwitchDevice(name) => {
@@ -1255,12 +1269,17 @@ async fn daemon() -> Result<()> {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        DaemonCommand::Confirm => {
+                        confirm @ (DaemonCommand::Confirm | DaemonCommand::ConfirmCommand(_)) => {
                             info!("Received Confirm command");
-                            daemon_state = DaemonState::Processing;
-                            let _ = state_tx.send(daemon_state);
+                            let is_command_session = session
+                                .as_ref()
+                                .is_some_and(|session| session.command_selection.is_some());
+                            if confirm.confirms_recording(is_command_session) {
+                                daemon_state = DaemonState::Processing;
+                                let _ = state_tx.send(daemon_state);
+                            }
                         }
                         DaemonCommand::StopRecording => {
                             info!("Received StopRecording (cancel)");
@@ -1381,16 +1400,21 @@ async fn daemon() -> Result<()> {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let instruction = recv_final_transcript(&mut final_rx).await;
-                    if let Err(e) = apply_command(
-                        &config,
-                        selection,
-                        instruction,
-                        focus_target.as_ref(),
-                        &gui_control_tx,
-                    )
-                    .await
-                    {
-                        error!("{}", e);
+                    let applied = commands
+                        .run_until_stopped(apply_command(
+                            &config,
+                            selection,
+                            instruction,
+                            focus_target.as_ref(),
+                            &gui_control_tx,
+                        ))
+                        .await;
+                    match applied {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => error!("{}", e),
+                        None => warn!(
+                            "Command mode was cancelled. If typing had begun, the selection may be partly replaced"
+                        ),
                     }
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
