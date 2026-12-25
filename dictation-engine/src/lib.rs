@@ -915,6 +915,12 @@ async fn daemon() -> Result<()> {
                             }
                             info!("Audio capture started (pre-loaded streams)");
                             let _ = gui_control_tx.send(GuiControl::SetListening);
+                            if let Some(selection) = &command_selection {
+                                let _ = gui_control_tx.send(GuiControl::UpdateTranscription {
+                                    text: command_mode::selection_preview(selection),
+                                    is_final: false,
+                                });
+                            }
 
                             focus_target = platform::FocusTarget::capture().await;
                             if let Some(ref target) = focus_target {
@@ -960,6 +966,7 @@ async fn daemon() -> Result<()> {
                             engine.reset();
                             let session_engine = Arc::clone(engine);
 
+                            let shows_transcript = command_selection.is_none();
                             session = Some(RecordingSession {
                                 command_selection,
                                 start_time: Instant::now(),
@@ -1105,10 +1112,12 @@ async fn daemon() -> Result<()> {
                                                     let text_settled = last_text_change.elapsed().as_millis() >= TEXT_SETTLED_THRESHOLD_MS as u128;
                                                     let is_speaking = !text_processed.is_empty() && !text_settled;
 
-                                                    let _ = gui_control_tx_preview.send(GuiControl::UpdateTranscription {
-                                                        text: text_processed,
-                                                        is_final: false,
-                                                    });
+                                                    if shows_transcript {
+                                                        let _ = gui_control_tx_preview.send(GuiControl::UpdateTranscription {
+                                                            text: text_processed,
+                                                            is_final: false,
+                                                        });
+                                                    }
                                                     let _ = gui_control_tx_preview.send(GuiControl::UpdateVadState {
                                                         is_speaking,
                                                         text_settled,
