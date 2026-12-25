@@ -29,7 +29,7 @@ pub async fn type_text_with_progress(
     word_delay_ms: u64,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<()> {
-    debug!("Typing text: {}", text);
+    debug!("Typing {} characters", text.chars().count());
 
     let words: Vec<&str> = text.split_whitespace().collect();
     let total = words.len();

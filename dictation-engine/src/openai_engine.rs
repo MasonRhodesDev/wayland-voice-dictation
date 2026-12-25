@@ -124,7 +124,7 @@ impl StreamingEngine for OpenAiEngine {
             let event =
                 match transcribe(&client, &api_key, &model, &audio, sample_rate, &options).await {
                     Ok(text) => {
-                        debug!("OpenAI transcription: '{}'", text);
+                        debug!("OpenAI transcription: {} chars", text.chars().count());
                         TranscriptEvent::Final(text)
                     }
                     Err(e) => {

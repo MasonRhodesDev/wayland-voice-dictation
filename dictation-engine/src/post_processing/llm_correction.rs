@@ -1,3 +1,6 @@
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,12 +31,12 @@ const MAX_GLOSSARY_TERMS: usize = 150;
 pub struct LlmCorrectionProcessor {
     config: LlmCorrectionConfig,
     user_dict: Option<Arc<UserDictionary>>,
-    creds: Arc<Mutex<Option<Credentials>>>,
+    creds: CredentialCache,
 }
 
 impl LlmCorrectionProcessor {
     pub fn new(config: LlmCorrectionConfig, user_dict: Option<Arc<UserDictionary>>) -> Self {
-        Self { config, user_dict, creds: Arc::new(Mutex::new(None)) }
+        Self { config, user_dict, creds: CredentialCache::default() }
     }
 
     fn glossary(&self) -> Vec<String> {
@@ -58,7 +61,7 @@ impl TextProcessor for LlmCorrectionProcessor {
 
         let (tx, rx) = mpsc::channel();
         let config = self.config.clone();
-        let creds = Arc::clone(&self.creds);
+        let creds = self.creds.clone();
         let input = text.to_string();
         let glossary = self.glossary();
         std::thread::Builder::new()
@@ -69,17 +72,7 @@ impl TextProcessor for LlmCorrectionProcessor {
             .context("spawning llm-correction thread")?;
 
         match rx.recv_timeout(timeout) {
-            Ok(Ok(corrected)) => match accept_correction(text, &corrected) {
-                Some(out) => {
-                    info!("llm_correction: {} ms", started.elapsed().as_millis());
-                    Ok(out)
-                }
-                None => {
-                    warn!("llm_correction: reply rejected as implausible; keeping original text");
-                    debug!("llm_correction rejected reply: {:?}", corrected);
-                    Ok(text.to_string())
-                }
-            },
+            Ok(Ok(corrected)) => Ok(corrected_or_original(text, &corrected, started.elapsed())),
             Ok(Err(e)) => {
                 warn!("llm_correction failed, keeping original text: {e:#}");
                 Ok(text.to_string())
@@ -91,6 +84,24 @@ impl TextProcessor for LlmCorrectionProcessor {
                 );
                 Ok(text.to_string())
             }
+        }
+    }
+}
+
+fn corrected_or_original(input: &str, reply: &str, elapsed: Duration) -> String {
+    match accept_correction(input, reply) {
+        Some(out) => {
+            info!("llm_correction: {} ms", elapsed.as_millis());
+            out
+        }
+        None => {
+            warn!("llm_correction: reply rejected as implausible; keeping original text");
+            debug!(
+                "llm_correction rejected a reply of {} chars to an input of {} chars",
+                reply.chars().count(),
+                input.chars().count()
+            );
+            input.to_string()
         }
     }
 }
@@ -109,7 +120,7 @@ fn accept_correction(input: &str, reply: &str) -> Option<String> {
 
 fn correct(
     config: &LlmCorrectionConfig,
-    creds_cache: &Mutex<Option<Credentials>>,
+    creds_cache: &CredentialCache,
     text: &str,
     glossary: &[String],
     timeout: Duration,
@@ -176,14 +187,14 @@ fn converse_body(system: &str, user: &str, max_tokens: usize) -> String {
 
 pub(crate) fn converse(
     config: &LlmCorrectionConfig,
-    creds_cache: &Mutex<Option<Credentials>>,
+    creds_cache: &CredentialCache,
     system: &str,
     user: &str,
     max_tokens: usize,
     timeout: Duration,
 ) -> Result<ConverseReply, ConverseError> {
     let started = Instant::now();
-    let creds = cached_credentials(config, creds_cache).map_err(ConverseError::Credentials)?;
+    let creds = creds_cache.get_or_load(config, started + timeout)?;
     let remaining = timeout
         .checked_sub(started.elapsed())
         .filter(|left| !left.is_zero())
@@ -231,9 +242,7 @@ pub(crate) fn converse(
     let text_body = resp.text()?;
     if !status.is_success() {
         if status.as_u16() == 403 || status.as_u16() == 401 {
-            if let Ok(mut slot) = creds_cache.lock() {
-                *slot = None;
-            }
+            creds_cache.clear();
         }
         return Err(ConverseError::Http { status, body: text_body });
     }
@@ -256,44 +265,95 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Credentials {
+#[derive(Clone)]
+struct Credentials {
     access_key_id: String,
     secret_access_key: String,
     session_token: Option<String>,
     refresh_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-fn cached_credentials(
-    config: &LlmCorrectionConfig,
-    cache: &Mutex<Option<Credentials>>,
-) -> Result<Credentials> {
-    {
-        let slot = cache.lock().map_err(|e| anyhow!("credential cache poisoned: {e}"))?;
-        if let Some(c) = slot.as_ref() {
-            if c.refresh_at.map(|t| chrono::Utc::now() < t).unwrap_or(true) {
-                return Ok(c.clone());
+#[derive(Clone, Default)]
+pub struct CredentialCache(Arc<Mutex<Option<Credentials>>>);
+
+impl CredentialCache {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Credentials>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get_or_load(
+        &self,
+        config: &LlmCorrectionConfig,
+        deadline: Instant,
+    ) -> Result<Credentials, ConverseError> {
+        let cached = self.slot().clone();
+        if let Some(credentials) = cached {
+            if credentials.refresh_at.is_none_or(|at| chrono::Utc::now() < at) {
+                return Ok(credentials);
             }
         }
+        let fresh = load_credentials(config, deadline)
+            .map_err(ConverseError::Credentials)?
+            .ok_or(ConverseError::TimedOut)?;
+        *self.slot() = Some(fresh.clone());
+        Ok(fresh)
     }
-    let fresh = load_credentials(config)?;
-    if let Ok(mut slot) = cache.lock() {
-        *slot = Some(fresh.clone());
+
+    fn clear(&self) {
+        *self.slot() = None;
     }
-    Ok(fresh)
 }
 
-fn load_credentials(config: &LlmCorrectionConfig) -> Result<Credentials> {
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+fn output_before(mut command: Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    loop {
+        if stdout.is_finished() && stderr.is_finished() {
+            if let Some(status) = child.try_wait()? {
+                let stdout = stdout.join().unwrap_or_default();
+                let stderr = stderr.join().unwrap_or_default();
+                return Ok(Some(Output { status, stdout, stderr }));
+            }
+        }
+        if Instant::now() >= deadline {
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn load_credentials(
+    config: &LlmCorrectionConfig,
+    deadline: Instant,
+) -> Result<Option<Credentials>> {
     if config.aws_profile.trim().is_empty() {
         if let (Ok(id), Ok(secret)) =
             (std::env::var("AWS_ACCESS_KEY_ID"), std::env::var("AWS_SECRET_ACCESS_KEY"))
         {
-            return Ok(Credentials {
+            return Ok(Some(Credentials {
                 access_key_id: id,
                 secret_access_key: secret,
                 session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
                 refresh_at: None,
-            });
+            }));
         }
     }
 
@@ -306,12 +366,16 @@ fn load_credentials(config: &LlmCorrectionConfig) -> Result<Credentials> {
         expiration: Option<String>,
     }
 
-    let mut cmd = std::process::Command::new("aws");
+    let mut cmd = Command::new("aws");
     cmd.args(["configure", "export-credentials", "--format", "process"]);
     if !config.aws_profile.trim().is_empty() {
         cmd.args(["--profile", config.aws_profile.trim()]);
     }
-    let out = cmd.output().context("running `aws configure export-credentials`")?;
+    let Some(out) =
+        output_before(cmd, deadline).context("running `aws configure export-credentials`")?
+    else {
+        return Ok(None);
+    };
     if !out.status.success() {
         bail!(
             "no AWS credentials (profile '{}'): {}. Run `aws sso login` to refresh.",
@@ -326,12 +390,12 @@ fn load_credentials(config: &LlmCorrectionConfig) -> Result<Credentials> {
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&chrono::Utc) - chrono::Duration::minutes(2));
-    Ok(Credentials {
+    Ok(Some(Credentials {
         access_key_id: e.access_key_id,
         secret_access_key: e.secret_access_key,
         session_token: e.session_token,
         refresh_at,
-    })
+    }))
 }
 
 fn uri_encode(s: &str) -> String {
@@ -460,6 +524,23 @@ mod tests {
             accept_correction(input, " Should we import the legacy IDs first? ").as_deref(),
             Some("Should we import the legacy IDs first?")
         );
+    }
+
+    #[test]
+    fn a_rejected_reply_is_logged_by_length_only() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let kept = tracing::subscriber::with_default(subscriber, || {
+            corrected_or_original("input", "<dictation>private", Duration::ZERO)
+        });
+        assert_eq!(kept, "input");
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("reply of 18 chars to an input of 5 chars"), "{logged}");
+        assert!(!logged.contains("private"), "{logged}");
     }
 
     #[test]

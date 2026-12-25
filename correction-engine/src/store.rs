@@ -32,7 +32,12 @@ impl CorrectionStore {
         let store_file = if config.store_path.exists() {
             let content = fs::read_to_string(&config.store_path)?;
             serde_json::from_str::<StoreFile>(&content).unwrap_or_else(|e| {
-                warn!("Failed to parse corrections file: {} — starting fresh", e);
+                warn!(
+                    "Starting fresh because the corrections file has a {:?} error at line {} column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                );
                 StoreFile::default()
             })
         } else {
@@ -100,10 +105,7 @@ impl CorrectionStore {
         let corr_lower = pair.corrected.to_lowercase();
 
         if self.is_blocked(&orig_lower, &corr_lower) {
-            debug!(
-                "Correction '{}' → '{}' is blocklisted, ignoring",
-                pair.original, pair.corrected
-            );
+            debug!("Ignoring a blocklisted correction: {}", pair.lengths());
             return Ok(false);
         }
 
@@ -116,8 +118,9 @@ impl CorrectionStore {
             self.records[idx].last_seen = now;
 
             info!(
-                "Correction count updated: '{}' → '{}' (count: {})",
-                self.records[idx].original, self.records[idx].corrected, self.records[idx].count
+                "Correction count updated: {} (count: {})",
+                self.records[idx].lengths(),
+                self.records[idx].count
             );
 
             if self.records[idx].count >= self.config.auto_promote_threshold
@@ -133,7 +136,7 @@ impl CorrectionStore {
             return Ok(false);
         }
 
-        info!("New correction recorded: '{}' → '{}'", pair.original, pair.corrected);
+        info!("New correction recorded: {}", pair.lengths());
 
         let mut record = CorrectionRecord {
             original: pair.original,
@@ -191,10 +194,7 @@ impl CorrectionStore {
                     blocked_at: now,
                 });
             }
-            info!(
-                "Removed and blocklisted correction: '{}' → '{}'",
-                record.original, record.corrected
-            );
+            info!("Removed and blocklisted correction: {}", record.lengths());
         }
 
         if !removed.is_empty() {
@@ -237,7 +237,7 @@ fn promote_to_substitution_file(
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.to_lowercase().starts_with(&needle.to_lowercase()) {
-                debug!("Substitution already exists: {} -> {}", record.original, record.corrected);
+                debug!("Substitution already exists: {}", record.lengths());
                 return Ok(());
             }
         }
@@ -250,8 +250,9 @@ fn promote_to_substitution_file(
     writeln!(file, "{} -> {}", record.original, record.corrected)?;
 
     info!(
-        "Auto-promoted correction to substitutions: '{}' → '{}' (after {} observations)",
-        record.original, record.corrected, record.count
+        "Auto-promoted correction to substitutions: {} (after {} observations)",
+        record.lengths(),
+        record.count
     );
 
     Ok(())

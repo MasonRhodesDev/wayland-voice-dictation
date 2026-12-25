@@ -560,10 +560,7 @@ impl WeztermMonitor {
         let mut store = store.lock().await;
         for pair in &last_pairs {
             match store.record_correction(pair.clone()) {
-                Ok(true) => info!(
-                    "Correction auto-promoted to substitution: '{}' → '{}'",
-                    pair.original, pair.corrected
-                ),
+                Ok(true) => info!("Correction auto-promoted to substitution: {}", pair.lengths()),
                 Ok(false) => {}
                 Err(e) => warn!("Failed to record correction: {}", e),
             }
