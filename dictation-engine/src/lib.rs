@@ -34,7 +34,7 @@ mod window_detect;
 pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
-use control::{ControlContext, DaemonCommand, DaemonState};
+use control::{CommandQueue, ControlContext, DaemonCommand, DaemonState};
 use dictation_config::Config;
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
@@ -795,7 +795,8 @@ async fn daemon() -> Result<()> {
     let mut engine_stopped_at: Option<Instant> = None;
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
-    let (command_tx, mut command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let (command_tx, command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let mut commands = CommandQueue::new(command_rx);
 
     let _control_server = platform::serve_control(ControlContext {
         commands: command_tx.clone(),
@@ -881,13 +882,15 @@ async fn daemon() -> Result<()> {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        start
-                        @ (DaemonCommand::StartRecording | DaemonCommand::StartCommand(_)) => {
-                            let command_selection = match start {
-                                DaemonCommand::StartCommand(selection) => Some(selection),
-                                _ => None,
+                        start @ (DaemonCommand::StartRecording
+                        | DaemonCommand::StartCommand { .. }) => {
+                            let (command_selection, start_reply) = match start {
+                                DaemonCommand::StartCommand { selection, reply } => {
+                                    (Some(selection), Some(reply))
+                                }
+                                _ => (None, None),
                             };
                             info!(
                                 "Received {} command",
@@ -911,6 +914,9 @@ async fn daemon() -> Result<()> {
 
                             if let Err(e) = device_manager.start() {
                                 error!("Cannot start recording, audio capture failed: {:#}", e);
+                                if let Some(reply) = start_reply {
+                                    reply.send(Err(format!("audio capture failed: {e:#}")));
+                                }
                                 continue;
                             }
                             info!("Audio capture started (pre-loaded streams)");
@@ -944,6 +950,11 @@ async fn daemon() -> Result<()> {
                                         );
                                         let _ = device_manager.stop();
                                         let _ = gui_control_tx.send(GuiControl::SetHidden);
+                                        if let Some(reply) = start_reply {
+                                            reply.send(Err(format!(
+                                                "engine {model_spec} failed to load: {e:#}"
+                                            )));
+                                        }
                                         continue;
                                     }
                                 }
@@ -1148,6 +1159,9 @@ async fn daemon() -> Result<()> {
 
                             daemon_state = DaemonState::Recording;
                             let _ = state_tx.send(daemon_state);
+                            if let Some(reply) = start_reply {
+                                reply.send(Ok(()));
+                            }
                             info!("Entered Recording state");
                         }
                         DaemonCommand::SwitchDevice(name) => {
@@ -1255,12 +1269,17 @@ async fn daemon() -> Result<()> {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        DaemonCommand::Confirm => {
+                        confirm @ (DaemonCommand::Confirm | DaemonCommand::ConfirmCommand(_)) => {
                             info!("Received Confirm command");
-                            daemon_state = DaemonState::Processing;
-                            let _ = state_tx.send(daemon_state);
+                            let is_command_session = session
+                                .as_ref()
+                                .is_some_and(|session| session.command_selection.is_some());
+                            if confirm.confirms_recording(is_command_session) {
+                                daemon_state = DaemonState::Processing;
+                                let _ = state_tx.send(daemon_state);
+                            }
                         }
                         DaemonCommand::StopRecording => {
                             info!("Received StopRecording (cancel)");
@@ -1381,16 +1400,22 @@ async fn daemon() -> Result<()> {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let instruction = recv_final_transcript(&mut final_rx).await;
-                    if let Err(e) = apply_command(
-                        &config,
-                        selection,
-                        instruction,
-                        focus_target.as_ref(),
-                        &gui_control_tx,
-                    )
-                    .await
-                    {
-                        error!("{}", e);
+                    let applied = commands
+                        .run_with_stop(|stop| {
+                            apply_command(
+                                &config,
+                                selection,
+                                instruction,
+                                focus_target.as_ref(),
+                                stop,
+                                &gui_control_tx,
+                            )
+                        })
+                        .await;
+                    match applied {
+                        Ok(()) => {}
+                        Err(e @ command_mode::CommandFailure::Cancelled { .. }) => warn!("{}", e),
+                        Err(e) => error!("{}", e),
                     }
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
@@ -1700,8 +1725,13 @@ async fn apply_command(
     selection: String,
     instruction: String,
     focus_target: Option<&platform::FocusTarget>,
+    stop: control::StopSignal,
     gui_control_tx: &broadcast::Sender<GuiControl>,
 ) -> Result<(), command_mode::CommandFailure> {
+    let cancelled = command_mode::CommandFailure::Cancelled { typed_chars: 0, total_chars: 0 };
+    if stop.is_requested() {
+        return Err(cancelled);
+    }
     let Some(window) = focus_target else {
         notify_in_background(command_mode::NO_WINDOW);
         return Err(anyhow::anyhow!(command_mode::NO_WINDOW).into());
@@ -1719,7 +1749,13 @@ async fn apply_command(
     );
     let timeout = Duration::from_millis(config.command_mode.timeout_ms.max(1000));
     let started = Instant::now();
-    let rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction).await?;
+    let rewritten = tokio::select! {
+        biased;
+        () = stop.requested() => return Err(cancelled),
+        rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction) => {
+            rewritten?
+        }
+    };
     info!(
         "Command mode: rewrite of {} characters arrived in {} ms",
         rewritten.chars().count(),
@@ -1729,6 +1765,7 @@ async fn apply_command(
     command_mode::deliver(
         &rewritten,
         window,
+        &stop,
         |piece| async move { platform::type_text_with_progress(&piece, 0, |_, _| {}).await },
         |done, total| {
             let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });
