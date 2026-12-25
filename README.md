@@ -46,7 +46,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
-- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window, and the daemon sends it without showing it first. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint goes through that proxy, even for `localhost`, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
+- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint goes through that proxy, even for `localhost`, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
 - **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
 
 ## Requirements
@@ -423,11 +423,11 @@ bind = SUPER SHIFT, C, exec, voice-dictation command
 
 To rewrite text:
 
-1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text. It can still hold old text or text from another window, and the daemon sends whatever it holds without showing it to you.
-2. Press the key and say what to change, for example "make this more formal".
-3. Press the key again. The daemon transcribes the instruction, sends it with the selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
+1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text. It can still hold old text or text from another window, so check the preview in the next step.
+2. Press the key and say what to change, for example "make this more formal". While you speak, the overlay shows `Rewrite: ` and the first 30 characters of the selected text instead of the live transcript. If that is not the text you meant, cancel with `voice-dictation stop`, and nothing is sent.
+3. Press the key again to confirm. The daemon transcribes the instruction, sends it with the whole selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
 
-`voice-dictation stop` cancels while you are still speaking.
+`voice-dictation stop` cancels only until you confirm. Command mode refuses to start while the overlay is not running, because then it could not show you the text.
 
 Command mode types only into the window you started in, and `hyprctl` is how it identifies that window. On other compositors, or when Hyprland reports no active window, it refuses to run. It then sends and types nothing, and shows a desktop notification with the reason.
 
