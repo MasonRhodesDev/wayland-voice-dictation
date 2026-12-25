@@ -8,6 +8,7 @@ Voice dictation for Linux Wayland desktops and macOS. Press a key to start recor
 - **NVIDIA Parakeet TDT 0.6b v3** through ONNX Runtime, with a live preview while you speak. Parakeet CTC models are also supported.
 - **Opt-in OpenAI engines.** `openai:<model>` sends audio to OpenAI with your `OPENAI_API_KEY`. The realtime model streams a live preview.
 - **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and an optional LLM correction pass.
+- **Command mode.** Select text, speak an instruction such as "make this more formal", and an LLM of your choice rewrites the selection. It is off by default and works only on Hyprland (see [Command mode](#command-mode)).
 - **Per-app behaviour.** Text typed into terminals is escaped so the shell does not expand it, and the original window is refocused before typing.
 - **Correction learning.** After typing, the daemon watches for edits you make to the text. A fix you repeat becomes a word substitution.
 - **Overlay and tray.** A transparent overlay shows the recording state and the live text. A tray or menu bar icon offers device selection and daemon controls.
@@ -45,6 +46,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
+- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint goes through that proxy, even for `localhost`, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
 - **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
 
 ## Requirements
@@ -60,8 +62,8 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
-- `wl-clipboard`: the final text is also copied with `wl-copy`, so it survives an interrupted typing run
-- Hyprland (`hyprctl`) for window refocus and terminal detection
+- `wl-clipboard`: the final text is also copied with `wl-copy`, so it survives an interrupted typing run. [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
+- Hyprland (`hyprctl`) for window refocus and terminal detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
 - `wezterm` for correction learning inside wezterm
 
@@ -115,7 +117,7 @@ Install it into your profile, or add the flake as an input and use `packages.<sy
 nix profile add github:MasonRhodesDev/wayland-voice-dictation
 ```
 
-The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary, and the standalone model download script under `share/voice-dictation/` in the package output. The wrapper puts only `wtype` and `which` on `PATH`, so the [optional tools](#linux) you want, such as `hyprctl`, `playerctl`, `pactl` and `wl-copy`, must be on the daemon's own `PATH`. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
+The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary, and the standalone model download script under `share/voice-dictation/` in the package output. The wrapper puts only `wtype` and `which` on `PATH`, so the [optional tools](#linux) you want, such as `hyprctl`, `playerctl`, `pactl`, `wl-copy` and `wl-paste`, must be on the daemon's own `PATH`. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
 
 ### From source on Linux
 
@@ -236,6 +238,7 @@ Press `Super+V` to start recording and again to type the transcription. `Super+S
 | `start` | Start recording |
 | `confirm` | Stop recording, transcribe and type the text |
 | `stop` | Cancel the recording without typing anything |
+| `command` | Hyprland only: rewrite the selected text from a spoken instruction. Run it once to record the instruction and again to apply it (see [Command mode](#command-mode)). |
 | `status` | Show whether the daemon is running, its state, and the health of the overlay, engine and audio |
 | `retry` | Type the last dictation again into the focused window, run from a keybind (`--retranscribe`, `--model`, `--back N`) |
 | `config` | Open the configuration editor in the terminal |
@@ -304,7 +307,7 @@ enable_accessibility_bridge = true
 correction_backend_wezterm = true
 ```
 
-The other sections are `[pipeline]`, `[openai]`, `[llm_correction]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
+The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[command_mode]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
 
 ### Models
 
@@ -395,6 +398,47 @@ timeout_ms = 3000
 
 An empty `model` turns the stage off. On a timeout, an expired credential, or a reply that is not an edit of the input, the stage keeps the original text and logs a warning.
 
+### Command mode
+
+Command mode rewrites text you have selected. It works only on Hyprland and stays off until you set a backend:
+
+```toml
+[command_mode]
+backend = "openai_compatible"           # "off" (default), "openai_compatible" or "bedrock"
+endpoint = "http://localhost:11434/v1/chat/completions"  # full chat completions URL
+model = "my-model"                      # model name sent to the endpoint
+api_key_env = ""                        # name of the variable that holds a bearer token; empty sends none
+timeout_ms = 20000                      # give up on the rewrite after this long; a value below 1000 counts as 1000
+max_selection_chars = 4000              # refuse a longer selection
+```
+
+- `openai_compatible` posts to any OpenAI-compatible chat completions server, such as Ollama or the llama.cpp server. It needs `endpoint` and `model`. If you set `api_key_env`, put that variable in the daemon's environment the same way as `OPENAI_API_KEY` (see [Models](#models)).
+- `bedrock` uses `model`, `region` and `aws_profile` from [`[llm_correction]`](#llm-correction) and ignores `endpoint`, `model` and `api_key_env` here. You do not need to add the `llm_correction` stage to a pipeline.
+
+Bind `voice-dictation command` to a key, for example in `~/.config/hypr/hyprland.conf`:
+
+```
+bind = SUPER SHIFT, C, exec, voice-dictation command
+```
+
+To rewrite text:
+
+1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text. It can still hold old text or text from another window, so check the preview in the next step.
+2. Press the key and say what to change, for example "make this more formal". While you speak, the overlay shows `Rewrite: ` and the first 30 characters of the selected text instead of the live transcript. If that is not the text you meant, cancel with `voice-dictation stop`, and nothing is sent.
+3. Press the key again to confirm. The daemon transcribes the instruction, sends it with the whole selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
+
+`voice-dictation stop` cancels only until you confirm. Command mode refuses to start while the overlay is not running, because then it could not show you the text.
+
+Command mode types only into the window you started in, and `hyprctl` is how it identifies that window. On other compositors, or when Hyprland reports no active window, it refuses to run. It then sends and types nothing, and shows a desktop notification with the reason.
+
+Before typing, the daemon checks that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It types the reply in pieces of at most 32 characters and checks the window again before each piece. If you switch windows while it types, it stops and does not switch back. A piece that is already being typed can still land in the new window. The selection may then be partly replaced, and the daemon logs how many characters it had typed. The check only compares windows, so do not switch to another tab, pane or field in the same window until the reply is finished.
+
+The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks.
+
+In the terminals listed under [Per-app behaviour](#per-app-behaviour), it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply.
+
+If the backend fails, times out or cuts the reply short, nothing is typed and the daemon logs the reason.
+
 ### Overlay colors
 
 The overlay follows the desktop color scheme and accent color. On Linux it reads `color-scheme` and `accent-color` from the freedesktop settings portal (`org.freedesktop.appearance`) and updates when either changes. On macOS it reads the system appearance and accent color when the overlay appears. When the desktop reports no preference, the overlay keeps its dark surface and white marks. Some desktops report no preference for their light style instead of light. GNOME, for example, writes `default` for its standard style. Under `auto` those desktops keep the dark overlay, so set `color_scheme = "light"` to force the light surface.
@@ -419,7 +463,7 @@ When recording starts, the daemon notes the focused window: through `hyprctl act
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
-On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile.
+On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) refuses to run there.
 
 ### Correction learning
 
@@ -444,7 +488,7 @@ voice-dictation diagnose
 
 `status` shows whether the daemon is running, its state, and the health of the overlay, engine and audio. When the model is missing or its API key is not set, the engine line gives the reason. When dictation cannot start for any reason, including a missing macOS permission, `start` and `toggle` print the reason as an error. `diagnose` lists audio devices and model files, and warns when the client and the daemon run different binaries or when more than one `voice-dictation` is on `PATH`.
 
-**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more.
+**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they also include partial transcripts, the spoken instructions of command mode, and all typed text, including command mode replies. `debug` also saves the audio and transcript of each plain dictation to `/tmp/voice-dictation-debug`, but not those of command mode.
 
 ```bash
 # Linux
