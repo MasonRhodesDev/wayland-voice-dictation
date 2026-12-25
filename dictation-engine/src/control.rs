@@ -1026,7 +1026,7 @@ pub(crate) mod tests {
         }
         assert_eq!(commands.begin_session(&state, None, async { Ok(()) }).await, Some(()));
         for confirm in confirms {
-            assert_eq!(commands.recv().await, Some(confirm));
+            assert_eq!(within_seconds(commands.recv()).await, Some(confirm));
         }
     }
 

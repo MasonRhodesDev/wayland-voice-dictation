@@ -10,8 +10,18 @@ use dictation_engine::post_processing::CredentialCache;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-async fn until_exists(path: &Path) {
-    while !path.exists() {
+async fn written_pid(path: &Path) -> libc::pid_t {
+    loop {
+        let written = std::fs::read_to_string(path).unwrap_or_default();
+        if let Ok(pid) = written.trim().parse() {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn until_ended(pid: libc::pid_t) {
+    while unsafe { libc::kill(pid, 0) } == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -23,7 +33,7 @@ async fn a_rewrite_abandoned_while_aws_loads_credentials_sends_no_request() {
     let release = dir.path().join("release");
     let aws = dir.path().join("aws");
     let script = format!(
-        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n\
+        "#!/bin/sh\necho $$ > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n\
          echo '{{\"AccessKeyId\":\"id\",\"SecretAccessKey\":\"test\"}}'\n",
         started.display(),
         release.display()
@@ -53,10 +63,12 @@ async fn a_rewrite_abandoned_while_aws_loads_credentials_sends_no_request() {
         rewrite_within(Duration::from_secs(10), backend, credentials, "text".into(), "do".into())
     };
 
-    tokio::select! {
+    let aws_pid = tokio::select! {
         _ = rewrite() => panic!("the rewrite ended before the credentials were released"),
-        found = timeout(Duration::from_secs(5), until_exists(&started)) => found.unwrap(),
-    }
+        pid = timeout(Duration::from_secs(5), written_pid(&started)) => pid.unwrap(),
+    };
+    let killed = timeout(Duration::from_secs(5), until_ended(aws_pid)).await;
+    assert!(killed.is_ok(), "aws outlived the abandoned rewrite");
     std::fs::write(&release, "").unwrap();
     assert!(
         timeout(Duration::from_secs(1), proxy.accept()).await.is_err(),
