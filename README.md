@@ -408,8 +408,8 @@ backend = "openai_compatible"           # "off" (default), "openai_compatible" o
 endpoint = "http://localhost:11434/v1/chat/completions"  # full chat completions URL
 model = "my-model"                      # model name sent to the endpoint
 api_key_env = ""                        # name of the variable that holds a bearer token; empty sends none
-timeout_ms = 20000                      # give up on the rewrite after this long; 1000 to 120000
-max_selection_chars = 4000              # refuse a longer selection; 100 to 100000
+timeout_ms = 20000                      # give up on the rewrite after this long; a value below 1000 counts as 1000
+max_selection_chars = 4000              # refuse a longer selection
 ```
 
 - `openai_compatible` posts to any OpenAI-compatible chat completions server, such as Ollama or the llama.cpp server. It needs `endpoint` and `model`. If you set `api_key_env`, put that variable in the daemon's environment the same way as `OPENAI_API_KEY` (see [Models](#models)).
@@ -418,7 +418,7 @@ max_selection_chars = 4000              # refuse a longer selection; 100 to 1000
 Bind `voice-dictation command` to a key, for example in `~/.config/hypr/hyprland.conf`:
 
 ```
-bind = SUPER, C, exec, voice-dictation command
+bind = SUPER SHIFT, C, exec, voice-dictation command
 ```
 
 To rewrite text:
@@ -431,7 +431,7 @@ To rewrite text:
 
 Command mode types only into the window you started in, and `hyprctl` is how it identifies that window. On other compositors, or when Hyprland reports no active window, it refuses to run. It then sends and types nothing, and shows a desktop notification with the reason.
 
-Before typing, the daemon checks that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It types the reply in pieces of at most 32 characters and checks the window again before each piece. If you switch windows while it types, it stops and does not switch back. A piece that is already being typed can still land in the new window. The selection may then be partly replaced, and the daemon logs how many characters it had typed.
+Before typing, the daemon checks that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It types the reply in pieces of at most 32 characters and checks the window again before each piece. If you switch windows while it types, it stops and does not switch back. A piece that is already being typed can still land in the new window. The selection may then be partly replaced, and the daemon logs how many characters it had typed. The check only compares windows, so do not switch to another tab, pane or field in the same window until the reply is finished.
 
 The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks.
 
@@ -488,7 +488,7 @@ voice-dictation diagnose
 
 `status` shows whether the daemon is running, its state, and the health of the overlay, engine and audio. When the model is missing or its API key is not set, the engine line gives the reason. When dictation cannot start for any reason, including a missing macOS permission, `start` and `toggle` print the reason as an error. `diagnose` lists audio devices and model files, and warns when the client and the daemon run different binaries or when more than one `voice-dictation` is on `PATH`.
 
-**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they also include partial transcripts, the spoken instructions of command mode, and all typed text, including command mode replies.
+**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they also include partial transcripts, the spoken instructions of command mode, and all typed text, including command mode replies. `debug` also saves the audio and transcript of each plain dictation to `/tmp/voice-dictation-debug`, but not those of command mode.
 
 ```bash
 # Linux
