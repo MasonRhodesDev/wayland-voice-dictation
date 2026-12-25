@@ -7873,7 +7873,9 @@ dependencies = [
 name = "slint-gui"
 version = "0.2.0"
 dependencies = [
+ "dictation-config",
  "dictation-types",
+ "futures-util",
  "hypr-ipc",
  "hypr-slint-runtime",
  "layer-shika",
@@ -7887,6 +7889,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "zbus",
 ]
 
 [[package]]

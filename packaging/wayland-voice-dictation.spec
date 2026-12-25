@@ -26,6 +26,9 @@ BuildRequires:  fontconfig-devel
 BuildRequires:  freetype-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  wayland-devel
+%if %{with check}
+BuildRequires:  dejavu-sans-fonts
+%endif
 Requires:       wtype
 Requires:       pipewire
 Requires:       onnxruntime

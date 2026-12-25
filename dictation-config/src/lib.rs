@@ -11,6 +11,7 @@ pub struct Config {
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
     pub command_mode: CommandModeConfig,
+    pub appearance: AppearanceConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +165,21 @@ impl Default for CommandModeConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub color_scheme: String,
+    pub accent_color: String,
+}
+
+pub const FOLLOW_DESKTOP: &str = "auto";
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { color_scheme: FOLLOW_DESKTOP.to_string(), accent_color: FOLLOW_DESKTOP.to_string() }
+    }
+}
+
 #[derive(Debug)]
 pub enum LoadError {
     NoHome,
@@ -269,6 +285,15 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.command_mode.backend, COMMAND_BACKEND_OFF);
         assert_eq!(cfg.command_mode.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn appearance_follows_the_desktop_unless_set() {
+        assert_eq!(Config::parse("").unwrap().appearance.color_scheme, FOLLOW_DESKTOP);
+        assert_eq!(Config::parse("").unwrap().appearance.accent_color, FOLLOW_DESKTOP);
+        let cfg = Config::parse("[appearance]\ncolor_scheme = \"light\"\n").unwrap();
+        assert_eq!(cfg.appearance.color_scheme, "light");
+        assert_eq!(cfg.appearance.accent_color, FOLLOW_DESKTOP);
     }
 
     #[test]
