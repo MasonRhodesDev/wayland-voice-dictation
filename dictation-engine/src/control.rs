@@ -115,8 +115,11 @@ pub struct ControlContext {
 pub type SelectionReader =
     Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>;
 
+pub type WindowProbe = Arc<dyn Fn() -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
 pub struct CommandModeHooks {
     pub problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    pub window_problem: WindowProbe,
     pub read_selection: SelectionReader,
     pub max_selection_chars: usize,
 }
@@ -210,6 +213,9 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     if let Some(message) = start_blocker(ctx) {
         return ControlReply::Error(message);
     }
+    if let Some(problem) = (hooks.window_problem)().await {
+        return ControlReply::Error(problem);
+    }
     let selection = match (hooks.read_selection)().await {
         Ok(selection) => selection,
         Err(e) => return ControlReply::Error(format!("cannot read the selected text: {e:#}")),
@@ -268,6 +274,7 @@ pub(crate) mod tests {
     pub(crate) fn command_mode_off() -> CommandModeHooks {
         CommandModeHooks {
             problem: Arc::new(|| Some("command mode is off".into())),
+            window_problem: Arc::new(|| Box::pin(async { None })),
             read_selection: Arc::new(|| {
                 Box::pin(async { anyhow::bail!("tests never read a real selection") })
             }),
@@ -285,6 +292,7 @@ pub(crate) mod tests {
     fn command_mode_on(text: &'static str, reads: Arc<AtomicUsize>) -> CommandModeHooks {
         CommandModeHooks {
             problem: Arc::new(|| None),
+            window_problem: Arc::new(|| Box::pin(async { None })),
             read_selection: fake_selection(text, reads),
             max_selection_chars: 20,
         }
@@ -496,6 +504,20 @@ pub(crate) mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         ctx.command_mode = command_mode_on("text", Arc::clone(&reads));
         assert!(matches!(handle(ControlRequest::Command, &ctx).await, ControlReply::Error(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn command_is_refused_without_reading_the_selection_when_no_window_is_known() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode = command_mode_on("text", Arc::clone(&reads));
+        ctx.command_mode.window_problem = Arc::new(|| Box::pin(async { Some("no window".into()) }));
+        assert_eq!(
+            handle(ControlRequest::Command, &ctx).await,
+            ControlReply::Error("no window".into())
+        );
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert!(rx.try_recv().is_err());
     }

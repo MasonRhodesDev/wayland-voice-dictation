@@ -54,6 +54,32 @@ pub fn notify_ready() -> Result<()> {
     Ok(())
 }
 
+pub async fn notify_user(message: &str) -> Result<()> {
+    let no_actions: &[&str] = &[];
+    let no_hints = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+    let keep_open_ms = 10_000i32;
+    zbus::Connection::session()
+        .await?
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "Voice Dictation",
+                0u32,
+                "",
+                "Voice Dictation",
+                message,
+                no_actions,
+                no_hints,
+                keep_open_ms,
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
 pub fn notify_watchdog() -> Result<()> {
     sd_notify::notify(&[NotifyState::Watchdog])?;
     Ok(())
@@ -99,6 +125,10 @@ pub fn copy_to_clipboard(text: &str) -> Result<bool> {
         .spawn()
         .context("Failed to run wl-copy")?;
     Ok(true)
+}
+
+pub fn command_mode_problem() -> Option<String> {
+    None
 }
 
 pub async fn read_primary_selection() -> Result<String> {
