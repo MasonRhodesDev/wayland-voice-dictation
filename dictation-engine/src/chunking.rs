@@ -233,9 +233,9 @@ where
                 }
                 if !result.text.is_empty() {
                     debug!(
-                        "transcribe_chunked_ts: chunk {} -> '{}' ({} words)",
+                        "transcribe_chunked_ts: chunk {} -> {} chars ({} words)",
                         chunk_num,
-                        result.text,
+                        result.text.chars().count(),
                         result.words.len()
                     );
                     results.push(result);

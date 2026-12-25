@@ -72,17 +72,7 @@ impl TextProcessor for LlmCorrectionProcessor {
             .context("spawning llm-correction thread")?;
 
         match rx.recv_timeout(timeout) {
-            Ok(Ok(corrected)) => match accept_correction(text, &corrected) {
-                Some(out) => {
-                    info!("llm_correction: {} ms", started.elapsed().as_millis());
-                    Ok(out)
-                }
-                None => {
-                    warn!("llm_correction: reply rejected as implausible; keeping original text");
-                    debug!("llm_correction rejected reply: {:?}", corrected);
-                    Ok(text.to_string())
-                }
-            },
+            Ok(Ok(corrected)) => Ok(corrected_or_original(text, &corrected, started.elapsed())),
             Ok(Err(e)) => {
                 warn!("llm_correction failed, keeping original text: {e:#}");
                 Ok(text.to_string())
@@ -94,6 +84,24 @@ impl TextProcessor for LlmCorrectionProcessor {
                 );
                 Ok(text.to_string())
             }
+        }
+    }
+}
+
+fn corrected_or_original(input: &str, reply: &str, elapsed: Duration) -> String {
+    match accept_correction(input, reply) {
+        Some(out) => {
+            info!("llm_correction: {} ms", elapsed.as_millis());
+            out
+        }
+        None => {
+            warn!("llm_correction: reply rejected as implausible; keeping original text");
+            debug!(
+                "llm_correction rejected a reply of {} chars to an input of {} chars",
+                reply.chars().count(),
+                input.chars().count()
+            );
+            input.to_string()
         }
     }
 }
@@ -516,6 +524,23 @@ mod tests {
             accept_correction(input, " Should we import the legacy IDs first? ").as_deref(),
             Some("Should we import the legacy IDs first?")
         );
+    }
+
+    #[test]
+    fn a_rejected_reply_is_logged_by_length_only() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let kept = tracing::subscriber::with_default(subscriber, || {
+            corrected_or_original("input", "<dictation>private", Duration::ZERO)
+        });
+        assert_eq!(kept, "input");
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("reply of 18 chars to an input of 5 chars"), "{logged}");
+        assert!(!logged.contains("private"), "{logged}");
     }
 
     #[test]

@@ -85,8 +85,11 @@ impl CorrectionMonitor {
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Some(event)) => {
                     debug!(
-                        "AT-SPI2 event: {:?} at pos {} text='{}' from '{}'",
-                        event.operation, event.start_pos, event.text, event.source
+                        "AT-SPI2 event: {:?} of {} chars at pos {} from '{}'",
+                        event.operation,
+                        event.text.chars().count(),
+                        event.start_pos,
+                        event.source
                     );
                     events.push(event);
                 }

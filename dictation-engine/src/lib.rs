@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 
 mod app_profile;
 pub mod audio_backend;
-mod chunking;
+pub mod chunking;
 pub mod command_mode;
 pub mod control;
 pub mod control_ipc;
