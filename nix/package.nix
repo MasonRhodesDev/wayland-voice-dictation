@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  bash,
   rustPlatform,
   pkg-config,
   makeBinaryWrapper,
@@ -95,6 +96,7 @@ rustPlatform.buildRustPackage {
     oniguruma
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [
+    bash
     alsa-lib
     pipewire
     fontconfig

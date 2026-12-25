@@ -103,7 +103,7 @@ Both packages install the binary to `/usr/bin/voice-dictation`, the systemd user
 
 ### Nix
 
-The repository is a flake for x86_64-linux, aarch64-linux and aarch64-darwin. Try it without installing:
+The repository is a flake for x86_64-linux, aarch64-linux and aarch64-darwin. The commands below need the `nix-command` and `flakes` experimental features. Try it without installing:
 
 ```bash
 nix run github:MasonRhodesDev/wayland-voice-dictation -- --help
@@ -115,7 +115,7 @@ Install it into your profile, or add the flake as an input and use `packages.<sy
 nix profile add github:MasonRhodesDev/wayland-voice-dictation
 ```
 
-The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
+The wrapped binary finds ONNX Runtime from nixpkgs on its own, so no separate `onnxruntime` install is needed. On Linux the package also ships the systemd user unit, with `ExecStart` pointing at the Nix store binary, and the standalone model download script under `share/voice-dictation/` in the package output. The wrapper puts only `wtype` and `which` on `PATH`, so the [optional tools](#linux) you want, such as `hyprctl`, `playerctl`, `pactl` and `wl-copy`, must be on the daemon's own `PATH`. On macOS it ships the binary only, so set up the LaunchAgent yourself. `nix develop` opens a shell with the Rust toolchain and every build dependency.
 
 ### From source on Linux
 
