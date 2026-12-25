@@ -46,7 +46,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
-- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name or Amazon Bedrock. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
+- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window, and the daemon sends it without showing it first. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint goes through that proxy, even for `localhost`, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
 - **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
 
 ## Requirements
@@ -408,8 +408,8 @@ backend = "openai_compatible"           # "off" (default), "openai_compatible" o
 endpoint = "http://localhost:11434/v1/chat/completions"  # full chat completions URL
 model = "my-model"                      # model name sent to the endpoint
 api_key_env = ""                        # name of the variable that holds a bearer token; empty sends none
-timeout_ms = 20000                      # give up on the rewrite after this long
-max_selection_chars = 4000              # refuse a longer selection
+timeout_ms = 20000                      # give up on the rewrite after this long; 1000 to 120000
+max_selection_chars = 4000              # refuse a longer selection; 100 to 100000
 ```
 
 - `openai_compatible` posts to any OpenAI-compatible chat completions server, such as Ollama or the llama.cpp server. It needs `endpoint` and `model`. If you set `api_key_env`, put that variable in the daemon's environment the same way as `OPENAI_API_KEY` (see [Models](#models)).
@@ -423,15 +423,17 @@ bind = SUPER, C, exec, voice-dictation command
 
 To rewrite text:
 
-1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text.
+1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text. It can still hold old text or text from another window, and the daemon sends whatever it holds without showing it to you.
 2. Press the key and say what to change, for example "make this more formal".
-3. Press the key again. The daemon transcribes the instruction, sends it with the selection to the backend, and types the reply. The reply replaces the text only while that text is still selected.
+3. Press the key again. The daemon transcribes the instruction, sends it with the selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
 
 `voice-dictation stop` cancels while you are still speaking.
 
-On Hyprland, the daemon types only into the window that had focus when you started. If another window is active when the reply arrives, the daemon tries to refocus the original one, and types nothing if that fails. On other compositors it types into whichever window has focus when the reply arrives.
+On Hyprland, the daemon checks before typing that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It does not check again while it types, so do not switch windows until the reply is finished. If Hyprland reported no active window when you started, there is no check, and the reply goes to whichever window has focus. On other compositors it types into whichever window has focus when the reply arrives.
 
 The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks, and only on Hyprland, where the daemon can tell which app it types into.
+
+In a terminal, and in every window the daemon cannot identify, it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply. On compositors other than Hyprland that applies to every app, so rewritten prose can contain `\!`.
 
 If the backend fails, times out or cuts the reply short, nothing is typed and the daemon logs the reason.
 
@@ -459,7 +461,7 @@ When recording starts, the daemon notes the focused window: through `hyprctl act
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
-On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) treats an unknown target as a terminal instead.
+On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) treats an unknown target as a terminal instead, so its reply gets the backslashes from step 2.
 
 ### Correction learning
 
@@ -484,7 +486,7 @@ voice-dictation diagnose
 
 `status` shows whether the daemon is running, its state, and the health of the overlay, engine and audio. When the model is missing or its API key is not set, the engine line gives the reason. When dictation cannot start for any reason, including a missing macOS permission, `start` and `toggle` print the reason as an error. `diagnose` lists audio devices and model files, and warns when the client and the daemon run different binaries or when more than one `voice-dictation` is on `PATH`.
 
-**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more.
+**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they also include partial transcripts, the spoken instructions of command mode, and all typed text, including command mode replies.
 
 ```bash
 # Linux
