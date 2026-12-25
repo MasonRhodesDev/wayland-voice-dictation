@@ -97,7 +97,7 @@ pub trait LocalModel: Send + Sync {
 
 enum Ctrl {
     Audio,
-    Finish,
+    Finish(Option<tokio_mpsc::UnboundedSender<TranscriptEvent>>),
     Reset,
     Shutdown,
 }
@@ -161,7 +161,8 @@ impl StreamingEngine for LocalEngineDriver {
     }
 
     fn finish(&self) {
-        let _ = self.ctrl_tx.send(Ctrl::Finish);
+        let listener = self.event_tx.lock().ok().and_then(|slot| slot.clone());
+        let _ = self.ctrl_tx.send(Ctrl::Finish(listener));
     }
 
     fn reset(&self) {
@@ -232,7 +233,7 @@ fn run_worker(model: Arc<dyn LocalModel>, shared: WorkerShared, ctrl_rx: Receive
 
             Ok(Ctrl::Reset) => transcribed_len.store(0, Ordering::SeqCst),
 
-            Ok(Ctrl::Finish) => {
+            Ok(Ctrl::Finish(listener)) => {
                 let audio = match buffer.lock() {
                     Ok(b) => b.clone(),
                     Err(_) => {
@@ -240,19 +241,19 @@ fn run_worker(model: Arc<dyn LocalModel>, shared: WorkerShared, ctrl_rx: Receive
                         break;
                     }
                 };
-                match transcribe_catching_panics(model.as_ref(), &audio) {
+                let event = match transcribe_catching_panics(model.as_ref(), &audio) {
                     Ok(text) => {
                         debug!(
                             "driver: final at {} samples -> {} chars",
                             audio.len(),
                             text.chars().count()
                         );
-                        emit(&event_tx, TranscriptEvent::Final(text));
+                        TranscriptEvent::Final(text)
                     }
-                    Err(e) => emit(
-                        &event_tx,
-                        TranscriptEvent::Error(EngineError::Transcription(e.to_string())),
-                    ),
+                    Err(e) => TranscriptEvent::Error(EngineError::Transcription(e.to_string())),
+                };
+                if let Some(listener) = listener {
+                    let _ = listener.send(event);
                 }
                 transcribed_len.store(0, Ordering::SeqCst);
             }
@@ -507,6 +508,41 @@ pub(crate) mod tests {
         driver.finish();
         let ev = timeout(RECV_TIMEOUT, rx.recv()).await.expect("final timed out").expect("closed");
         assert!(matches!(ev, TranscriptEvent::Final(ref t) if t == "len=100"), "got {ev:?}");
+    }
+
+    struct GatedModel {
+        started: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl LocalModel for GatedModel {
+        fn transcribe(&self, samples: &[i16]) -> Result<String> {
+            self.started.send(())?;
+            self.release.recv()?;
+            Ok(format!("len={}", samples.len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_transcript_does_not_reach_the_next_session() {
+        let (started, has_started) = unbounded();
+        let (release, released) = unbounded();
+        let driver = LocalEngineDriver::new(Arc::new(GatedModel { started, release: released }));
+        let abandoned = driver.subscribe();
+        driver.process_audio(&[0i16; 100]).unwrap();
+        driver.finish();
+        has_started.recv_timeout(RECV_TIMEOUT).unwrap();
+        drop(abandoned);
+
+        driver.reset();
+        let mut events = driver.subscribe();
+        driver.process_audio(&[0i16; 200]).unwrap();
+        driver.finish();
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+
+        let event = timeout(RECV_TIMEOUT, events.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, TranscriptEvent::Final(ref t) if t == "len=200"), "got {event:?}");
     }
 
     #[test]

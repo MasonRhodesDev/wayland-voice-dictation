@@ -117,7 +117,7 @@ impl StreamingEngine for OpenAiEngine {
         let model = self.model.clone();
         let api_key = self.api_key.clone();
         let client = self.client.clone();
-        let event_tx = Arc::clone(&self.event_tx);
+        let listener = self.event_tx.lock().ok().and_then(|slot| slot.clone());
         let options = self.options.clone();
 
         tokio::spawn(async move {
@@ -132,10 +132,8 @@ impl StreamingEngine for OpenAiEngine {
                         TranscriptEvent::Error(EngineError::Backend(e.to_string()))
                     }
                 };
-            if let Ok(guard) = event_tx.lock() {
-                if let Some(tx) = guard.as_ref() {
-                    let _ = tx.send(event);
-                }
+            if let Some(listener) = listener {
+                let _ = listener.send(event);
             }
         });
     }

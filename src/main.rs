@@ -309,15 +309,20 @@ fn stop_recording() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = get_state()?;
-    if state == DaemonState::Idle {
-        println!("Not recording");
-        return Ok(());
-    }
-
-    send(ControlRequest::StopRecording)?;
-    println!("Recording canceled");
+    println!("{}", stop_from(state, send)?);
 
     Ok(())
+}
+
+fn stop_from<E>(
+    state: DaemonState,
+    send: impl FnOnce(ControlRequest) -> Result<(), E>,
+) -> Result<&'static str, E> {
+    send(ControlRequest::StopRecording)?;
+    Ok(match state {
+        DaemonState::Idle => "Not recording",
+        DaemonState::Recording | DaemonState::Processing => "Recording canceled",
+    })
 }
 
 fn confirm_recording() -> Result<(), Box<dyn std::error::Error>> {
@@ -1274,6 +1279,23 @@ mod tests {
             .collect();
         for id in ["vad_enabled", "vad_threshold", "silence_threshold_db"] {
             assert!(daemon_fields.contains(&id), "schema is missing daemon.{id}");
+        }
+    }
+
+    #[test]
+    fn stop_reaches_the_daemon_in_every_state() {
+        for (state, message) in [
+            (DaemonState::Idle, "Not recording"),
+            (DaemonState::Recording, "Recording canceled"),
+            (DaemonState::Processing, "Recording canceled"),
+        ] {
+            let mut sent = None;
+            let shown = stop_from(state, |request| {
+                sent = Some(request);
+                Ok::<_, String>(())
+            });
+            assert_eq!(shown, Ok(message));
+            assert_eq!(sent, Some(ControlRequest::StopRecording));
         }
     }
 

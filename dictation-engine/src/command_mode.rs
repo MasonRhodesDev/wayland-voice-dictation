@@ -183,7 +183,11 @@ pub async fn rewrite_within(
     std::thread::Builder::new()
         .name("command-mode".into())
         .spawn(move || {
-            let _ = tx.send(rewrite(&backend, &credentials, &selection, &instruction, limit));
+            let rewritten =
+                rewrite(&backend, &credentials, &selection, &instruction, limit, &|| {
+                    tx.is_closed()
+                });
+            let _ = tx.send(rewritten);
         })
         .context("spawning the command mode thread")?;
     match tokio::time::timeout(limit, rx).await {
@@ -217,6 +221,7 @@ fn rewrite(
     selection: &str,
     instruction: &str,
     timeout: Duration,
+    is_abandoned: &dyn Fn() -> bool,
 ) -> Result<String> {
     let user = user_message(selection, instruction);
     let reply = match backend {
@@ -227,7 +232,15 @@ fn rewrite(
             let started = Instant::now();
             let reply = send_with_cap(bedrock_token_cap(selection), |cap| {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                bedrock_converse(config, credentials, SYSTEM_PROMPT, &user, cap, remaining)
+                bedrock_converse(
+                    config,
+                    credentials,
+                    SYSTEM_PROMPT,
+                    &user,
+                    cap,
+                    remaining,
+                    is_abandoned,
+                )
             })
             .map_err(|error| anyhow!(converse_reason(&error)))?;
             check_finished(reply.stop_reason.as_deref())?;
@@ -369,6 +382,10 @@ pub enum CommandFailure {
     SelectionUnchanged(anyhow::Error),
     Cancelled { typed_chars: usize, total_chars: usize },
     PartlyTyped { typed_chars: usize, total_chars: usize, cause: anyhow::Error },
+}
+
+impl CommandFailure {
+    pub const CANCELLED_BEFORE_TYPING: Self = Self::Cancelled { typed_chars: 0, total_chars: 0 };
 }
 
 impl From<anyhow::Error> for CommandFailure {
@@ -556,7 +573,14 @@ mod tests {
         instruction: &str,
         timeout: Duration,
     ) -> Result<String> {
-        super::rewrite(backend, &CredentialCache::default(), selection, instruction, timeout)
+        super::rewrite(
+            backend,
+            &CredentialCache::default(),
+            selection,
+            instruction,
+            timeout,
+            &|| false,
+        )
     }
 
     #[test]

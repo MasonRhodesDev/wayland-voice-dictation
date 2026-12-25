@@ -12,6 +12,8 @@ use tracing::{error, info, warn};
 use crate::platform::Permission;
 use crate::HealthState;
 
+const CANCELLED_START: &str = "cancelled before the recording started";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DaemonState {
@@ -151,6 +153,12 @@ impl StopSignal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirms {
+    Keep,
+    Refuse,
+}
+
 pub struct CommandQueue {
     incoming: mpsc::Receiver<DaemonCommand>,
     deferred: VecDeque<DaemonCommand>,
@@ -168,8 +176,64 @@ impl CommandQueue {
         }
     }
 
+    pub async fn begin_session<Ready>(
+        &mut self,
+        reply: Option<CommandReply>,
+        prepare: impl Future<Output = anyhow::Result<Ready>>,
+    ) -> Option<Ready> {
+        let outcome = match self.run_until_stopped(Confirms::Keep, prepare).await {
+            Some(Ok(ready)) => Ok(ready),
+            Some(Err(e)) => {
+                error!("Cannot start recording: {:#}", e);
+                Err(format!("{e:#}"))
+            }
+            None => {
+                info!("The recording was cancelled before it started");
+                Err(CANCELLED_START.to_string())
+            }
+        };
+        if let Some(reply) = reply {
+            reply.send(outcome.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
+        outcome.ok()
+    }
+
+    pub async fn run_until_stopped<Work: Future>(
+        &mut self,
+        confirms: Confirms,
+        work: Work,
+    ) -> Option<Work::Output> {
+        self.run(confirms, |stop| async move {
+            tokio::select! {
+                biased;
+                () = stop.requested() => None,
+                done = work => Some(done),
+            }
+        })
+        .await
+    }
+
     pub async fn run_with_stop<Work: Future>(
         &mut self,
+        start: impl FnOnce(StopSignal) -> Work,
+    ) -> Work::Output {
+        self.run(Confirms::Refuse, start).await
+    }
+
+    fn defer_exit(&mut self, exit: DaemonCommand) {
+        let earlier_exits = self
+            .deferred
+            .iter()
+            .take_while(|command| {
+                matches!(command, DaemonCommand::Shutdown | DaemonCommand::Restart)
+            })
+            .count();
+        self.deferred.insert(earlier_exits, exit);
+    }
+
+    async fn run<Work: Future>(
+        &mut self,
+        confirms: Confirms,
         start: impl FnOnce(StopSignal) -> Work,
     ) -> Work::Output {
         let (stop, stop_signal) = StopSignal::new();
@@ -186,11 +250,14 @@ impl CommandQueue {
                     stop.send_replace(true);
                 }
                 DaemonCommand::Shutdown | DaemonCommand::Restart => {
-                    self.deferred.push_back(command);
+                    self.defer_exit(command);
                     stop.send_replace(true);
                 }
-                DaemonCommand::StartCommand { .. } | DaemonCommand::ConfirmCommand(_) => {
-                    warn!("Refusing a command mode request while a rewrite is running");
+                DaemonCommand::StartCommand { .. } => {
+                    warn!("Refusing to start command mode while a session is running");
+                }
+                DaemonCommand::ConfirmCommand(_) if confirms == Confirms::Refuse => {
+                    warn!("Refusing to confirm a command that is already being applied");
                 }
                 other => self.deferred.push_back(other),
             }
@@ -224,6 +291,7 @@ pub enum ControlReply {
 
 pub struct ControlContext {
     pub commands: mpsc::Sender<DaemonCommand>,
+    pub stops: watch::Sender<()>,
     pub state: watch::Receiver<DaemonState>,
     pub health: Arc<HealthState>,
     pub missing_permissions: fn() -> Vec<Permission>,
@@ -275,7 +343,10 @@ pub async fn handle(req: ControlRequest, ctx: &ControlContext) -> ControlReply {
                 _ => ControlReply::Ok,
             }
         }
-        ControlRequest::StopRecording => forward(ctx, DaemonCommand::StopRecording).await,
+        ControlRequest::StopRecording => {
+            ctx.stops.send_replace(());
+            forward(ctx, DaemonCommand::StopRecording).await
+        }
         ControlRequest::Confirm => forward(ctx, DaemonCommand::Confirm).await,
         ControlRequest::SnapshotCorrection => forward(ctx, DaemonCommand::SnapshotCorrection).await,
         ControlRequest::Shutdown => forward(ctx, DaemonCommand::Shutdown).await,
@@ -325,32 +396,16 @@ async fn retry(
 }
 
 async fn start_command(ctx: &ControlContext) -> ControlReply {
-    let hooks = &ctx.command_mode;
-    if let Some(problem) = (hooks.problem)() {
-        return ControlReply::Error(problem);
-    }
-    if let Some(message) = start_blocker(ctx) {
-        return ControlReply::Error(message);
-    }
-    if let Some(problem) = (hooks.window_problem)().await {
-        return ControlReply::Error(problem);
-    }
-    if !ctx.health.gui_healthy.load(Ordering::Relaxed) {
-        return ControlReply::Error(
-            "command mode shows the selected text in the overlay before it is sent, and the \
-             overlay is not running"
-                .into(),
-        );
-    }
-    let selection = match (hooks.read_selection)().await {
-        Ok(selection) => selection,
-        Err(e) => return ControlReply::Error(format!("cannot read the selected text: {e:#}")),
+    let mut stops = ctx.stops.subscribe();
+    let selection = tokio::select! {
+        biased;
+        _ = stops.changed() => return ControlReply::Error(CANCELLED_START.into()),
+        selection = read_command_selection(ctx) => selection,
     };
-    if let Err(message) =
-        crate::command_mode::check_selection(&selection, hooks.max_selection_chars)
-    {
-        return ControlReply::Error(message);
-    }
+    let selection = match selection {
+        Ok(selection) => selection,
+        Err(message) => return ControlReply::Error(message),
+    };
     let state = *ctx.state.borrow();
     if state != DaemonState::Idle {
         return ControlReply::Error(format!(
@@ -359,6 +414,31 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     }
     info!("Command mode: captured a selection of {} characters", selection.chars().count());
     ask(ctx, |reply| DaemonCommand::StartCommand { selection: selection.into(), reply }).await
+}
+
+async fn read_command_selection(ctx: &ControlContext) -> Result<String, String> {
+    let hooks = &ctx.command_mode;
+    if let Some(problem) = (hooks.problem)() {
+        return Err(problem);
+    }
+    if let Some(message) = start_blocker(ctx) {
+        return Err(message);
+    }
+    if let Some(problem) = (hooks.window_problem)().await {
+        return Err(problem);
+    }
+    if !ctx.health.gui_healthy.load(Ordering::Relaxed) {
+        return Err(
+            "command mode shows the selected text in the overlay before it is sent, and the \
+             overlay is not running"
+                .into(),
+        );
+    }
+    let selection = (hooks.read_selection)()
+        .await
+        .map_err(|e| format!("cannot read the selected text: {e:#}"))?;
+    crate::command_mode::check_selection(&selection, hooks.max_selection_chars)?;
+    Ok(selection)
 }
 
 async fn ask(
@@ -454,6 +534,7 @@ pub(crate) mod tests {
         health.gui_healthy.store(true, Ordering::Relaxed);
         let ctx = ControlContext {
             commands,
+            stops: watch::channel(()).0,
             state,
             health: Arc::new(health),
             missing_permissions,
@@ -750,6 +831,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_during_the_selection_read_cancels_that_start_and_no_later_one() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode = command_mode_on("hey guys", Arc::clone(&reads));
+        handle(ControlRequest::StopRecording, &ctx).await;
+        assert_eq!(rx.recv().await, Some(DaemonCommand::StopRecording));
+
+        let read_at_once = Arc::clone(&ctx.command_mode.read_selection);
+        ctx.command_mode.read_selection = Arc::new(|| Box::pin(std::future::pending()));
+        let start_and_stop = async {
+            tokio::join!(
+                handle(ControlRequest::Command, &ctx),
+                handle(ControlRequest::StopRecording, &ctx)
+            )
+        };
+        let (answer, stopped) = within_seconds(start_and_stop).await;
+        assert_eq!(answer, ControlReply::Error(CANCELLED_START.into()));
+        assert_eq!(stopped, ControlReply::Ok);
+        assert_eq!(rx.recv().await, Some(DaemonCommand::StopRecording));
+        assert!(rx.try_recv().is_err(), "the command may not be queued");
+
+        ctx.command_mode.read_selection = read_at_once;
+        let (answer, ()) = tokio::join!(handle(ControlRequest::Command, &ctx), async {
+            let Some(DaemonCommand::StartCommand { reply, .. }) = rx.recv().await else {
+                panic!("the next command must start");
+            };
+            reply.send(Ok(()));
+        });
+        assert_eq!(answer, ControlReply::Toggled { from: DaemonState::Idle });
+    }
+
+    #[tokio::test]
     async fn a_command_the_daemon_drops_or_cannot_start_is_an_error() {
         let (mut ctx, mut rx, _state) = context(granted);
         ctx.command_mode = command_mode_on("hey guys", Arc::new(AtomicUsize::new(0)));
@@ -763,6 +876,12 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(answer, ControlReply::Error("no microphone".into()));
+    }
+
+    async fn within_seconds<Work: Future>(work: Work) -> Work::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(5), work)
+            .await
+            .expect("the work did not end")
     }
 
     fn queue() -> (mpsc::Sender<DaemonCommand>, CommandQueue) {
@@ -830,6 +949,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_exit_runs_before_commands_that_were_deferred_earlier() {
+        let (tx, mut commands) = queue();
+        let sent = [
+            DaemonCommand::SnapshotCorrection,
+            DaemonCommand::Restart,
+            DaemonCommand::StartRecording,
+            DaemonCommand::Shutdown,
+        ];
+        for command in sent {
+            tx.send(command).await.unwrap();
+        }
+        commands.run_with_stop(|_| async {}).await;
+        for expected in [
+            DaemonCommand::Restart,
+            DaemonCommand::Shutdown,
+            DaemonCommand::SnapshotCorrection,
+            DaemonCommand::StartRecording,
+        ] {
+            assert_eq!(commands.recv().await, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_shutdown_or_restart_cancels_a_start_that_is_still_loading() {
+        for command in
+            [DaemonCommand::StopRecording, DaemonCommand::Shutdown, DaemonCommand::Restart]
+        {
+            let (tx, mut commands) = queue();
+            let (reply, answer) = CommandReply::new();
+            tx.send(command.clone()).await.unwrap();
+            let loading = std::future::pending::<anyhow::Result<()>>();
+            let started = within_seconds(commands.begin_session(Some(reply), loading)).await;
+            assert!(started.is_none(), "{command:?}");
+            assert_eq!(answer.await.unwrap(), Err(CANCELLED_START.to_string()));
+            drop(tx);
+            let kept = Some(command).filter(|command| *command != DaemonCommand::StopRecording);
+            assert_eq!(commands.recv().await, kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_start_is_answered_once_it_is_ready_or_has_failed() {
+        let (_tx, mut commands) = queue();
+        let (reply, answer) = CommandReply::new();
+        assert_eq!(commands.begin_session(Some(reply), async { Ok("ready") }).await, Some("ready"));
+        assert_eq!(answer.await.unwrap(), Ok(()));
+
+        let (reply, answer) = CommandReply::new();
+        let failing = async { anyhow::bail!("no model") };
+        assert_eq!(commands.begin_session::<()>(Some(reply), failing).await, None);
+        assert_eq!(answer.await.unwrap(), Err("no model".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_confirm_while_the_start_is_loading_waits_for_the_recording() {
+        let (tx, mut commands) = queue();
+        let (reply, _answer) = CommandReply::new();
+        let confirms = [DaemonCommand::Confirm, DaemonCommand::ConfirmCommand(reply)];
+        for confirm in confirms.clone() {
+            tx.send(confirm).await.unwrap();
+        }
+        assert_eq!(commands.begin_session(None, async { Ok(()) }).await, Some(()));
+        for confirm in confirms {
+            assert_eq!(commands.recv().await, Some(confirm));
+        }
+    }
+
+    #[tokio::test]
     async fn work_finishes_after_every_command_sender_is_gone() {
         let (tx, mut commands) = queue();
         drop(tx);
@@ -845,14 +1032,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_start_during_a_rewrite_is_refused_and_not_kept() {
-        let (tx, mut commands) = queue();
-        let (reply, answer) = CommandReply::new();
-        let start = DaemonCommand::StartCommand { selection: "text".to_string().into(), reply };
-        tx.send(start).await.unwrap();
-        assert!(commands.run_with_stop(|_| async { answer.await.is_err() }).await);
-        drop(tx);
-        assert_eq!(commands.recv().await, None);
+    async fn a_command_start_or_confirm_during_a_rewrite_is_refused_and_not_kept() {
+        let requests: [fn(CommandReply) -> DaemonCommand; 2] = [
+            |reply| DaemonCommand::StartCommand { selection: "text".to_string().into(), reply },
+            DaemonCommand::ConfirmCommand,
+        ];
+        for request in requests {
+            let (tx, mut commands) = queue();
+            let (reply, answer) = CommandReply::new();
+            tx.send(request(reply)).await.unwrap();
+            let refused = commands.run_with_stop(|_| async { answer.await.is_err() });
+            assert!(within_seconds(refused).await);
+            drop(tx);
+            assert_eq!(commands.recv().await, None);
+        }
     }
 
     #[tokio::test]
