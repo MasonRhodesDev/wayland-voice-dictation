@@ -255,9 +255,7 @@ fn converse_reason(error: &ConverseError) -> String {
             "no AWS credentials are available. Run `aws sso login` to refresh them".into()
         }
         ConverseError::Transport(error) => transport_reason(error).into(),
-        ConverseError::TimedOut => {
-            "the LLM backend did not finish in time, and no request was sent".into()
-        }
+        ConverseError::TimedOut => "the LLM backend did not finish in time".into(),
         ConverseError::Http { status, .. } => format!("the LLM answered HTTP {}", status.as_u16()),
         ConverseError::NotJson { .. } => "the LLM reply is not JSON".into(),
     }

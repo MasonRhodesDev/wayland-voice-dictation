@@ -310,10 +310,11 @@ mod tests {
             stream.write_all(answer.as_bytes()).await.unwrap();
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (result, ()) = tokio::join!(
-            transcribe(&client, "test", "whisper-1", &[0; 160], 16000, &options),
-            server
-        );
+        let request = transcribe(&client, "test", "whisper-1", &[0; 160], 16000, &options);
+        let exchange = async { tokio::join!(request, server) };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+            .await
+            .expect("the request did not end");
         result.unwrap_err().to_string()
     }
 

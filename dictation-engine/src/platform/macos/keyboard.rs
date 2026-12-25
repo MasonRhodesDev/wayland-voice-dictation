@@ -32,6 +32,7 @@ async fn type_string(text: &str) -> Result<()> {
 }
 
 fn post_chunk(chunk: &str) -> Result<()> {
+    refuse_in_unit_tests()?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| anyhow!("Failed to create a CGEventSource"))?;
     for key_down in [true, false] {
