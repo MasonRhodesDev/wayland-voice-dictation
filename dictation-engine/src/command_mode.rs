@@ -203,11 +203,14 @@ fn bedrock_token_cap(selection: &str) -> usize {
 
 fn send_with_cap(
     cap: usize,
+    is_abandoned: &dyn Fn() -> bool,
     mut send: impl FnMut(usize) -> Result<ConverseReply, ConverseError>,
 ) -> Result<ConverseReply, ConverseError> {
     match send(cap) {
         Err(ConverseError::Http { status, .. })
-            if status == reqwest::StatusCode::BAD_REQUEST && cap > BEDROCK_MIN_TOKEN_CAP =>
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && cap > BEDROCK_MIN_TOKEN_CAP
+                && !is_abandoned() =>
         {
             send(BEDROCK_MIN_TOKEN_CAP)
         }
@@ -230,7 +233,7 @@ fn rewrite(
         }
         Backend::Bedrock(config) => {
             let started = Instant::now();
-            let reply = send_with_cap(bedrock_token_cap(selection), |cap| {
+            let reply = send_with_cap(bedrock_token_cap(selection), is_abandoned, |cap| {
                 let remaining = timeout.saturating_sub(started.elapsed());
                 bedrock_converse(
                     config,
@@ -631,13 +634,29 @@ mod tests {
             (6000, 403, vec![6000]),
         ] {
             let mut caps = Vec::new();
-            let answer = send_with_cap(cap, |cap| {
+            let answer = send_with_cap(cap, &|| false, |cap| {
                 caps.push(cap);
                 refuse(status)
             });
             assert!(answer.is_err());
             assert_eq!(caps, expected, "HTTP {status} for a cap of {cap}");
         }
+    }
+
+    #[test]
+    fn a_stop_during_the_first_request_prevents_the_retry_with_a_smaller_cap() {
+        let stopped = std::cell::Cell::new(false);
+        let mut caps = Vec::new();
+        let answer = send_with_cap(6000, &|| stopped.get(), |cap| {
+            caps.push(cap);
+            stopped.set(true);
+            Err(ConverseError::Http {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                body: String::new(),
+            })
+        });
+        assert!(answer.is_err());
+        assert_eq!(caps, [6000]);
     }
 
     #[test]
