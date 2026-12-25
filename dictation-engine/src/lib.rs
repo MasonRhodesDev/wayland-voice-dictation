@@ -811,6 +811,17 @@ async fn daemon() -> Result<()> {
                 let config = config.clone();
                 Arc::new(move || command_mode::problem(&config))
             },
+            window_problem: Arc::new(|| {
+                Box::pin(async {
+                    match platform::FocusTarget::capture().await {
+                        Some(_) => None,
+                        None => {
+                            notify_in_background(command_mode::NO_WINDOW);
+                            Some(command_mode::NO_WINDOW.into())
+                        }
+                    }
+                })
+            }),
             read_selection: Arc::new(|| Box::pin(platform::read_primary_selection())),
             max_selection_chars: config.command_mode.max_selection_chars,
         },
@@ -1667,6 +1678,14 @@ async fn type_final_text(
     Ok(typed)
 }
 
+fn notify_in_background(message: &'static str) {
+    tokio::spawn(async move {
+        if let Err(e) = platform::notify_user(message).await {
+            warn!("Could not show a desktop notification: {:#}", e);
+        }
+    });
+}
+
 async fn apply_command(
     config: &Config,
     selection: String,
@@ -1674,6 +1693,10 @@ async fn apply_command(
     focus_target: Option<&platform::FocusTarget>,
     gui_control_tx: &broadcast::Sender<GuiControl>,
 ) -> Result<(), command_mode::CommandFailure> {
+    let Some(window) = focus_target else {
+        notify_in_background(command_mode::NO_WINDOW);
+        return Err(anyhow::anyhow!(command_mode::NO_WINDOW).into());
+    };
     let instruction = instruction.trim().to_string();
     if instruction.is_empty() {
         return Err(anyhow::anyhow!("no instruction was heard").into());
@@ -1696,7 +1719,7 @@ async fn apply_command(
 
     command_mode::deliver(
         &rewritten,
-        focus_target,
+        window,
         |piece| async move { platform::type_text_with_progress(&piece, 0, |_, _| {}).await },
         |done, total| {
             let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });

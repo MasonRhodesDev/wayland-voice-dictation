@@ -38,6 +38,10 @@ pub fn notify_ready() -> Result<()> {
     Ok(())
 }
 
+pub async fn notify_user(_message: &str) -> Result<()> {
+    anyhow::bail!("notifications are not supported on macOS yet")
+}
+
 pub fn notify_watchdog() -> Result<()> {
     Ok(())
 }
