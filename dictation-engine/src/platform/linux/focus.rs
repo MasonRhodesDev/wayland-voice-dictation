@@ -46,8 +46,12 @@ impl FocusTarget {
             .await?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("hyprctl focuswindow failed: {}", stderr);
+            let reason = [output.stdout, output.stderr].concat();
+            anyhow::bail!(
+                "hyprctl focuswindow failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&reason).trim()
+            );
         }
 
         tokio::time::sleep(Duration::from_millis(50)).await;

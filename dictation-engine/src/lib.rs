@@ -47,6 +47,7 @@ use stream_engine::{StreamingEngine, TranscriptEvent};
 use user_dictionary::UserDictionary;
 
 struct RecordingSession {
+    command_selection: Option<String>,
     #[allow(dead_code)]
     start_time: Instant,
     engine: Arc<dyn StreamingEngine>,
@@ -847,7 +848,6 @@ async fn daemon() -> Result<()> {
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
-    let mut command_selection: Option<String> = None;
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -874,7 +874,7 @@ async fn daemon() -> Result<()> {
                     Ok(Some(cmd)) => match cmd {
                         start
                         @ (DaemonCommand::StartRecording | DaemonCommand::StartCommand(_)) => {
-                            command_selection = match start {
+                            let command_selection = match start {
                                 DaemonCommand::StartCommand(selection) => Some(selection),
                                 _ => None,
                             };
@@ -950,6 +950,7 @@ async fn daemon() -> Result<()> {
                             let session_engine = Arc::clone(engine);
 
                             session = Some(RecordingSession {
+                                command_selection,
                                 start_time: Instant::now(),
                                 engine: Arc::clone(&session_engine),
                             });
@@ -1218,14 +1219,14 @@ async fn daemon() -> Result<()> {
                         *health_state.last_error.write().await =
                             Some("Audio task crashed during recording".to_string());
 
-                        audio_task = None;
-                        if let Some(task) = preview_task.take() {
-                            let _ = cancel_tx.send(true);
-                            let _ = task.await;
-                        }
+                        abandon_session(
+                            &mut session,
+                            &cancel_tx,
+                            [&mut audio_task, &mut preview_task],
+                        )
+                        .await;
                         let _ = device_manager.stop();
                         let _ = gui_control_tx.send(GuiControl::SetHidden);
-                        session = None;
                         _idle_inhibit = None;
                         daemon_state = DaemonState::Idle;
                         let _ = state_tx.send(daemon_state);
@@ -1248,18 +1249,15 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.flush();
 
-                            let _ = cancel_tx.send(true);
-
-                            if let Some(task) = audio_task.take() {
-                                let _ = task.await;
-                            }
-                            if let Some(task) = preview_task.take() {
-                                let _ = task.await;
-                            }
+                            abandon_session(
+                                &mut session,
+                                &cancel_tx,
+                                [&mut audio_task, &mut preview_task],
+                            )
+                            .await;
 
                             let _ = gui_control_tx.send(GuiControl::SetHidden);
 
-                            session = None;
                             _idle_inhibit = None;
                             daemon_state = DaemonState::Idle;
                             let _ = state_tx.send(daemon_state);
@@ -1357,7 +1355,9 @@ async fn daemon() -> Result<()> {
                 let audio_buffer_len = captured.len();
                 info!("Audio buffer contains {} samples", audio_buffer_len);
 
-                if let (true, Some(selection)) = (audio_buffer_len > 0, command_selection.take()) {
+                let command_selection =
+                    session.as_mut().and_then(|session| session.command_selection.take());
+                if let (true, Some(selection)) = (audio_buffer_len > 0, command_selection) {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let instruction = recv_final_transcript(&mut final_rx).await;
@@ -1370,7 +1370,7 @@ async fn daemon() -> Result<()> {
                     )
                     .await
                     {
-                        error!("Command mode left the selection unchanged because {:#}", e);
+                        error!("{}", e);
                     }
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
                     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
@@ -1467,6 +1467,20 @@ async fn daemon() -> Result<()> {
         std::process::exit(64);
     }
     Ok(())
+}
+
+async fn abandon_session(
+    session: &mut Option<RecordingSession>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+    tasks: [&mut Option<tokio::task::JoinHandle<()>>; 2],
+) {
+    *session = None;
+    let _ = cancel_tx.send(true);
+    for task in tasks {
+        if let Some(task) = task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 struct RetryRequest<'a> {
@@ -1659,10 +1673,10 @@ async fn apply_command(
     instruction: String,
     focus_target: Option<&platform::FocusTarget>,
     gui_control_tx: &broadcast::Sender<GuiControl>,
-) -> Result<()> {
+) -> Result<(), command_mode::CommandFailure> {
     let instruction = instruction.trim().to_string();
     if instruction.is_empty() {
-        anyhow::bail!("no instruction was heard");
+        return Err(anyhow::anyhow!("no instruction was heard").into());
     }
     let backend = command_mode::Backend::resolve(config).map_err(anyhow::Error::msg)?;
     info!(
@@ -1680,13 +1694,14 @@ async fn apply_command(
         started.elapsed().as_millis()
     );
 
-    let typing_tx = gui_control_tx.clone();
-    command_mode::deliver(&rewritten, focus_target, |text, word_delay_ms| async move {
-        platform::type_text_with_progress(&text, word_delay_ms, move |done, total| {
-            let _ = typing_tx.send(GuiControl::SetTyping { done, total });
-        })
-        .await
-    })
+    command_mode::deliver(
+        &rewritten,
+        focus_target,
+        |piece| async move { platform::type_text_with_progress(&piece, 0, |_, _| {}).await },
+        |done, total| {
+            let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });
+        },
+    )
     .await?;
     info!("Command mode: replaced the selection");
     Ok(())
@@ -1858,6 +1873,39 @@ mod config_tests {
         let opts = openai_engine::options(&cfg.openai, &[]);
         assert_eq!(opts.keywords, vec!["WorkOS", "JWKS"]);
         assert_eq!(opts.languages, vec!["en"]);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use stream_engine::tests::ScriptedEngine;
+
+    #[tokio::test]
+    async fn a_stopped_or_crashed_session_leaves_no_selection_behind() {
+        for crashed in [false, true] {
+            let (cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+            let mut session = Some(RecordingSession {
+                command_selection: Some("selected text".into()),
+                start_time: Instant::now(),
+                engine: Arc::new(ScriptedEngine::answering("")),
+            });
+            let until_cancelled = |mut cancelled: tokio::sync::watch::Receiver<bool>| async move {
+                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+            };
+            let mut audio_task = Some(if crashed {
+                tokio::spawn(async { panic!("the audio task crashed") })
+            } else {
+                tokio::spawn(until_cancelled(cancelled.clone()))
+            });
+            let mut preview_task = Some(tokio::spawn(until_cancelled(cancelled.clone())));
+
+            abandon_session(&mut session, &cancel_tx, [&mut audio_task, &mut preview_task]).await;
+
+            assert!(session.is_none(), "crashed={crashed}");
+            assert!(audio_task.is_none() && preview_task.is_none());
+            assert!(*cancelled.borrow_and_update());
+        }
     }
 }
 

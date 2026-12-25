@@ -101,6 +101,10 @@ pub fn copy_to_clipboard(text: &str) -> Result<bool> {
     Ok(true)
 }
 
+pub fn command_mode_problem() -> Option<String> {
+    None
+}
+
 pub async fn read_primary_selection() -> Result<String> {
     let read = tokio::process::Command::new("wl-paste")
         .args(["--primary", "--no-newline", "--type", "text"])
