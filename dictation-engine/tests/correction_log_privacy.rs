@@ -1,19 +1,23 @@
 #![cfg(feature = "correction")]
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use correction_engine::types::TextChangeOp;
+use correction_engine::wezterm::{PaneEntry, WeztermClient};
 use correction_engine::{
     CorrectionMonitor, CorrectionStore, EventSource, InjectionContext, MockTextChangeSource,
-    MonitorConfig, TextChangeEvent,
+    MonitorConfig, TextChangeEvent, WeztermMonitor, WEZTERM_WINDOW_CLASS,
 };
 use tracing_subscriber::fmt::MakeWriter;
 
-const DICTATION: &str = "please send the privateold today";
+const DICTATION: &str = "alphaword betaword privateold gammaword";
 const SELECTED_WORD: &str = "privateold";
 const REPLY: &str = "confidentialreply document";
+const TERMINAL_DICTATION: &str = "deltaword privatecmd epsilonword";
+const TERMINAL_EDIT: &str = "deltaword privatecommand epsilonword";
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -55,7 +59,7 @@ async fn replace_a_dictated_word_with_a_reply(config: &MonitorConfig) {
         events
             .send(TextChangeEvent {
                 operation,
-                start_pos: 16,
+                start_pos: 19,
                 length: text.chars().count() as i32,
                 text: text.into(),
                 timestamp: now,
@@ -67,6 +71,45 @@ async fn replace_a_dictated_word_with_a_reply(config: &MonitorConfig) {
     let pairs = monitoring.await.unwrap();
     assert_eq!(pairs.len(), 1, "{pairs:?}");
     assert_eq!((pairs[0].original.as_str(), pairs[0].corrected.as_str()), (SELECTED_WORD, REPLY));
+}
+
+#[derive(Default)]
+struct EditedPane(AtomicBool);
+
+#[async_trait::async_trait]
+impl WeztermClient for EditedPane {
+    async fn list_panes(&self) -> anyhow::Result<Vec<PaneEntry>> {
+        Ok(vec![PaneEntry {
+            pane_id: 7,
+            is_active: true,
+            title: "fish".into(),
+            workspace: "default".into(),
+        }])
+    }
+
+    async fn get_text(&self, _pane_id: u64) -> anyhow::Result<String> {
+        let edited = self.0.swap(true, Ordering::SeqCst);
+        Ok(format!("$ {}", if edited { TERMINAL_EDIT } else { TERMINAL_DICTATION }))
+    }
+}
+
+async fn edit_a_dictated_word_in_wezterm(config: &MonitorConfig) {
+    let config = MonitorConfig { auto_promote_threshold: 1, ..config.clone() };
+    let store = CorrectionStore::load(&config).unwrap();
+    let mut monitor = WeztermMonitor::with_client(Arc::new(EditedPane::default()), store, config);
+    monitor.set_poll_interval(Duration::from_millis(100));
+    let pairs = monitor
+        .start_monitoring(InjectionContext {
+            text: TERMINAL_DICTATION.into(),
+            timestamp: Default::default(),
+            instant: Instant::now(),
+            window_class: WEZTERM_WINDOW_CLASS.into(),
+            window_pid: None,
+            window_title: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
 }
 
 #[tokio::test]
@@ -97,13 +140,16 @@ async fn correction_learning_logs_no_dictated_word_and_no_command_reply() {
     CorrectionStore::load(&config).unwrap().remove(SELECTED_WORD).unwrap();
     replace_a_dictated_word_with_a_reply(&config).await;
 
+    edit_a_dictated_word_in_wezterm(&config).await;
+
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     for expected in [
-        "Correction monitoring started for 1s (32 chars of text)",
+        "Correction monitoring started for 1s (39 chars of text)",
         "New correction recorded: 10 chars to 26 chars",
         "Correction count updated: 10 chars to 26 chars (count: 2)",
         "Auto-promoted correction to substitutions: 10 chars to 26 chars",
         "Correction auto-promoted to substitution: 10 chars to 26 chars",
+        "Correction auto-promoted to substitution: 10 chars to 14 chars",
         "Starting fresh because the corrections file has a Data error",
         "Substitution already exists: 10 chars to 26 chars",
         "Removed and blocklisted correction: 10 chars to 26 chars",
@@ -111,7 +157,7 @@ async fn correction_learning_logs_no_dictated_word_and_no_command_reply() {
     ] {
         assert!(logged.contains(expected), "missing {expected:?} in:\n{logged}");
     }
-    for word in DICTATION.split(' ').chain(REPLY.split(' ')).filter(|word| word.len() > 5) {
+    for word in [DICTATION, REPLY, TERMINAL_DICTATION, TERMINAL_EDIT].join(" ").split(' ') {
         assert!(!logged.contains(word), "found {word:?} in:\n{logged}");
     }
 }

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use dictation_config::LlmCorrectionConfig;
 use dictation_engine::command_mode::{rewrite_within, Backend};
-use dictation_engine::post_processing::CredentialCache;
+use dictation_engine::post_processing::{
+    CredentialCache, Pipeline, PipelinePass, Stage, StageContext,
+};
 
 #[tokio::test]
 async fn rewrites_that_share_a_cache_run_the_aws_cli_once() {
@@ -49,6 +51,27 @@ async fn rewrites_that_share_a_cache_run_the_aws_cli_once() {
         assert!(error.contains("could not be reached"), "{error}");
     }
     assert_eq!(run_count(), 1);
+
+    let stage_context = StageContext {
+        llm: Some(LlmCorrectionConfig {
+            model: "test-model".into(),
+            region: "invalid-region-0".into(),
+            aws_profile: "test-profile".into(),
+            timeout_ms: 10_000,
+        }),
+        llm_credentials: shared.clone(),
+        ..StageContext::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..2 {
+            let dictation =
+                Pipeline::from_stages(&[Stage::LlmCorrection], &stage_context, PipelinePass::Final);
+            assert_eq!(dictation.process("hello").unwrap(), "hello");
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_count(), 1, "each dictation must reuse the credentials");
 
     rewrite(CredentialCache::default()).await.unwrap_err();
     assert_eq!(run_count(), 2);

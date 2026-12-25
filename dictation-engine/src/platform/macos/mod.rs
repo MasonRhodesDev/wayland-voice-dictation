@@ -19,7 +19,7 @@ use crate::platform::ImeProbeOptions;
 pub use super::no_tray::spawn_tray;
 pub use control::{daemon_exe, daemon_running, send_request, serve_control, ControlServer};
 pub use focus::FocusTarget;
-pub use keyboard::type_text_with_progress;
+pub(crate) use keyboard::type_text_with_progress;
 pub use media::{pause_media_if_playing, resume_media, PausedMedia};
 pub use permissions::{missing_permissions, request_permissions};
 #[cfg(feature = "tray")]

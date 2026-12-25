@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use dictation_config::{
@@ -14,7 +14,8 @@ use crate::app_profile::AppProfile;
 use crate::control::StopSignal;
 use crate::platform::{self, FocusTarget};
 use crate::post_processing::{
-    bedrock_converse, ConverseError, CredentialCache, SanitizationProcessor, TextProcessor,
+    bedrock_converse, ConverseError, ConverseReply, CredentialCache, SanitizationProcessor,
+    TextProcessor,
 };
 
 pub const SYSTEM_PROMPT: &str = "You rewrite a passage of text as the user instructs. The user \
@@ -51,10 +52,16 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Backend {
     OpenAiCompatible { endpoint: String, model: String, api_key: Option<ApiKey> },
     Bedrock(LlmCorrectionConfig),
+}
+
+impl fmt::Debug for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
 }
 
 impl Backend {
@@ -190,6 +197,20 @@ fn bedrock_token_cap(selection: &str) -> usize {
     (selection.len() / SELECTION_BYTES_PER_CAP_TOKEN).max(BEDROCK_MIN_TOKEN_CAP)
 }
 
+fn send_with_cap(
+    cap: usize,
+    mut send: impl FnMut(usize) -> Result<ConverseReply, ConverseError>,
+) -> Result<ConverseReply, ConverseError> {
+    match send(cap) {
+        Err(ConverseError::Http { status, .. })
+            if status == reqwest::StatusCode::BAD_REQUEST && cap > BEDROCK_MIN_TOKEN_CAP =>
+        {
+            send(BEDROCK_MIN_TOKEN_CAP)
+        }
+        answer => answer,
+    }
+}
+
 fn rewrite(
     backend: &Backend,
     credentials: &CredentialCache,
@@ -203,14 +224,11 @@ fn rewrite(
             chat_completion(endpoint, model, api_key.as_ref(), &user, timeout)?
         }
         Backend::Bedrock(config) => {
-            let reply = bedrock_converse(
-                config,
-                credentials,
-                SYSTEM_PROMPT,
-                &user,
-                bedrock_token_cap(selection),
-                timeout,
-            )
+            let started = Instant::now();
+            let reply = send_with_cap(bedrock_token_cap(selection), |cap| {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                bedrock_converse(config, credentials, SYSTEM_PROMPT, &user, cap, remaining)
+            })
             .map_err(|error| anyhow!(converse_reason(&error)))?;
             check_finished(reply.stop_reason.as_deref())?;
             reply.text
@@ -237,9 +255,7 @@ fn converse_reason(error: &ConverseError) -> String {
             "no AWS credentials are available. Run `aws sso login` to refresh them".into()
         }
         ConverseError::Transport(error) => transport_reason(error).into(),
-        ConverseError::TimedOut => {
-            "the LLM backend did not finish in time, and no request was sent".into()
-        }
+        ConverseError::TimedOut => "the LLM backend did not finish in time".into(),
         ConverseError::Http { status, .. } => format!("the LLM answered HTTP {}", status.as_u16()),
         ConverseError::NotJson { .. } => "the LLM reply is not JSON".into(),
     }
@@ -546,7 +562,8 @@ mod tests {
     #[test]
     fn neither_debug_output_nor_the_description_shows_the_key_or_the_url() {
         let backend = local("http://private-host/v1", Some("private-key"));
-        assert!(!format!("{backend:?}").contains("private-key"));
+        let debug = format!("{backend:?}");
+        assert!(!debug.contains("private-key") && !debug.contains("private-host"), "{debug}");
         assert_eq!(backend.describe(), "openai_compatible (model local-model)");
     }
 
@@ -573,6 +590,29 @@ mod tests {
             "not a url",
         ] {
             assert!(!is_loopback(endpoint), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_refused_token_cap_is_retried_once_with_the_smallest_cap() {
+        let refuse = |status: u16| {
+            Err(ConverseError::Http {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                body: String::new(),
+            })
+        };
+        for (cap, status, expected) in [
+            (6000, 400, vec![6000, BEDROCK_MIN_TOKEN_CAP]),
+            (BEDROCK_MIN_TOKEN_CAP, 400, vec![BEDROCK_MIN_TOKEN_CAP]),
+            (6000, 403, vec![6000]),
+        ] {
+            let mut caps = Vec::new();
+            let answer = send_with_cap(cap, |cap| {
+                caps.push(cap);
+                refuse(status)
+            });
+            assert!(answer.is_err());
+            assert_eq!(caps, expected, "HTTP {status} for a cap of {cap}");
         }
     }
 

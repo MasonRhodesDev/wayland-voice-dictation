@@ -860,7 +860,7 @@ async fn daemon() -> Result<()> {
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
-    let command_credentials = CredentialCache::default();
+    let aws_credentials = CredentialCache::default();
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -889,7 +889,7 @@ async fn daemon() -> Result<()> {
                         | DaemonCommand::StartCommand { .. }) => {
                             let (command_selection, start_reply) = match start {
                                 DaemonCommand::StartCommand { selection, reply } => {
-                                    (Some(selection), Some(reply))
+                                    (Some(selection.into_text()), Some(reply))
                                 }
                                 _ => (None, None),
                             };
@@ -1075,7 +1075,7 @@ async fn daemon() -> Result<()> {
                             let preview_ctx = StageContext {
                                 user_dict: Some(Arc::clone(&user_dict)),
                                 word_sub: word_sub.clone(),
-                                llm: None,
+                                ..StageContext::default()
                             };
                             let mut cancel_rx_preview = cancel_tx.subscribe();
                             preview_task = Some(tokio::spawn(async move {
@@ -1103,7 +1103,7 @@ async fn daemon() -> Result<()> {
                                         ev = event_rx.recv() => {
                                             match ev {
                                                 Some(TranscriptEvent::Partial(text_raw)) => {
-                                                    debug!("preview: received partial ({} chars), forwarding UpdateTranscription", text_raw.len());
+                                                    debug!("preview: received partial ({} chars), forwarding UpdateTranscription", text_raw.chars().count());
                                                     let text_processed = match pipeline.process(&text_raw) {
                                                         Ok(processed) => processed,
                                                         Err(e) => {
@@ -1206,6 +1206,7 @@ async fn daemon() -> Result<()> {
                                         user_dict: Some(Arc::clone(&user_dict)),
                                         word_sub: word_sub.clone(),
                                         llm: Some(config.llm_correction.clone()),
+                                        llm_credentials: aws_credentials.clone(),
                                     },
                                     gui_control_tx: &gui_control_tx,
                                 },
@@ -1405,7 +1406,7 @@ async fn daemon() -> Result<()> {
                         .run_with_stop(|stop| {
                             apply_command(
                                 &config,
-                                &command_credentials,
+                                &aws_credentials,
                                 selection,
                                 instruction,
                                 focus_target.as_ref(),
@@ -1432,6 +1433,7 @@ async fn daemon() -> Result<()> {
                         user_dict: Some(Arc::clone(&user_dict)),
                         word_sub: word_sub.clone(),
                         llm: Some(config.llm_correction.clone()),
+                        llm_credentials: aws_credentials.clone(),
                     };
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
@@ -1865,6 +1867,7 @@ pub async fn transcribe_file(
         user_dict: Some(Arc::clone(&user_dict)),
         word_sub,
         llm: Some(config.llm_correction.clone()),
+        llm_credentials: CredentialCache::default(),
     };
     let processed = Pipeline::from_stages(&stages, &ctx, PipelinePass::Final).process(&raw)?;
 

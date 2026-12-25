@@ -207,13 +207,27 @@ pub(crate) async fn transcribe(
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
-        anyhow::bail!("HTTP {}: {}", status, body);
+        anyhow::bail!("{}", refusal(status, &body));
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| anyhow::anyhow!("invalid transcription response: {e}: {body}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        anyhow::anyhow!("invalid transcription response of {} bytes: {e}", body.len())
+    })?;
     let text = parsed.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     Ok(text.to_string())
+}
+
+fn refusal(status: reqwest::StatusCode, body: &str) -> String {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|answer| answer["error"]["code"].as_str().map(str::to_string))
+        .filter(|code| {
+            !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        });
+    match code {
+        Some(code) => format!("HTTP {status} ({code})"),
+        None => format!("HTTP {status}"),
+    }
 }
 
 fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>> {
@@ -273,6 +287,55 @@ mod tests {
         assert!(!supports_context_lists("whisper-1"));
         assert!(supports_prompt("whisper-1"));
         assert!(!supports_prompt("gpt-4o-transcribe-diarize"));
+    }
+
+    async fn transcription_error(status: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = OpenAiOptions {
+            transcriptions_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..OpenAiOptions::default()
+        };
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"--\r\n") {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = transcribe(&client, "test", "whisper-1", &[0; 160], 16000, &options);
+        let exchange = async { tokio::join!(request, server) };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+            .await
+            .expect("the request did not end");
+        result.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_failed_transcription_names_the_error_code_but_not_the_response_body() {
+        let refused = r#"{"error": {"code": "invalid_api_key", "message": "private text"}}"#;
+        let error = transcription_error("401 Unauthorized", refused).await;
+        assert_eq!(error, "HTTP 401 Unauthorized (invalid_api_key)");
+
+        let prose = r#"{"error": {"code": "private text"}}"#;
+        for body in [prose, r#"{"error": {"code": ""}}"#] {
+            let error = transcription_error("400 Bad Request", body).await;
+            assert_eq!(error, "HTTP 400 Bad Request");
+        }
+
+        let error = transcription_error("502 Bad Gateway", "private text").await;
+        assert_eq!(error, "HTTP 502 Bad Gateway");
+
+        let error = transcription_error("200 OK", "private text").await;
+        assert!(error.contains("invalid transcription response"), "{error}");
+        assert!(!error.contains("private"), "{error}");
     }
 
     #[test]

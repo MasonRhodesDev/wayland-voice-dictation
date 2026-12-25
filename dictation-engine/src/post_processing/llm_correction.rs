@@ -27,6 +27,8 @@ Keep everything else: the speaker's wording, tone, and profanity. Do not summari
 explain, or add anything. Reply with only the edited passage, without tags.";
 
 const MAX_GLOSSARY_TERMS: usize = 150;
+const CREDENTIALS_REFRESH_MARGIN_MINUTES: i64 = 2;
+const CREDENTIALS_WITHOUT_EXPIRY_MINUTES: i64 = 15;
 
 pub struct LlmCorrectionProcessor {
     config: LlmCorrectionConfig,
@@ -35,8 +37,12 @@ pub struct LlmCorrectionProcessor {
 }
 
 impl LlmCorrectionProcessor {
-    pub fn new(config: LlmCorrectionConfig, user_dict: Option<Arc<UserDictionary>>) -> Self {
-        Self { config, user_dict, creds: CredentialCache::default() }
+    pub fn new(
+        config: LlmCorrectionConfig,
+        user_dict: Option<Arc<UserDictionary>>,
+        creds: CredentialCache,
+    ) -> Self {
+        Self { config, user_dict, creds }
     }
 
     fn glossary(&self) -> Vec<String> {
@@ -357,15 +363,6 @@ fn load_credentials(
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Exported {
-        access_key_id: String,
-        secret_access_key: String,
-        session_token: Option<String>,
-        expiration: Option<String>,
-    }
-
     let mut cmd = Command::new("aws");
     cmd.args(["configure", "export-credentials", "--format", "process"]);
     if !config.aws_profile.trim().is_empty() {
@@ -383,19 +380,36 @@ fn load_credentials(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let e: Exported =
-        serde_json::from_slice(&out.stdout).context("parsing exported credentials")?;
-    let refresh_at = e
+    parse_exported(&out.stdout, chrono::Utc::now()).map(Some)
+}
+
+fn parse_exported(json: &[u8], now: chrono::DateTime<chrono::Utc>) -> Result<Credentials> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Exported {
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+        expiration: Option<String>,
+    }
+
+    let exported: Exported =
+        serde_json::from_slice(json).context("parsing exported credentials")?;
+    let refresh_at = exported
         .expiration
         .as_deref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc) - chrono::Duration::minutes(2));
-    Ok(Some(Credentials {
-        access_key_id: e.access_key_id,
-        secret_access_key: e.secret_access_key,
-        session_token: e.session_token,
-        refresh_at,
-    }))
+        .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok())
+        .map(|expiry| {
+            expiry.with_timezone(&chrono::Utc)
+                - chrono::Duration::minutes(CREDENTIALS_REFRESH_MARGIN_MINUTES)
+        })
+        .unwrap_or(now + chrono::Duration::minutes(CREDENTIALS_WITHOUT_EXPIRY_MINUTES));
+    Ok(Credentials {
+        access_key_id: exported.access_key_id,
+        secret_access_key: exported.secret_access_key,
+        session_token: exported.session_token,
+        refresh_at: Some(refresh_at),
+    })
 }
 
 fn uri_encode(s: &str) -> String {
@@ -570,6 +584,23 @@ mod tests {
     }
 
     #[test]
+    fn exported_credentials_without_a_usable_expiry_are_refreshed_after_a_while() {
+        let now = chrono::DateTime::parse_from_rfc3339("2030-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (expiration, minutes) in [
+            (r#", "Expiration": "2030-01-01T13:00:00Z""#, 58),
+            (r#", "Expiration": "soon""#, 15),
+            ("", 15),
+        ] {
+            let json = format!(r#"{{"AccessKeyId": "id", "SecretAccessKey": "test"{expiration}}}"#);
+            let credentials = parse_exported(json.as_bytes(), now).unwrap();
+            let expected = now + chrono::Duration::minutes(minutes);
+            assert_eq!(credentials.refresh_at, Some(expected), "{expiration}");
+        }
+    }
+
+    #[test]
     fn unconfigured_stage_reports_not_configured() {
         assert!(!LlmCorrectionConfig::default().is_configured());
     }
@@ -582,7 +613,7 @@ mod tests {
             aws_profile: "voice-dictation-nonexistent-profile".into(),
             timeout_ms: 2000,
         };
-        let p = LlmCorrectionProcessor::new(cfg, None);
+        let p = LlmCorrectionProcessor::new(cfg, None, CredentialCache::default());
         assert_eq!(p.process("hello world").unwrap(), "hello world");
     }
 }
