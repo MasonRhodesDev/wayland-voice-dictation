@@ -142,7 +142,7 @@ fn correct(
     user.push_str("\n</dictation>");
 
     let max_tokens = (text.len() / 2 + 64).clamp(64, 4096);
-    converse(config, creds_cache, SYSTEM_PROMPT, &user, max_tokens, timeout)
+    converse(config, creds_cache, SYSTEM_PROMPT, &user, max_tokens, timeout, &|| false)
         .map(|reply| reply.text)
         .map_err(ConverseError::into_detail)
 }
@@ -198,12 +198,13 @@ pub(crate) fn converse(
     user: &str,
     max_tokens: usize,
     timeout: Duration,
+    is_abandoned: &dyn Fn() -> bool,
 ) -> Result<ConverseReply, ConverseError> {
     let started = Instant::now();
-    let creds = creds_cache.get_or_load(config, started + timeout)?;
+    let creds = creds_cache.get_or_load(config, started + timeout, is_abandoned)?;
     let remaining = timeout
         .checked_sub(started.elapsed())
-        .filter(|left| !left.is_zero())
+        .filter(|left| !left.is_zero() && !is_abandoned())
         .ok_or(ConverseError::TimedOut)?;
     let body = converse_body(system, user, max_tokens);
 
@@ -291,6 +292,7 @@ impl CredentialCache {
         &self,
         config: &LlmCorrectionConfig,
         deadline: Instant,
+        is_abandoned: &dyn Fn() -> bool,
     ) -> Result<Credentials, ConverseError> {
         let cached = self.slot().clone();
         if let Some(credentials) = cached {
@@ -298,7 +300,7 @@ impl CredentialCache {
                 return Ok(credentials);
             }
         }
-        let fresh = load_credentials(config, deadline)
+        let fresh = load_credentials(config, deadline, is_abandoned)
             .map_err(ConverseError::Credentials)?
             .ok_or(ConverseError::TimedOut)?;
         *self.slot() = Some(fresh.clone());
@@ -320,7 +322,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
     })
 }
 
-fn output_before(mut command: Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+fn output_before(
+    mut command: Command,
+    deadline: Instant,
+    is_abandoned: &dyn Fn() -> bool,
+) -> std::io::Result<Option<Output>> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -337,7 +343,7 @@ fn output_before(mut command: Command, deadline: Instant) -> std::io::Result<Opt
                 return Ok(Some(Output { status, stdout, stderr }));
             }
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || is_abandoned() {
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             child.wait()?;
             return Ok(None);
@@ -349,6 +355,7 @@ fn output_before(mut command: Command, deadline: Instant) -> std::io::Result<Opt
 fn load_credentials(
     config: &LlmCorrectionConfig,
     deadline: Instant,
+    is_abandoned: &dyn Fn() -> bool,
 ) -> Result<Option<Credentials>> {
     if config.aws_profile.trim().is_empty() {
         if let (Ok(id), Ok(secret)) =
@@ -368,8 +375,8 @@ fn load_credentials(
     if !config.aws_profile.trim().is_empty() {
         cmd.args(["--profile", config.aws_profile.trim()]);
     }
-    let Some(out) =
-        output_before(cmd, deadline).context("running `aws configure export-credentials`")?
+    let Some(out) = output_before(cmd, deadline, is_abandoned)
+        .context("running `aws configure export-credentials`")?
     else {
         return Ok(None);
     };

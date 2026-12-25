@@ -183,7 +183,11 @@ pub async fn rewrite_within(
     std::thread::Builder::new()
         .name("command-mode".into())
         .spawn(move || {
-            let _ = tx.send(rewrite(&backend, &credentials, &selection, &instruction, limit));
+            let rewritten =
+                rewrite(&backend, &credentials, &selection, &instruction, limit, &|| {
+                    tx.is_closed()
+                });
+            let _ = tx.send(rewritten);
         })
         .context("spawning the command mode thread")?;
     match tokio::time::timeout(limit, rx).await {
@@ -199,11 +203,14 @@ fn bedrock_token_cap(selection: &str) -> usize {
 
 fn send_with_cap(
     cap: usize,
+    is_abandoned: &dyn Fn() -> bool,
     mut send: impl FnMut(usize) -> Result<ConverseReply, ConverseError>,
 ) -> Result<ConverseReply, ConverseError> {
     match send(cap) {
         Err(ConverseError::Http { status, .. })
-            if status == reqwest::StatusCode::BAD_REQUEST && cap > BEDROCK_MIN_TOKEN_CAP =>
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && cap > BEDROCK_MIN_TOKEN_CAP
+                && !is_abandoned() =>
         {
             send(BEDROCK_MIN_TOKEN_CAP)
         }
@@ -217,6 +224,7 @@ fn rewrite(
     selection: &str,
     instruction: &str,
     timeout: Duration,
+    is_abandoned: &dyn Fn() -> bool,
 ) -> Result<String> {
     let user = user_message(selection, instruction);
     let reply = match backend {
@@ -225,9 +233,17 @@ fn rewrite(
         }
         Backend::Bedrock(config) => {
             let started = Instant::now();
-            let reply = send_with_cap(bedrock_token_cap(selection), |cap| {
+            let reply = send_with_cap(bedrock_token_cap(selection), is_abandoned, |cap| {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                bedrock_converse(config, credentials, SYSTEM_PROMPT, &user, cap, remaining)
+                bedrock_converse(
+                    config,
+                    credentials,
+                    SYSTEM_PROMPT,
+                    &user,
+                    cap,
+                    remaining,
+                    is_abandoned,
+                )
             })
             .map_err(|error| anyhow!(converse_reason(&error)))?;
             check_finished(reply.stop_reason.as_deref())?;
@@ -369,6 +385,10 @@ pub enum CommandFailure {
     SelectionUnchanged(anyhow::Error),
     Cancelled { typed_chars: usize, total_chars: usize },
     PartlyTyped { typed_chars: usize, total_chars: usize, cause: anyhow::Error },
+}
+
+impl CommandFailure {
+    pub const CANCELLED_BEFORE_TYPING: Self = Self::Cancelled { typed_chars: 0, total_chars: 0 };
 }
 
 impl From<anyhow::Error> for CommandFailure {
@@ -556,7 +576,14 @@ mod tests {
         instruction: &str,
         timeout: Duration,
     ) -> Result<String> {
-        super::rewrite(backend, &CredentialCache::default(), selection, instruction, timeout)
+        super::rewrite(
+            backend,
+            &CredentialCache::default(),
+            selection,
+            instruction,
+            timeout,
+            &|| false,
+        )
     }
 
     #[test]
@@ -607,13 +634,29 @@ mod tests {
             (6000, 403, vec![6000]),
         ] {
             let mut caps = Vec::new();
-            let answer = send_with_cap(cap, |cap| {
+            let answer = send_with_cap(cap, &|| false, |cap| {
                 caps.push(cap);
                 refuse(status)
             });
             assert!(answer.is_err());
             assert_eq!(caps, expected, "HTTP {status} for a cap of {cap}");
         }
+    }
+
+    #[test]
+    fn a_stop_during_the_first_request_prevents_the_retry_with_a_smaller_cap() {
+        let stopped = std::cell::Cell::new(false);
+        let mut caps = Vec::new();
+        let answer = send_with_cap(6000, &|| stopped.get(), |cap| {
+            caps.push(cap);
+            stopped.set(true);
+            Err(ConverseError::Http {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                body: String::new(),
+            })
+        });
+        assert!(answer.is_err());
+        assert_eq!(caps, [6000]);
     }
 
     #[test]

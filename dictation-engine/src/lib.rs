@@ -17,6 +17,7 @@ pub mod ctc_engine;
 pub mod ctc_features;
 pub mod debug_audio;
 pub mod engine;
+mod engine_load;
 pub mod hotword_trie;
 pub mod model_selector;
 pub mod openai_engine;
@@ -34,8 +35,10 @@ mod window_detect;
 pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
-use control::{CommandQueue, ControlContext, DaemonCommand, DaemonState};
+use command_mode::{CapturedWindow, CommandFailure};
+use control::{CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState};
 use dictation_config::Config;
+use engine_load::EngineLoad;
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
@@ -51,6 +54,10 @@ struct RecordingSession {
     #[allow(dead_code)]
     start_time: Instant,
     engine: Arc<dyn StreamingEngine>,
+}
+
+fn confirms_session(session: Option<&RecordingSession>, confirm: DaemonCommand) -> bool {
+    confirm.confirms_recording(session.is_some_and(|session| session.command_selection.is_some()))
 }
 
 trait EngineConfig {
@@ -793,6 +800,7 @@ async fn daemon() -> Result<()> {
         None
     };
     let mut engine_stopped_at: Option<Instant> = None;
+    let mut engine_load = EngineLoad::default();
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
     let (command_tx, command_rx) = mpsc::channel::<DaemonCommand>(10);
@@ -800,6 +808,7 @@ async fn daemon() -> Result<()> {
 
     let _control_server = platform::serve_control(ControlContext {
         commands: command_tx.clone(),
+        stops: tokio::sync::watch::channel(()).0,
         state: state_rx,
         health: Arc::clone(&health_state),
         missing_permissions: platform::missing_permissions,
@@ -835,8 +844,10 @@ async fn daemon() -> Result<()> {
 
     device_manager.preload();
 
+    let in_command_session = Arc::new(AtomicBool::new(false));
     let _tray_handle = platform::spawn_tray(
         state_tx.subscribe(),
+        Arc::clone(&in_command_session),
         command_tx.clone(),
         backend_type,
         audio_device_name.clone(),
@@ -871,6 +882,17 @@ async fn daemon() -> Result<()> {
             DaemonState::Idle => {
                 if device_manager.check_idle_timeout() {
                     debug!("Idle timeout expired, mic released");
+                }
+
+                match engine_load.take_finished().await {
+                    Some(Ok(engine)) => {
+                        info!("Engine {} finished loading after a cancelled start", model_spec);
+                        preview_engine = Some(engine);
+                        engine_stopped_at = Some(Instant::now());
+                        health_state.engine_healthy.store(true, Ordering::Relaxed);
+                    }
+                    Some(Err(e)) => error!("Engine {} failed to load: {:#}", model_spec, e),
+                    None => {}
                 }
 
                 if let Some(stopped_at) = engine_stopped_at {
@@ -921,6 +943,8 @@ async fn daemon() -> Result<()> {
                                 continue;
                             }
                             info!("Audio capture started (pre-loaded streams)");
+                            health_state.audio_healthy.store(true, Ordering::Relaxed);
+                            in_command_session.store(command_selection.is_some(), Ordering::SeqCst);
                             let _ = gui_control_tx.send(GuiControl::SetListening);
                             if let Some(selection) = &command_selection {
                                 let _ = gui_control_tx.send(GuiControl::UpdateTranscription {
@@ -929,37 +953,42 @@ async fn daemon() -> Result<()> {
                                 });
                             }
 
-                            focus_target = platform::FocusTarget::capture().await;
+                            let prepared = commands
+                                .begin_session(&state_tx, start_reply, async {
+                                    let target = platform::FocusTarget::capture().await;
+                                    let engine = match &preview_engine {
+                                        Some(engine) => Arc::clone(engine),
+                                        None => engine_load
+                                            .finish(|| {
+                                                load_engine(
+                                                    model_spec.clone(),
+                                                    sample_rate,
+                                                    config.engine_options(&user_dict),
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| {
+                                                e.context(format!(
+                                                    "engine {model_spec} failed to load"
+                                                ))
+                                            })?,
+                                    };
+                                    Ok((target, engine))
+                                })
+                                .await;
+                            let Some((target, engine)) = prepared else {
+                                let _ = device_manager.stop();
+                                let _ = device_manager.flush();
+                                let _ = gui_control_tx.send(GuiControl::SetHidden);
+                                continue;
+                            };
+                            focus_target = target;
                             if let Some(ref target) = focus_target {
                                 info!("Captured focus target: class={}", target.class());
                             }
-
-                            if preview_engine.is_none() {
-                                match model_spec.create_streaming_engine(
-                                    sample_rate,
-                                    &config.engine_options(&user_dict),
-                                ) {
-                                    Ok(engine) => {
-                                        preview_engine = Some(engine);
-                                        health_state.engine_healthy.store(true, Ordering::Relaxed);
-                                        info!("Engine {} loaded and ready", model_spec);
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            "Cannot start recording, engine {} failed to load: {:#}",
-                                            model_spec, e
-                                        );
-                                        let _ = device_manager.stop();
-                                        let _ = gui_control_tx.send(GuiControl::SetHidden);
-                                        if let Some(reply) = start_reply {
-                                            reply.send(Err(format!(
-                                                "engine {model_spec} failed to load: {e:#}"
-                                            )));
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
+                            preview_engine = Some(Arc::clone(&engine));
+                            health_state.engine_healthy.store(true, Ordering::Relaxed);
+                            engine_stopped_at = None;
 
                             media_pause =
                                 Some(tokio::task::spawn_blocking(platform::pause_media_if_playing));
@@ -971,12 +1000,8 @@ async fn daemon() -> Result<()> {
                                     .ok()
                             }));
 
-                            health_state.audio_healthy.store(true, Ordering::Relaxed);
-                            engine_stopped_at = None;
-
-                            let engine = preview_engine.as_ref().unwrap();
                             engine.reset();
-                            let session_engine = Arc::clone(engine);
+                            let session_engine = engine;
 
                             let shows_transcript = command_selection.is_none();
                             session = Some(RecordingSession {
@@ -1159,10 +1184,6 @@ async fn daemon() -> Result<()> {
                             }));
 
                             daemon_state = DaemonState::Recording;
-                            let _ = state_tx.send(daemon_state);
-                            if let Some(reply) = start_reply {
-                                reply.send(Ok(()));
-                            }
                             info!("Entered Recording state");
                         }
                         DaemonCommand::SwitchDevice(name) => {
@@ -1188,7 +1209,13 @@ async fn daemon() -> Result<()> {
                                 "Received Retry command (retranscribe={}, model={:?}, back={})",
                                 retranscribe, model, back
                             );
+                            in_command_session.store(false, Ordering::SeqCst);
                             let _ = state_tx.send(DaemonState::Processing);
+                            if retranscribe {
+                                if let Some(Ok(engine)) = engine_load.finish_running().await {
+                                    preview_engine = Some(engine);
+                                }
+                            }
                             let corrections = &mut corrections;
                             let result = retry_last(
                                 RetryRequest {
@@ -1231,6 +1258,9 @@ async fn daemon() -> Result<()> {
                                     reply.send(Err(format!("{:#}", e)));
                                 }
                             }
+                        }
+                        DaemonCommand::StopRecording => {
+                            debug!("Ignoring StopRecording in Idle state (nothing is recording)");
                         }
                         DaemonCommand::Confirm => {
                             debug!("Ignoring Confirm in Idle state (no recording was queued)");
@@ -1275,10 +1305,7 @@ async fn daemon() -> Result<()> {
                     Ok(Some(cmd)) => match cmd {
                         confirm @ (DaemonCommand::Confirm | DaemonCommand::ConfirmCommand(_)) => {
                             info!("Received Confirm command");
-                            let is_command_session = session
-                                .as_ref()
-                                .is_some_and(|session| session.command_selection.is_some());
-                            if confirm.confirms_recording(is_command_session) {
+                            if confirms_session(session.as_ref(), confirm) {
                                 daemon_state = DaemonState::Processing;
                                 let _ = state_tx.send(daemon_state);
                             }
@@ -1401,9 +1428,10 @@ async fn daemon() -> Result<()> {
                 if let (true, Some(selection)) = (audio_buffer_len > 0, command_selection) {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
-                    let instruction = recv_final_transcript(&mut final_rx).await;
-                    let applied = commands
-                        .run_with_stop(|stop| {
+                    let applied = run_command_session(
+                        &mut commands,
+                        recv_final_transcript(&mut final_rx),
+                        |instruction, stop| {
                             apply_command(
                                 &config,
                                 &aws_credentials,
@@ -1411,13 +1439,18 @@ async fn daemon() -> Result<()> {
                                 instruction,
                                 focus_target.as_ref(),
                                 stop,
+                                |piece| async move {
+                                    platform::type_text_with_progress(&piece, 0, |_, _| {}).await
+                                },
                                 &gui_control_tx,
                             )
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
+                    session_engine.reset();
                     match applied {
                         Ok(()) => {}
-                        Err(e @ command_mode::CommandFailure::Cancelled { .. }) => warn!("{}", e),
+                        Err(e @ CommandFailure::Cancelled { .. }) => warn!("{}", e),
                         Err(e) => error!("{}", e),
                     }
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
@@ -1636,7 +1669,7 @@ async fn load_engine(
     sample_rate: u32,
     options: EngineOptions,
 ) -> Result<Arc<dyn StreamingEngine>> {
-    info!("Loading {} for retry...", spec);
+    info!("Loading {}...", spec);
     tokio::task::spawn_blocking(move || spec.create_streaming_engine(sample_rate, &options))
         .await
         .map_err(|e| anyhow::anyhow!("engine load task failed: {e}"))?
@@ -1724,18 +1757,36 @@ fn notify_in_background(message: &'static str) {
     });
 }
 
-async fn apply_command(
+async fn run_command_session<Applying>(
+    commands: &mut CommandQueue,
+    instruction: impl std::future::Future<Output = String>,
+    apply: impl FnOnce(String, control::StopSignal) -> Applying,
+) -> Result<(), CommandFailure>
+where
+    Applying: std::future::Future<Output = Result<(), CommandFailure>>,
+{
+    match commands.run_until_stopped(Confirms::Refuse, instruction).await {
+        Some(instruction) => commands.run_with_stop(|stop| apply(instruction, stop)).await,
+        None => Err(CommandFailure::CANCELLED_BEFORE_TYPING),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_command<Typing>(
     config: &Config,
     credentials: &CredentialCache,
     selection: String,
     instruction: String,
-    focus_target: Option<&platform::FocusTarget>,
+    focus_target: Option<&impl CapturedWindow>,
     stop: control::StopSignal,
+    type_text: impl FnMut(String) -> Typing,
     gui_control_tx: &broadcast::Sender<GuiControl>,
-) -> Result<(), command_mode::CommandFailure> {
-    let cancelled = command_mode::CommandFailure::Cancelled { typed_chars: 0, total_chars: 0 };
+) -> Result<(), CommandFailure>
+where
+    Typing: std::future::Future<Output = Result<()>>,
+{
     if stop.is_requested() {
-        return Err(cancelled);
+        return Err(CommandFailure::CANCELLED_BEFORE_TYPING);
     }
     let Some(window) = focus_target else {
         notify_in_background(command_mode::NO_WINDOW);
@@ -1756,7 +1807,7 @@ async fn apply_command(
     let started = Instant::now();
     let rewritten = tokio::select! {
         biased;
-        () = stop.requested() => return Err(cancelled),
+        () = stop.requested() => return Err(CommandFailure::CANCELLED_BEFORE_TYPING),
         rewritten = command_mode::rewrite_within(
             timeout,
             backend,
@@ -1771,15 +1822,9 @@ async fn apply_command(
         started.elapsed().as_millis()
     );
 
-    command_mode::deliver(
-        &rewritten,
-        window,
-        &stop,
-        |piece| async move { platform::type_text_with_progress(&piece, 0, |_, _| {}).await },
-        |done, total| {
-            let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });
-        },
-    )
+    command_mode::deliver(&rewritten, window, &stop, type_text, |done, total| {
+        let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });
+    })
     .await?;
     info!("Command mode: replaced the selection");
     Ok(())
@@ -1985,6 +2030,125 @@ mod session_tests {
             assert!(audio_task.is_none() && preview_task.is_none());
             assert!(*cancelled.borrow_and_update());
         }
+    }
+}
+
+#[cfg(test)]
+mod command_session_tests {
+    use super::*;
+    use dictation_config::CommandModeConfig;
+    use std::future::Future;
+    use stream_engine::tests::ScriptedEngine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct ActiveWindow;
+
+    impl CapturedWindow for ActiveWindow {
+        fn class(&self) -> &str {
+            "foot"
+        }
+
+        async fn refocus(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn is_active(&self) -> bool {
+            true
+        }
+    }
+
+    async fn within_seconds<Work: Future>(work: Work) -> Work::Output {
+        tokio::time::timeout(Duration::from_secs(5), work).await.expect("the work did not end")
+    }
+
+    fn queue() -> (mpsc::Sender<DaemonCommand>, CommandQueue) {
+        let (tx, rx) = mpsc::channel(4);
+        (tx, CommandQueue::new(rx))
+    }
+
+    #[test]
+    fn only_a_command_session_accepts_a_command_confirm() {
+        for (selection, confirmed) in [(Some("selected text"), true), (None, false)] {
+            let session = RecordingSession {
+                command_selection: selection.map(str::to_string),
+                start_time: Instant::now(),
+                engine: Arc::new(ScriptedEngine::answering("")),
+            };
+            let (reply, mut answer) = control::CommandReply::new();
+            let confirm = DaemonCommand::ConfirmCommand(reply);
+            assert_eq!(confirms_session(Some(&session), confirm), confirmed);
+            assert_eq!(answer.try_recv().unwrap().is_ok(), confirmed);
+            assert!(confirms_session(Some(&session), DaemonCommand::Confirm));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_transcription_ends_the_session_without_applying_it() {
+        let (tx, mut commands) = queue();
+        let session = run_command_session(&mut commands, std::future::pending(), |_, _| async {
+            panic!("a cancelled command was applied")
+        });
+        let stop = tx.send(DaemonCommand::StopRecording);
+        let (ended, sent) = within_seconds(async { tokio::join!(session, stop) }).await;
+        sent.unwrap();
+        assert!(matches!(ended, Err(CommandFailure::Cancelled { typed_chars: 0, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_rewrite_returns_at_once_and_the_late_reply_is_not_typed() {
+        let llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            command_mode: CommandModeConfig {
+                backend: "openai_compatible".into(),
+                endpoint: format!("http://{}/v1", llm.local_addr().unwrap()),
+                model: "local-model".into(),
+                ..CommandModeConfig::default()
+            },
+            ..Config::default()
+        };
+        let (gui, _shown) = broadcast::channel(16);
+        let credentials = CredentialCache::default();
+        let (tx, mut commands) = queue();
+        let mut typed = Vec::new();
+
+        let session = run_command_session(
+            &mut commands,
+            async { "make it formal".to_string() },
+            |instruction, stop| {
+                apply_command(
+                    &config,
+                    &credentials,
+                    "hey guys".into(),
+                    instruction,
+                    Some(&ActiveWindow),
+                    stop,
+                    |piece| {
+                        typed.push(piece);
+                        async { Ok(()) }
+                    },
+                    &gui,
+                )
+            },
+        );
+        let stop_once_asked = async {
+            let (mut request, _) = llm.accept().await.unwrap();
+            assert_ne!(request.read(&mut [0; 1024]).await.unwrap(), 0);
+            tx.send(DaemonCommand::StopRecording).await.unwrap();
+            request
+        };
+        let (ended, mut request) =
+            within_seconds(async { tokio::join!(session, stop_once_asked) }).await;
+        assert!(matches!(ended, Err(CommandFailure::Cancelled { typed_chars: 0, .. })));
+
+        let reply = r#"{"choices":[{"message":{"content":"Dear team"}}]}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = request.write_all(answer.as_bytes()).await;
+        let _ = within_seconds(request.read_to_end(&mut Vec::new())).await;
+        assert!(typed.is_empty(), "{typed:?}");
     }
 }
 

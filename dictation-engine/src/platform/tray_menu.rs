@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -20,6 +23,7 @@ pub enum TrayEntry {
 
 pub struct TrayModel {
     pub state: DaemonState,
+    pub in_command_session: Arc<AtomicBool>,
     pub devices: Vec<DeviceInfo>,
     pub selected_device: Option<String>,
 }
@@ -39,7 +43,7 @@ impl TrayModel {
             },
             TrayEntry::Item {
                 label: "Cancel",
-                enabled: self.state == DaemonState::Recording,
+                enabled: self.can_cancel(),
                 action: TrayAction::Daemon(DaemonCommand::StopRecording),
             },
             TrayEntry::Separator,
@@ -68,6 +72,14 @@ impl TrayModel {
                 action: TrayAction::Daemon(DaemonCommand::Shutdown),
             },
         ]
+    }
+
+    fn can_cancel(&self) -> bool {
+        match self.state {
+            DaemonState::Idle => false,
+            DaemonState::Recording => true,
+            DaemonState::Processing => self.in_command_session.load(Ordering::SeqCst),
+        }
     }
 
     fn selected_index(&self) -> usize {
@@ -128,6 +140,7 @@ mod tests {
     fn model(state: DaemonState) -> TrayModel {
         TrayModel {
             state,
+            in_command_session: Arc::default(),
             devices: vec![device("usb-mic", "USB Microphone"), device("builtin", "Built-in")],
             selected_device: None,
         }
@@ -198,7 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn processing_disables_confirm_and_cancel() {
+    fn a_command_can_be_cancelled_while_it_is_processed() {
+        let model = model(DaemonState::Processing);
+        model.in_command_session.store(true, Ordering::SeqCst);
+        let entries = items(&model);
+        assert!(!entries[0].1);
+        assert_eq!(entries[1], ("Cancel", true, TrayAction::Daemon(DaemonCommand::StopRecording)));
+    }
+
+    #[test]
+    fn processing_a_dictation_disables_confirm_and_cancel() {
         let entries = items(&model(DaemonState::Processing));
         assert_eq!(entries[0], ("Confirm", false, TrayAction::Daemon(DaemonCommand::Confirm)));
         assert!(!entries[1].1);
