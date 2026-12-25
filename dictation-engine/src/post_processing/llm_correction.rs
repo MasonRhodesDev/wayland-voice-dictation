@@ -1,4 +1,4 @@
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -8,6 +8,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+use super::llm_client::{truncate, with_deadline};
 use super::TextProcessor;
 use crate::user_dictionary::UserDictionary;
 
@@ -56,20 +57,16 @@ impl TextProcessor for LlmCorrectionProcessor {
         let started = Instant::now();
         let timeout = Duration::from_millis(self.config.timeout_ms.max(100));
 
-        let (tx, rx) = mpsc::channel();
         let config = self.config.clone();
         let creds = Arc::clone(&self.creds);
         let input = text.to_string();
         let glossary = self.glossary();
-        std::thread::Builder::new()
-            .name("llm-correction".into())
-            .spawn(move || {
-                let _ = tx.send(correct(&config, &creds, &input, &glossary, timeout));
-            })
-            .context("spawning llm-correction thread")?;
+        let reply = with_deadline("llm-correction", timeout, move || {
+            correct(&config, &creds, &input, &glossary, timeout)
+        });
 
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(corrected)) => match accept_correction(text, &corrected) {
+        match reply {
+            Ok(corrected) => match accept_correction(text, &corrected) {
                 Some(out) => {
                     info!("llm_correction: {} ms", started.elapsed().as_millis());
                     Ok(out)
@@ -80,15 +77,8 @@ impl TextProcessor for LlmCorrectionProcessor {
                     Ok(text.to_string())
                 }
             },
-            Ok(Err(e)) => {
+            Err(e) => {
                 warn!("llm_correction failed, keeping original text: {e:#}");
-                Ok(text.to_string())
-            }
-            Err(_) => {
-                warn!(
-                    "llm_correction timed out after {} ms; keeping original text",
-                    timeout.as_millis()
-                );
                 Ok(text.to_string())
             }
         }
@@ -185,10 +175,6 @@ fn correct(
         .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>())
         .unwrap_or_default();
     Ok(out)
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 
 #[derive(Debug, Clone)]

@@ -241,7 +241,7 @@
         {
           "id": "parakeet",
           "label": "Parakeet Stages",
-          "description": "Stages for local Parakeet models. Declared default: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing.",
+          "description": "Stages for local Parakeet models. Declared default: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing, not even LLM Formatting.",
           "type": "string",
           "default": "default",
           "ui_widget": "text_input"
@@ -249,7 +249,7 @@
         {
           "id": "openai",
           "label": "OpenAI Stages",
-          "description": "Stages for OpenAI models. Declared default: none, because hosted output is already punctuated and uses keywords for vocabulary. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing.",
+          "description": "Stages for OpenAI models. Declared default: none, because hosted output is already punctuated and uses keywords for vocabulary. Comma-separated stages from: acronyms, punctuation, word_substitution, fuzzy_vocab, grammar, llm_correction. 'default' uses what the engine declares; 'none' runs nothing, not even LLM Formatting.",
           "type": "string",
           "default": "default",
           "ui_widget": "text_input"
@@ -353,6 +353,88 @@
           "min": 500,
           "max": 15000,
           "ui_widget": "number_input"
+        }
+      ]
+    },
+    {
+      "id": "llm_backend",
+      "title": "Local LLM Backend",
+      "description": "An OpenAI-compatible chat server for LLM Formatting, such as a llama.cpp server or Ollama. The default URL is this machine, so nothing leaves it unless you point the URL elsewhere.",
+      "fields": [
+        {
+          "id": "url",
+          "label": "Server URL",
+          "description": "Base URL, e.g. http://127.0.0.1:8080 (llama.cpp) or http://127.0.0.1:11434 (Ollama). /v1/chat/completions is appended unless the URL already ends with it.",
+          "type": "string",
+          "default": "http://127.0.0.1:8080",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "model",
+          "label": "Model",
+          "description": "Model name sent with each request. Ollama needs it; a llama.cpp server ignores it.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "api_key_env",
+          "label": "API Key Variable",
+          "description": "Name of an environment variable holding a bearer token for the server. Empty sends no token, which is right for local servers.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        }
+      ]
+    },
+    {
+      "id": "llm_format",
+      "title": "LLM Formatting",
+      "description": "Optional llm_format stage after the rule stages: the Local LLM Backend removes fillers and false starts and fixes punctuation and casing. On a timeout, an error, or a reply that adds or reorders a word, drops more than fillers, changes the layout, or changes a dictionary word, the rule-pipeline text is typed instead.",
+      "fields": [
+        {
+          "id": "enabled",
+          "label": "Enabled",
+          "description": "Run the formatting stage for every engine whose Pipeline list is not 'none'. Off by default. When off, the stage never runs, even if a Pipeline list names it.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "timeout_ms",
+          "label": "Timeout",
+          "description": "Milliseconds to wait for the model before typing the unformatted text.",
+          "type": "number",
+          "default": 1500,
+          "min": 200,
+          "max": 10000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "max_dropped_words",
+          "label": "Max Dropped Words",
+          "description": "How many words besides fillers (um, uh) and repeated words a reply may delete. A reply that deletes more, deletes a negation such as not or never, adds or reorders a word, or adds line breaks, tabs, quotes or markup, is discarded.",
+          "type": "number",
+          "default": 1,
+          "min": 0,
+          "max": 10,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "soft_fillers",
+          "label": "Remove Soft Fillers",
+          "description": "Also let the model remove like, so, okay, you know and I mean without counting them against Max Dropped Words. Off by default, because these words often carry meaning.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "skip_categories",
+          "label": "Skip Categories",
+          "description": "Comma-separated app categories that skip the stage: terminal, browser, editor, chat, general.",
+          "type": "string",
+          "default": "terminal",
+          "ui_widget": "text_input"
         }
       ]
     }

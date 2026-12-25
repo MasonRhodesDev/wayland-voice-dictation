@@ -10,6 +10,8 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
+    pub llm_backend: LlmBackendConfig,
+    pub llm_format: LlmFormatConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +137,69 @@ impl LlmCorrectionConfig {
     }
 }
 
+pub const DEFAULT_LLM_BACKEND_URL: &str = "http://127.0.0.1:8080";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmBackendConfig {
+    pub url: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+impl Default for LlmBackendConfig {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_LLM_BACKEND_URL.to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+        }
+    }
+}
+
+impl LlmBackendConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmFormatConfig {
+    pub enabled: bool,
+    pub timeout_ms: u64,
+    pub max_dropped_words: u32,
+    pub soft_fillers: bool,
+    pub skip_categories: String,
+}
+
+pub const LLM_FORMAT_TIMEOUT_MS_RANGE: (u64, u64) = (200, 10_000);
+pub const LLM_FORMAT_MAX_DROPPED_WORDS_RANGE: (u32, u32) = (0, 10);
+
+impl Default for LlmFormatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_ms: 1500,
+            max_dropped_words: 1,
+            soft_fillers: false,
+            skip_categories: "terminal".to_string(),
+        }
+    }
+}
+
+impl LlmFormatConfig {
+    pub fn timeout_ms(&self) -> u64 {
+        let (min, max) = LLM_FORMAT_TIMEOUT_MS_RANGE;
+        self.timeout_ms.clamp(min, max)
+    }
+
+    pub fn max_dropped_words(&self) -> usize {
+        let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
+        self.max_dropped_words.clamp(min, max) as usize
+    }
+}
+
 #[derive(Debug)]
 pub enum LoadError {
     NoHome,
@@ -229,6 +294,66 @@ mod tests {
         assert_eq!(Config::default().daemon.recent_utterances, DEFAULT_RECENT_UTTERANCES);
         let off = Config::parse("[daemon]\nrecent_utterances = 0\n").unwrap();
         assert_eq!(off.daemon.recent_utterances, 0);
+    }
+
+    #[test]
+    fn llm_format_is_off_and_local_by_default() {
+        let cfg = Config::default();
+        assert!(!cfg.llm_format.enabled);
+        assert_eq!(cfg.llm_backend.url, "http://127.0.0.1:8080");
+        assert!(cfg.llm_backend.api_key_env.is_empty());
+    }
+
+    #[test]
+    fn llm_backend_reads_as_an_inline_table() {
+        let cfg = Config::parse(
+            "llm_backend = { url = \"http://127.0.0.1:11434\", model = \"qwen2.5:3b\" }\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.llm_backend.url, "http://127.0.0.1:11434");
+        assert_eq!(cfg.llm_backend.model, "qwen2.5:3b");
+    }
+
+    #[test]
+    fn llm_format_timeout_is_clamped_to_the_schema_range() {
+        let low = Config::parse("[llm_format]\ntimeout_ms = 0\n").unwrap();
+        let high = Config::parse("[llm_format]\ntimeout_ms = 999999\n").unwrap();
+        assert_eq!(low.llm_format.timeout_ms(), 200);
+        assert_eq!(high.llm_format.timeout_ms(), 10_000);
+    }
+
+    #[test]
+    fn llm_format_max_dropped_words_is_clamped_to_the_schema_range() {
+        let high = Config::parse("[llm_format]\nmax_dropped_words = 1000\n").unwrap();
+        assert_eq!(high.llm_format.max_dropped_words(), 10);
+        assert_eq!(Config::default().llm_format.max_dropped_words(), 1);
+        assert!(!Config::default().llm_format.soft_fillers);
+    }
+
+    #[test]
+    fn schema_defaults_match_code_defaults() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
+        let defaults = toml::Value::try_from(Config::default()).unwrap();
+        for section in ["llm_backend", "llm_format"] {
+            let fields =
+                schema["sections"].as_array().unwrap().iter().find(|s| s["id"] == section).unwrap()
+                    ["fields"]
+                    .as_array()
+                    .unwrap();
+            for field in fields {
+                let key = field["id"].as_str().unwrap();
+                let code = &defaults[section][key];
+                let declared = &field["default"];
+                let same = match code {
+                    toml::Value::String(s) => declared.as_str() == Some(s.as_str()),
+                    toml::Value::Integer(i) => declared.as_i64() == Some(*i),
+                    toml::Value::Boolean(b) => declared.as_bool() == Some(*b),
+                    _ => false,
+                };
+                assert!(same, "{section}.{key}: schema {declared} vs code {code}");
+            }
+        }
     }
 
     #[test]
