@@ -23,7 +23,7 @@ pub use super::no_tray::spawn_tray;
 pub use control::{daemon_exe, daemon_running, send_request, serve_control, ControlServer};
 pub use focus::FocusTarget;
 pub use ime_probe::run as run_ime_probe;
-pub use keyboard::type_text_with_progress;
+pub(crate) use keyboard::type_text_with_progress;
 #[cfg(feature = "tray")]
 pub use tray::spawn_tray;
 

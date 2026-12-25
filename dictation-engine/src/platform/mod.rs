@@ -30,20 +30,23 @@ mod no_tray;
 mod text_edits;
 #[cfg(feature = "tray")]
 mod tray_menu;
+mod typing;
 
 #[cfg(feature = "correction")]
 pub use correction::CorrectionLearning;
 pub use idle::{inhibit_idle, IdleInhibitor};
+pub(crate) use imp::type_text_with_progress;
 pub use imp::{
     audio_hotplug_dir, check_runtime_dependencies, command_mode_problem, copy_to_clipboard,
     daemon_exe, daemon_running, missing_permissions, notify_ready, notify_user, notify_watchdog,
     pause_media_if_playing, read_primary_selection, request_permissions, resume_media, run_daemon,
-    run_ime_probe, send_request, serve_control, spawn_overlay, spawn_tray, type_text_with_progress,
-    wezterm_install, ControlServer, FocusTarget, PausedMedia, SERVICE_RESTART_HINT,
-    SERVICE_START_HINT, SERVICE_STATUS_HINT, TERMINAL_WORD_DELAY_MS,
+    run_ime_probe, send_request, serve_control, spawn_overlay, spawn_tray, wezterm_install,
+    ControlServer, FocusTarget, PausedMedia, SERVICE_RESTART_HINT, SERVICE_START_HINT,
+    SERVICE_STATUS_HINT, TERMINAL_WORD_DELAY_MS,
 };
 #[cfg(not(feature = "correction"))]
 pub use no_correction::CorrectionLearning;
+pub use typing::type_words;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permission {

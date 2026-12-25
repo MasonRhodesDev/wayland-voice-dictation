@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -52,7 +53,7 @@ pub enum DaemonCommand {
     SwitchDevice(Option<String>),
     SnapshotCorrection,
     Retry { retranscribe: bool, model: Option<String>, back: u32, reply: RetryReply },
-    StartCommand { selection: String, reply: CommandReply },
+    StartCommand { selection: Selection, reply: CommandReply },
     ConfirmCommand(CommandReply),
 }
 
@@ -72,6 +73,27 @@ impl DaemonCommand {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Selection(String);
+
+impl Selection {
+    pub fn into_text(self) -> String {
+        self.0
+    }
+}
+
+impl From<String> for Selection {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl fmt::Debug for Selection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} characters>", self.0.chars().count())
     }
 }
 
@@ -336,7 +358,7 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
         ));
     }
     info!("Command mode: captured a selection of {} characters", selection.chars().count());
-    ask(ctx, |reply| DaemonCommand::StartCommand { selection, reply }).await
+    ask(ctx, |reply| DaemonCommand::StartCommand { selection: selection.into(), reply }).await
 }
 
 async fn ask(
@@ -670,7 +692,8 @@ pub(crate) mod tests {
             let Some(DaemonCommand::StartCommand { selection, reply }) = rx.recv().await else {
                 panic!("expected a command start");
             };
-            assert_eq!(selection, "hey guys");
+            assert_eq!(format!("{selection:?}"), "<8 characters>");
+            assert_eq!(selection.into_text(), "hey guys");
             reply.send(Ok(()));
         });
         assert_eq!(answer, ControlReply::Toggled { from: DaemonState::Idle });
@@ -825,7 +848,7 @@ pub(crate) mod tests {
     async fn a_command_start_during_a_rewrite_is_refused_and_not_kept() {
         let (tx, mut commands) = queue();
         let (reply, answer) = CommandReply::new();
-        let start = DaemonCommand::StartCommand { selection: "text".into(), reply };
+        let start = DaemonCommand::StartCommand { selection: "text".to_string().into(), reply };
         tx.send(start).await.unwrap();
         assert!(commands.run_with_stop(|_| async { answer.await.is_err() }).await);
         drop(tx);

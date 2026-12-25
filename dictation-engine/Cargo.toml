@@ -67,6 +67,7 @@ rust-platform-kit = { version = "0.2", default-features = false, features = ["pe
 async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 rustls = { version = "0.23", default-features = false }
 tempfile = "3"
 

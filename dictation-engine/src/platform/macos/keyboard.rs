@@ -3,40 +3,24 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use tracing::debug;
 
+use crate::platform::typing::{refuse_in_unit_tests, type_words};
 use crate::platform::utf16::utf16_chunks;
 
 const MAX_UTF16_PER_EVENT: usize = 20;
 const CHUNK_DELAY: Duration = Duration::from_millis(5);
 
-pub async fn type_text_with_progress(
+pub(crate) async fn type_text_with_progress(
     text: &str,
     word_delay_ms: u64,
-    mut on_progress: impl FnMut(usize, usize),
+    on_progress: impl FnMut(usize, usize),
 ) -> Result<()> {
-    debug!("Typing {} characters", text.chars().count());
+    refuse_in_unit_tests()?;
     if !super::permissions::can_post_events() {
         return Err(anyhow!("{}", super::permissions::accessibility()));
     }
-
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let total = words.len();
-    on_progress(0, total);
-
-    if word_delay_ms > 0 {
-        for (i, word) in words.iter().enumerate() {
-            let chunk = if i == 0 { (*word).to_string() } else { format!(" {}", word) };
-            type_string(&chunk).await?;
-            on_progress(i + 1, total);
-            tokio::time::sleep(Duration::from_millis(word_delay_ms)).await;
-        }
-    } else {
-        type_string(text).await?;
-        on_progress(total, total);
-    }
-
-    Ok(())
+    type_words(text, word_delay_ms, on_progress, |chunk| async move { type_string(&chunk).await })
+        .await
 }
 
 async fn type_string(text: &str) -> Result<()> {

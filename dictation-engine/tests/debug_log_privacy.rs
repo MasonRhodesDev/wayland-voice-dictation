@@ -5,7 +5,7 @@ use std::time::Duration;
 use dictation_engine::chunking::{
     transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult,
 };
-use dictation_engine::platform::type_text_with_progress;
+use dictation_engine::platform::type_words;
 use dictation_engine::stream_engine::{
     transcribe_samples, LocalEngineDriver, LocalModel, StreamingEngine, TranscriptEvent,
 };
@@ -107,9 +107,7 @@ async fn debug_logs_hold_no_transcribed_typed_or_observed_text() {
     #[cfg(feature = "correction")]
     observe_a_private_field_edit().await;
 
-    let no_programs = tempfile::tempdir().unwrap();
-    std::env::set_var("PATH", no_programs.path());
-    let _ = type_text_with_progress("private reply", 0, |_, _| {}).await;
+    type_words("private reply", 0, |_, _| {}, |_| async { Ok(()) }).await.unwrap();
 
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let mut expected_lines = vec![
