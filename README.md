@@ -490,7 +490,7 @@ voice-dictation diagnose
 
 `status` shows whether the daemon is running, its state, and the health of the overlay, engine and audio. When the model is missing or its API key is not set, the engine line gives the reason. When dictation cannot start for any reason, including a missing macOS permission, `start` and `toggle` print the reason as an error. `diagnose` lists audio devices and model files, and warns when the client and the daemon run different binaries or when more than one `voice-dictation` is on `PATH`.
 
-**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they add partial transcripts, the spoken instructions of command mode and typed text, including command mode replies, but only as lengths and not as text. `debug` also saves the audio and transcript of each plain dictation to `/tmp/voice-dictation-debug`, but not those of command mode.
+**Logs.** The daemon logs warnings and errors by default. Set `RUST_LOG=info` (or `debug`) in its environment, the same way as `OPENAI_API_KEY` above, for more. These logs contain private text. At `info` they include the final transcript of each dictation. At `debug` they add partial transcripts, the spoken instructions of command mode and typed text, including command mode replies, but only as lengths and not as text. Correction learning logs the words it compares only as lengths too. `debug` also saves the audio and transcript of each plain dictation to `/tmp/voice-dictation-debug`, but not those of command mode.
 
 ```bash
 # Linux

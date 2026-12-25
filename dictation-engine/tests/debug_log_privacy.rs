@@ -61,7 +61,7 @@ async fn observe_a_private_field_edit() {
     let store = CorrectionStore::empty(config.clone());
     let monitor = CorrectionMonitor::with_source(Arc::new(source), store, config);
     let monitoring = monitor.start_monitoring(InjectionContext {
-        text: "dictated".into(),
+        text: "private dictation".into(),
         timestamp: Default::default(),
         instant: now,
         window_class: "editor".into(),
