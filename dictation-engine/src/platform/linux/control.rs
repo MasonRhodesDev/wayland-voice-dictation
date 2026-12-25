@@ -248,7 +248,7 @@ mod tests {
 
         let proxy = proxy(&client).await.unwrap();
         let raw: (String, String, String) = proxy.call("HealthCheck", &()).await.unwrap();
-        assert_eq!(raw, ("unavailable".into(), "not loaded".into(), "idle".into()));
+        assert_eq!(raw, ("healthy".into(), "not loaded".into(), "idle".into()));
     }
 
     #[tokio::test]

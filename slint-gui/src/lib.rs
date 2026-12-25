@@ -192,6 +192,7 @@ fn spawn_channel_listener(
                             }
                             GuiControl::SetHidden => {
                                 state.gui_state = GuiState::Hidden;
+                                state.transcription.clear();
                             }
                             GuiControl::SetListening => {
                                 state.gui_state = GuiState::Listening;
@@ -574,6 +575,35 @@ mod idle_tests {
                 WaitDecision::Frame(Duration::from_millis(16))
             );
         }
+    }
+
+    #[test]
+    fn hiding_the_overlay_forgets_the_text_it_showed() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (controls, control_rx) = broadcast::channel(8);
+        let (_spectrum, spectrum_rx) = broadcast::channel(8);
+        let (status_tx, mut statuses) = mpsc::channel(8);
+        let shared = Arc::new(RwLock::new(SharedState::new(AppearancePreference::default())));
+        spawn_channel_listener(
+            control_rx,
+            spectrum_rx,
+            shared.clone(),
+            status_tx,
+            runtime.handle().clone(),
+            UiClock::new(WakeHandle::new(|| {})),
+        );
+
+        let text = "Rewrite: selected text".to_string();
+        controls
+            .send(GuiControl::UpdateTranscription { text: text.clone(), is_final: false })
+            .unwrap();
+        controls.send(GuiControl::SetListening).unwrap();
+        runtime.block_on(statuses.recv()).unwrap();
+        assert_eq!(shared.read().unwrap().transcription, text);
+
+        controls.send(GuiControl::SetHidden).unwrap();
+        runtime.block_on(statuses.recv()).unwrap();
+        assert_eq!(shared.read().unwrap().transcription, "");
     }
 
     #[test]

@@ -216,6 +216,13 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     if let Some(problem) = (hooks.window_problem)().await {
         return ControlReply::Error(problem);
     }
+    if !ctx.health.gui_healthy.load(Ordering::Relaxed) {
+        return ControlReply::Error(
+            "command mode shows the selected text in the overlay before it is sent, and the \
+             overlay is not running"
+                .into(),
+        );
+    }
     let selection = match (hooks.read_selection)().await {
         Ok(selection) => selection,
         Err(e) => return ControlReply::Error(format!("cannot read the selected text: {e:#}")),
@@ -303,10 +310,12 @@ pub(crate) mod tests {
     ) -> (ControlContext, mpsc::Receiver<DaemonCommand>, watch::Sender<DaemonState>) {
         let (commands, command_rx) = mpsc::channel(4);
         let (state_tx, state) = watch::channel(DaemonState::Idle);
+        let health = HealthState::new();
+        health.gui_healthy.store(true, Ordering::Relaxed);
         let ctx = ControlContext {
             commands,
             state,
-            health: Arc::new(HealthState::new()),
+            health: Arc::new(health),
             missing_permissions,
             model_problem: Arc::new(|| None),
             command_mode: command_mode_off(),
@@ -518,6 +527,17 @@ pub(crate) mod tests {
             handle(ControlRequest::Command, &ctx).await,
             ControlReply::Error("no window".into())
         );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn command_is_refused_without_reading_the_selection_when_no_overlay_can_show_it() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        let reads = Arc::new(AtomicUsize::new(0));
+        ctx.command_mode = command_mode_on("text", Arc::clone(&reads));
+        ctx.health.gui_healthy.store(false, Ordering::Relaxed);
+        assert!(matches!(handle(ControlRequest::Command, &ctx).await, ControlReply::Error(_)));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert!(rx.try_recv().is_err());
     }
