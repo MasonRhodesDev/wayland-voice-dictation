@@ -361,7 +361,11 @@ where
         match transcribe_fn(chunk) {
             Ok(text) => {
                 if !text.is_empty() {
-                    debug!("transcribe_chunked: chunk {} -> '{}'", chunk_num, text);
+                    debug!(
+                        "transcribe_chunked: chunk {} -> {} chars",
+                        chunk_num,
+                        text.chars().count()
+                    );
                     results.push(text);
                 }
             }

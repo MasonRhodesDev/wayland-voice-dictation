@@ -14,10 +14,8 @@ use std::sync::Arc;
 pub use acronym::AcronymProcessor;
 pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
-pub use llm_correction::LlmCorrectionProcessor;
-pub(crate) use llm_correction::{
-    converse as bedrock_converse, ConverseError, Credentials as BedrockCredentials,
-};
+pub(crate) use llm_correction::{converse as bedrock_converse, ConverseError};
+pub use llm_correction::{CredentialCache, LlmCorrectionProcessor};
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;

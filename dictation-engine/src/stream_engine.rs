@@ -242,7 +242,11 @@ fn run_worker(model: Arc<dyn LocalModel>, shared: WorkerShared, ctrl_rx: Receive
                 };
                 match transcribe_catching_panics(model.as_ref(), &audio) {
                     Ok(text) => {
-                        debug!("driver: final at {} samples -> {:?}", audio.len(), text);
+                        debug!(
+                            "driver: final at {} samples -> {} chars",
+                            audio.len(),
+                            text.chars().count()
+                        );
                         emit(&event_tx, TranscriptEvent::Final(text));
                     }
                     Err(e) => emit(
@@ -272,7 +276,11 @@ fn run_worker(model: Arc<dyn LocalModel>, shared: WorkerShared, ctrl_rx: Receive
                     match transcribe_catching_panics(model.as_ref(), &audio) {
                         Ok(text) => {
                             transcribed_len.store(cur, Ordering::SeqCst);
-                            debug!("driver: partial at {} samples -> {:?}", cur, text);
+                            debug!(
+                                "driver: partial at {} samples -> {} chars",
+                                cur,
+                                text.chars().count()
+                            );
                             emit(&event_tx, TranscriptEvent::Partial(text));
                         }
                         Err(e) => emit(

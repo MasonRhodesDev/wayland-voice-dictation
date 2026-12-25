@@ -15,7 +15,7 @@ pub async fn type_text_with_progress(
     word_delay_ms: u64,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<()> {
-    debug!("Typing text: {}", text);
+    debug!("Typing {} characters", text.chars().count());
     if !super::permissions::can_post_events() {
         return Err(anyhow!("{}", super::permissions::accessibility()));
     }

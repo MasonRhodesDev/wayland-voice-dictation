@@ -1,6 +1,6 @@
 use std::fmt;
 use std::future::Future;
-use std::sync::Mutex;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,7 +14,7 @@ use crate::app_profile::AppProfile;
 use crate::control::StopSignal;
 use crate::platform::{self, FocusTarget};
 use crate::post_processing::{
-    bedrock_converse, BedrockCredentials, ConverseError, SanitizationProcessor, TextProcessor,
+    bedrock_converse, ConverseError, CredentialCache, SanitizationProcessor, TextProcessor,
 };
 
 pub const SYSTEM_PROMPT: &str = "You rewrite a passage of text as the user instructs. The user \
@@ -25,7 +25,8 @@ passage: no tags, no quotes, no preamble, no explanation.";
 
 const MAX_PREVIEW_CHARS: usize = 30;
 
-const BEDROCK_MAX_TOKENS: usize = 4096;
+const BEDROCK_MIN_TOKEN_CAP: usize = 4096;
+const SELECTION_BYTES_PER_CAP_TOKEN: usize = 2;
 
 pub const NO_WINDOW: &str = "command mode found no window to type the reply into, so nothing was \
 sent. It can identify windows only on Hyprland";
@@ -35,9 +36,24 @@ const MAX_CHARS_PER_WINDOW_CHECK: usize = 32;
 const MULTI_LINE_SAFE_CLASSES: [&str; 4] =
     ["libreoffice-writer", "mousepad", "org.gnome.TextEditor", "org.xfce.mousepad"];
 
+#[derive(Clone, PartialEq)]
+pub struct ApiKey(String);
+
+impl From<String> for ApiKey {
+    fn from(key: String) -> Self {
+        Self(key)
+    }
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Backend {
-    OpenAiCompatible { endpoint: String, model: String, api_key: Option<String> },
+    OpenAiCompatible { endpoint: String, model: String, api_key: Option<ApiKey> },
     Bedrock(LlmCorrectionConfig),
 }
 
@@ -72,7 +88,7 @@ impl Backend {
                     None
                 } else {
                     match env(key_var).filter(|key| !key.is_empty()) {
-                        Some(key) => Some(key),
+                        Some(key) => Some(ApiKey(key)),
                         None => {
                             return Err(format!(
                                 "command mode reads its API key from {key_var}, which is not set \
@@ -104,8 +120,8 @@ impl Backend {
 
     pub fn describe(&self) -> String {
         match self {
-            Backend::OpenAiCompatible { endpoint, model, .. } => {
-                format!("{COMMAND_BACKEND_OPENAI_COMPATIBLE} {endpoint} (model {model})")
+            Backend::OpenAiCompatible { model, .. } => {
+                format!("{COMMAND_BACKEND_OPENAI_COMPATIBLE} (model {model})")
             }
             Backend::Bedrock(config) => {
                 format!("{COMMAND_BACKEND_BEDROCK} {} (model {})", config.region, config.model)
@@ -152,6 +168,7 @@ pub fn user_message(selection: &str, instruction: &str) -> String {
 pub async fn rewrite_within(
     limit: Duration,
     backend: Backend,
+    credentials: CredentialCache,
     selection: String,
     instruction: String,
 ) -> Result<String> {
@@ -159,7 +176,7 @@ pub async fn rewrite_within(
     std::thread::Builder::new()
         .name("command-mode".into())
         .spawn(move || {
-            let _ = tx.send(rewrite(&backend, &selection, &instruction, limit));
+            let _ = tx.send(rewrite(&backend, &credentials, &selection, &instruction, limit));
         })
         .context("spawning the command mode thread")?;
     match tokio::time::timeout(limit, rx).await {
@@ -169,8 +186,13 @@ pub async fn rewrite_within(
     }
 }
 
+fn bedrock_token_cap(selection: &str) -> usize {
+    (selection.len() / SELECTION_BYTES_PER_CAP_TOKEN).max(BEDROCK_MIN_TOKEN_CAP)
+}
+
 fn rewrite(
     backend: &Backend,
+    credentials: &CredentialCache,
     selection: &str,
     instruction: &str,
     timeout: Duration,
@@ -178,15 +200,15 @@ fn rewrite(
     let user = user_message(selection, instruction);
     let reply = match backend {
         Backend::OpenAiCompatible { endpoint, model, api_key } => {
-            chat_completion(endpoint, model, api_key.as_deref(), &user, timeout)?
+            chat_completion(endpoint, model, api_key.as_ref(), &user, timeout)?
         }
         Backend::Bedrock(config) => {
             let reply = bedrock_converse(
                 config,
-                &Mutex::new(None::<BedrockCredentials>),
+                credentials,
                 SYSTEM_PROMPT,
                 &user,
-                BEDROCK_MAX_TOKENS,
+                bedrock_token_cap(selection),
                 timeout,
             )
             .map_err(|error| anyhow!(converse_reason(&error)))?;
@@ -215,7 +237,9 @@ fn converse_reason(error: &ConverseError) -> String {
             "no AWS credentials are available. Run `aws sso login` to refresh them".into()
         }
         ConverseError::Transport(error) => transport_reason(error).into(),
-        ConverseError::TimedOut => "the time limit passed before the LLM request was sent".into(),
+        ConverseError::TimedOut => {
+            "the LLM backend did not finish in time, and no request was sent".into()
+        }
         ConverseError::Http { status, .. } => format!("the LLM answered HTTP {}", status.as_u16()),
         ConverseError::NotJson { .. } => "the LLM reply is not JSON".into(),
     }
@@ -233,10 +257,19 @@ fn check_finished(reason: Option<&str>) -> Result<()> {
     }
 }
 
+fn is_loopback(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
 fn chat_completion(
     endpoint: &str,
     model: &str,
-    api_key: Option<&str>,
+    api_key: Option<&ApiKey>,
     user: &str,
     timeout: Duration,
 ) -> Result<String> {
@@ -250,14 +283,16 @@ fn chat_completion(
         "stream": false,
     });
     let transport = |error: reqwest::Error| anyhow!(transport_reason(&error));
-    let client = reqwest::blocking::Client::builder()
+    let mut client = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(transport)?;
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback(endpoint) {
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(transport)?;
     let mut request =
         client.post(endpoint).header("content-type", "application/json").body(body.to_string());
-    if let Some(key) = api_key {
+    if let Some(ApiKey(key)) = api_key {
         request = request.bearer_auth(key);
     }
     let response = request.send().map_err(transport)?;
@@ -493,11 +528,61 @@ mod tests {
         Backend::OpenAiCompatible {
             endpoint: endpoint.to_string(),
             model: "local-model".to_string(),
-            api_key: api_key.map(str::to_string),
+            api_key: api_key.map(|key| ApiKey(key.to_string())),
         }
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn rewrite(
+        backend: &Backend,
+        selection: &str,
+        instruction: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        super::rewrite(backend, &CredentialCache::default(), selection, instruction, timeout)
+    }
+
+    #[test]
+    fn neither_debug_output_nor_the_description_shows_the_key_or_the_url() {
+        let backend = local("http://private-host/v1", Some("private-key"));
+        assert!(!format!("{backend:?}").contains("private-key"));
+        assert_eq!(backend.describe(), "openai_compatible (model local-model)");
+    }
+
+    #[test]
+    fn only_loopback_endpoints_count_as_loopback() {
+        for endpoint in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST./v1",
+            "http://llm.localhost/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.8.8.8/v1",
+            "https://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+        ] {
+            assert!(is_loopback(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "http://192.0.2.1/v1",
+            "http://[2001:db8::1]/v1",
+            "https://example.com/localhost",
+            "http://localhost.example.com/v1",
+            "http://127.0.0.1.example.com/v1",
+            "http://localhost@example.com/v1",
+            "not a url",
+        ] {
+            assert!(!is_loopback(endpoint), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn the_bedrock_cap_grows_with_the_selection_and_never_drops_below_4096() {
+        assert_eq!(bedrock_token_cap("short"), 4096);
+        assert_eq!(bedrock_token_cap(&"a".repeat(4000)), 4096);
+        assert_eq!(bedrock_token_cap(&"a".repeat(100_000)), 50_000);
+        assert_eq!(bedrock_token_cap(&"\u{6587}".repeat(100_000)), 150_000);
+    }
 
     #[test]
     fn sends_exactly_the_system_prompt_selection_and_instruction() {
@@ -597,7 +682,7 @@ mod tests {
             Ok(Backend::OpenAiCompatible {
                 endpoint: "http://localhost:1/v1".into(),
                 model: "m".into(),
-                api_key: Some("k".into()),
+                api_key: Some(ApiKey("k".into())),
             })
         );
     }
@@ -708,7 +793,14 @@ mod tests {
             let _ = released.recv();
         });
         let started = std::time::Instant::now();
-        let result = rewrite_within(limit, local(&url, None), "a".into(), "b".into()).await;
+        let result = rewrite_within(
+            limit,
+            local(&url, None),
+            CredentialCache::default(),
+            "a".into(),
+            "b".into(),
+        )
+        .await;
         let elapsed = started.elapsed();
         drop(release);
         server.join().unwrap();

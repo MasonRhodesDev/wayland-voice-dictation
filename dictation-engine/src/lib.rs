@@ -39,8 +39,8 @@ use dictation_config::Config;
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
-    Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext, StageSwitches,
-    TextProcessor, WordSubstitutionProcessor,
+    CredentialCache, Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext,
+    StageSwitches, TextProcessor, WordSubstitutionProcessor,
 };
 use recent_utterances::RecentUtterances;
 use stream_engine::{StreamingEngine, TranscriptEvent};
@@ -860,6 +860,7 @@ async fn daemon() -> Result<()> {
     let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
+    let command_credentials = CredentialCache::default();
     let mut restart_requested = false;
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -1112,7 +1113,7 @@ async fn daemon() -> Result<()> {
                                                     };
 
                                                     if !pipeline.is_empty() && text_raw != text_processed {
-                                                        debug!("[Preview] Raw: '{}' -> Processed: '{}'", text_raw, text_processed);
+                                                        debug!("[Preview] {} raw chars -> {} processed chars", text_raw.chars().count(), text_processed.chars().count());
                                                     }
 
                                                     if text_processed != last_text {
@@ -1404,6 +1405,7 @@ async fn daemon() -> Result<()> {
                         .run_with_stop(|stop| {
                             apply_command(
                                 &config,
+                                &command_credentials,
                                 selection,
                                 instruction,
                                 focus_target.as_ref(),
@@ -1722,6 +1724,7 @@ fn notify_in_background(message: &'static str) {
 
 async fn apply_command(
     config: &Config,
+    credentials: &CredentialCache,
     selection: String,
     instruction: String,
     focus_target: Option<&platform::FocusTarget>,
@@ -1752,9 +1755,13 @@ async fn apply_command(
     let rewritten = tokio::select! {
         biased;
         () = stop.requested() => return Err(cancelled),
-        rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction) => {
-            rewritten?
-        }
+        rewritten = command_mode::rewrite_within(
+            timeout,
+            backend,
+            credentials.clone(),
+            selection,
+            instruction,
+        ) => rewritten?,
     };
     info!(
         "Command mode: rewrite of {} characters arrived in {} ms",
