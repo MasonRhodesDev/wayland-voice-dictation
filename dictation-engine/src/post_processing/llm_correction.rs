@@ -126,6 +126,43 @@ fn correct(
 
     let max_tokens = (text.len() / 2 + 64).clamp(64, 4096);
     converse(config, creds_cache, SYSTEM_PROMPT, &user, max_tokens, timeout)
+        .map(|reply| reply.text)
+        .map_err(ConverseError::into_detail)
+}
+
+pub(crate) struct ConverseReply {
+    pub text: String,
+    pub stop_reason: Option<String>,
+}
+
+pub(crate) enum ConverseError {
+    Credentials(anyhow::Error),
+    Transport(reqwest::Error),
+    TimedOut,
+    Http { status: reqwest::StatusCode, body: String },
+    NotJson { body: String },
+}
+
+impl From<reqwest::Error> for ConverseError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl ConverseError {
+    fn into_detail(self) -> anyhow::Error {
+        match self {
+            Self::Credentials(error) => error,
+            Self::Transport(error) => error.into(),
+            Self::TimedOut => anyhow!("timed out before the request was sent"),
+            Self::Http { status, body } => {
+                anyhow!("Bedrock HTTP {status}: {}", truncate(&body, 300))
+            }
+            Self::NotJson { body } => {
+                anyhow!("invalid Converse response: {}", truncate(&body, 300))
+            }
+        }
+    }
 }
 
 fn converse_body(system: &str, user: &str, max_tokens: usize) -> String {
@@ -144,8 +181,13 @@ pub(crate) fn converse(
     user: &str,
     max_tokens: usize,
     timeout: Duration,
-) -> Result<String> {
-    let creds = cached_credentials(config, creds_cache)?;
+) -> Result<ConverseReply, ConverseError> {
+    let started = Instant::now();
+    let creds = cached_credentials(config, creds_cache).map_err(ConverseError::Credentials)?;
+    let remaining = timeout
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or(ConverseError::TimedOut)?;
     let body = converse_body(system, user, max_tokens);
 
     let host = format!("bedrock-runtime.{}.amazonaws.com", config.region);
@@ -174,7 +216,10 @@ pub(crate) fn converse(
         secret_key: &creds.secret_access_key,
     });
 
-    let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(remaining)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut req = client.post(format!("https://{host}{path}")).header("authorization", auth);
     for (k, v) in &headers {
         if k != "host" {
@@ -190,15 +235,21 @@ pub(crate) fn converse(
                 *slot = None;
             }
         }
-        bail!("Bedrock HTTP {status}: {}", truncate(&text_body, 300));
+        return Err(ConverseError::Http { status, body: text_body });
     }
-    let parsed: serde_json::Value = serde_json::from_str(&text_body)
-        .with_context(|| format!("invalid Converse response: {}", truncate(&text_body, 300)))?;
-    let out = parsed["output"]["message"]["content"]
+    parse_converse_reply(text_body)
+}
+
+fn parse_converse_reply(body: String) -> Result<ConverseReply, ConverseError> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Err(ConverseError::NotJson { body });
+    };
+    let text = parsed["output"]["message"]["content"]
         .as_array()
         .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>())
         .unwrap_or_default();
-    Ok(out)
+    let stop_reason = parsed["stopReason"].as_str().map(str::to_string);
+    Ok(ConverseReply { text, stop_reason })
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -418,6 +469,23 @@ mod tests {
         assert_eq!(body["system"][0]["text"], "sys");
         assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
         assert_eq!(body["inferenceConfig"]["maxTokens"], 512);
+    }
+
+    #[test]
+    fn converse_replies_carry_their_text_and_stop_reason() {
+        let body = serde_json::json!({
+            "output": { "message": { "content": [{ "text": "one " }, { "text": "two" }] } },
+            "stopReason": "max_tokens",
+        });
+        let Ok(reply) = parse_converse_reply(body.to_string()) else {
+            panic!("expected a reply");
+        };
+        assert_eq!(reply.text, "one two");
+        assert_eq!(reply.stop_reason.as_deref(), Some("max_tokens"));
+        assert!(matches!(
+            parse_converse_reply("<html>".into()),
+            Err(ConverseError::NotJson { .. })
+        ));
     }
 
     #[test]

@@ -1357,18 +1357,11 @@ async fn daemon() -> Result<()> {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let instruction = recv_final_transcript(&mut final_rx).await;
-                    let profile = match &focus_target {
-                        Some(target) => app_profile::AppProfile::from_window_class(target.class()),
-                        None => app_profile::AppProfile::for_category(
-                            window_detect::AppCategory::General,
-                        ),
-                    };
                     if let Err(e) = apply_command(
                         &config,
                         selection,
                         instruction,
                         focus_target.as_ref(),
-                        &profile,
                         &gui_control_tx,
                     )
                     .await
@@ -1661,7 +1654,6 @@ async fn apply_command(
     selection: String,
     instruction: String,
     focus_target: Option<&platform::FocusTarget>,
-    profile: &app_profile::AppProfile,
     gui_control_tx: &broadcast::Sender<GuiControl>,
 ) -> Result<()> {
     let instruction = instruction.trim().to_string();
@@ -1677,25 +1669,19 @@ async fn apply_command(
     );
     let timeout = Duration::from_millis(config.command_mode.timeout_ms.max(1000));
     let started = Instant::now();
-    let rewritten = tokio::task::spawn_blocking(move || {
-        command_mode::rewrite(&backend, &selection, &instruction, timeout)
-    })
-    .await??;
+    let rewritten = command_mode::rewrite_within(timeout, backend, selection, instruction).await?;
     info!(
         "Command mode: rewrite of {} characters arrived in {} ms",
         rewritten.chars().count(),
         started.elapsed().as_millis()
     );
 
-    let sanitizer = SanitizationProcessor::new(profile.sanitization.clone(), profile.category);
-    let typed = command_mode::for_target(&sanitizer.process(&rewritten)?, profile.category);
-
-    if let Some(target) = focus_target {
-        target.refocus().await.ok();
-    }
     let typing_tx = gui_control_tx.clone();
-    platform::type_text_with_progress(&typed, profile.word_delay_ms, move |done, total| {
-        let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+    command_mode::deliver(&rewritten, focus_target, |text, word_delay_ms| async move {
+        platform::type_text_with_progress(&text, word_delay_ms, move |done, total| {
+            let _ = typing_tx.send(GuiControl::SetTyping { done, total });
+        })
+        .await
     })
     .await?;
     info!("Command mode: replaced the selection");

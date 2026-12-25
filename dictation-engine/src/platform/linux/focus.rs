@@ -54,6 +54,10 @@ impl FocusTarget {
         Ok(())
     }
 
+    pub fn is_same_window(&self, other: &Self) -> bool {
+        self.address == other.address && self.pid == other.pid
+    }
+
     pub fn class(&self) -> &str {
         &self.class
     }
@@ -76,6 +80,19 @@ mod tests {
 
         assert_eq!(target.class(), "firefox");
         assert_eq!(target.pid(), Some(4242));
+    }
+
+    #[test]
+    fn another_window_of_the_same_app_is_not_the_same_window() {
+        let window = |address: &str, pid: u32| {
+            FocusTarget::from_active_window(&format!(
+                r#"{{"address": "{address}", "class": "kitty", "pid": {pid}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(window("0x1", 10).is_same_window(&window("0x1", 10)));
+        assert!(!window("0x1", 10).is_same_window(&window("0x2", 10)));
+        assert!(!window("0x1", 10).is_same_window(&window("0x1", 11)));
     }
 
     #[test]
