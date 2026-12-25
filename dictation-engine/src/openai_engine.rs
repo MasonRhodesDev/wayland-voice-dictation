@@ -336,6 +336,47 @@ mod tests {
         assert!(!error.contains("private"), "{error}");
     }
 
+    #[tokio::test]
+    async fn an_abandoned_transcript_does_not_reach_the_next_session() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = OpenAiEngine {
+            api_key: "test".into(),
+            model: "whisper-1".into(),
+            sample_rate: 16000,
+            options: OpenAiOptions {
+                transcriptions_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                ..OpenAiOptions::default()
+            },
+            buffer: Arc::default(),
+            event_tx: Arc::default(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let mut abandoned = engine.subscribe();
+        engine.process_audio(&[0; 160]).unwrap();
+        engine.finish();
+        let (mut request, _) =
+            tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+
+        engine.reset();
+        let mut next = engine.subscribe();
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n\
+                      {\"text\": \"old\"}";
+        let mut received = Vec::new();
+        while !received.ends_with(b"--\r\n") {
+            let read = request.read_buf(&mut received);
+            let bytes = tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
+            assert_ne!(bytes, 0);
+        }
+        request.write_all(answer.as_bytes()).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), abandoned.recv()).await;
+        assert!(matches!(event, Ok(Some(TranscriptEvent::Final(ref text))) if text == "old"));
+        assert!(next.try_recv().is_err());
+    }
+
     #[test]
     fn encode_wav_has_riff_header_and_data() {
         let wav = encode_wav(&[0, 1, -1, 100, -100], 16000).unwrap();
