@@ -321,9 +321,11 @@ where
     }
 
     if let Some(window) = window {
-        window.refocus().await.context("the captured window could not be focused again")?;
         if !window.is_active().await {
-            bail!("the captured window is no longer the active one");
+            let _ = window.refocus().await;
+            if !window.is_active().await {
+                bail!("the captured window is no longer the active one");
+            }
         }
     }
     type_text(text, profile.word_delay_ms).await
@@ -340,6 +342,7 @@ fn single_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
@@ -619,8 +622,10 @@ mod tests {
 
     struct FakeWindow {
         class: &'static str,
-        refocuses: bool,
-        active: bool,
+        active: Cell<bool>,
+        refocus_succeeds: bool,
+        refocus_activates: bool,
+        refocus_calls: Cell<usize>,
     }
 
     impl CapturedWindow for FakeWindow {
@@ -629,7 +634,11 @@ mod tests {
         }
 
         async fn refocus(&self) -> Result<()> {
-            if self.refocuses {
+            self.refocus_calls.set(self.refocus_calls.get() + 1);
+            if self.refocus_activates {
+                self.active.set(true);
+            }
+            if self.refocus_succeeds {
                 Ok(())
             } else {
                 bail!("no such window")
@@ -637,12 +646,27 @@ mod tests {
         }
 
         async fn is_active(&self) -> bool {
-            self.active
+            self.active.get()
         }
     }
 
     fn focused(class: &'static str) -> FakeWindow {
-        FakeWindow { class, refocuses: true, active: true }
+        FakeWindow {
+            class,
+            active: Cell::new(true),
+            refocus_succeeds: false,
+            refocus_activates: false,
+            refocus_calls: Cell::new(0),
+        }
+    }
+
+    fn unfocused(refocus_succeeds: bool, refocus_activates: bool) -> FakeWindow {
+        FakeWindow {
+            active: Cell::new(false),
+            refocus_succeeds,
+            refocus_activates,
+            ..focused("foot")
+        }
     }
 
     async fn typed_into(window: Option<&FakeWindow>, text: &str) -> (Result<()>, Option<String>) {
@@ -694,18 +718,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_typed_when_the_refocus_fails() {
-        let window = FakeWindow { refocuses: false, ..focused("foot") };
+    async fn an_active_window_is_typed_into_without_a_refocus() {
+        let window = focused("foot");
         let (result, typed) = typed_into(Some(&window), "text").await;
-        assert!(result.is_err());
-        assert_eq!(typed, None);
+        result.unwrap();
+        assert_eq!(typed.as_deref(), Some("text"));
+        assert_eq!(window.refocus_calls.get(), 0);
     }
 
     #[tokio::test]
-    async fn nothing_is_typed_when_another_window_is_active() {
-        let window = FakeWindow { active: false, ..focused("org.gnome.TextEditor") };
-        let (result, typed) = typed_into(Some(&window), "text").await;
-        assert!(result.unwrap_err().to_string().contains("no longer the active one"));
-        assert_eq!(typed, None);
+    async fn a_window_that_a_refocus_activates_is_typed_into_whatever_the_refocus_reports() {
+        for refocus_succeeds in [true, false] {
+            let window = unfocused(refocus_succeeds, true);
+            let (result, typed) = typed_into(Some(&window), "text").await;
+            result.unwrap();
+            assert_eq!(typed.as_deref(), Some("text"));
+            assert_eq!(window.refocus_calls.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_typed_when_another_window_stays_active() {
+        for refocus_succeeds in [true, false] {
+            let window = unfocused(refocus_succeeds, false);
+            let (result, typed) = typed_into(Some(&window), "text").await;
+            assert!(result.unwrap_err().to_string().contains("no longer the active one"));
+            assert_eq!(typed, None);
+        }
     }
 }
