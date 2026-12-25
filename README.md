@@ -237,7 +237,7 @@ Press `Super+V` to start recording and again to type the transcription. `Super+S
 | `toggle` | Start recording when idle, confirm when recording |
 | `start` | Start recording |
 | `confirm` | Stop recording, transcribe and type the text |
-| `stop` | Cancel the recording without typing anything |
+| `stop` | Cancel the recording without typing anything. In [command mode](#command-mode) it also cancels a rewrite you have confirmed, and stops the typing of the reply. |
 | `command` | Hyprland only: rewrite the selected text from a spoken instruction. Run it once to record the instruction and again to apply it (see [Command mode](#command-mode)). |
 | `status` | Show whether the daemon is running, its state, and the health of the overlay, engine and audio |
 | `retry` | Type the last dictation again into the focused window, run from a keybind (`--retranscribe`, `--model`, `--back N`) |
@@ -424,10 +424,12 @@ bind = SUPER SHIFT, C, exec, voice-dictation command
 To rewrite text:
 
 1. Select the text with the mouse or the keyboard. The daemon reads the primary selection, which most apps set as soon as you select text. It can still hold old text or text from another window, so check the preview in the next step.
-2. Press the key and say what to change, for example "make this more formal". While you speak, the overlay shows `Rewrite: ` and the first 30 characters of the selected text instead of the live transcript. If that is not the text you meant, cancel with `voice-dictation stop`, and nothing is sent.
-3. Press the key again to confirm. The daemon transcribes the instruction, sends it with the whole selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
+2. Press the key and say what to change, for example "make this more formal". While you speak, the overlay shows `Rewrite: ` and up to the first 30 characters of the selected text instead of the live transcript. If that is not the text you meant, cancel with `voice-dictation stop`, and the selected text is not sent.
+3. Press the key again to confirm. `voice-dictation toggle` and `voice-dictation confirm` confirm it too. The daemon transcribes the instruction, sends it with the whole selection to the backend, and types the reply. The reply replaces the text only while that text is still selected in a field you can edit. If nothing is selected any more, the reply is still typed, at the cursor.
 
-`voice-dictation stop` cancels only until you confirm. Command mode refuses to start while the overlay is not running, because then it could not show you the text.
+`voice-dictation stop` also cancels after you confirm. If the daemon is still transcribing the instruction, it sends and types nothing. If it is waiting for the reply, it types nothing, but the backend may already have the text. If it is typing the reply, the piece in progress finishes and the rest is not typed, so the selection may be partly replaced.
+
+Command mode refuses to start while the overlay is not running, because then it could not show you the text.
 
 Command mode types only into the window you started in, and `hyprctl` is how it identifies that window. On other compositors, or when Hyprland reports no active window, it refuses to run. It then sends and types nothing, and shows a desktop notification with the reason.
 
