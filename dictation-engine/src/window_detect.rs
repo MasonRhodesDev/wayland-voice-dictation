@@ -1,22 +1,38 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AppCategory {
     Terminal,
     Browser,
     Editor,
     Chat,
+    Email,
     #[default]
     General,
 }
 
 impl AppCategory {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "terminal" | "term" => AppCategory::Terminal,
-            "browser" | "web" => AppCategory::Browser,
-            "editor" | "code" => AppCategory::Editor,
-            "chat" | "messaging" => AppCategory::Chat,
-            _ => AppCategory::General,
+    pub const ALL: [AppCategory; 6] = [
+        AppCategory::Terminal,
+        AppCategory::Editor,
+        AppCategory::Chat,
+        AppCategory::Browser,
+        AppCategory::Email,
+        AppCategory::General,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AppCategory::Terminal => "terminal",
+            AppCategory::Browser => "browser",
+            AppCategory::Editor => "editor",
+            AppCategory::Chat => "chat",
+            AppCategory::Email => "email",
+            AppCategory::General => "general",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let wanted = s.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|c| c.name() == wanted)
     }
 }
 
@@ -30,13 +46,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_from_str() {
-        assert_eq!(AppCategory::from_str("terminal"), AppCategory::Terminal);
-        assert_eq!(AppCategory::from_str("TERMINAL"), AppCategory::Terminal);
-        assert_eq!(AppCategory::from_str("term"), AppCategory::Terminal);
-        assert_eq!(AppCategory::from_str("browser"), AppCategory::Browser);
-        assert_eq!(AppCategory::from_str("editor"), AppCategory::Editor);
-        assert_eq!(AppCategory::from_str("chat"), AppCategory::Chat);
-        assert_eq!(AppCategory::from_str("anything"), AppCategory::General);
+    fn parse_accepts_every_name_in_any_case() {
+        for category in AppCategory::ALL {
+            assert_eq!(AppCategory::parse(category.name()), Some(category));
+            assert_eq!(
+                AppCategory::parse(&format!(" {} ", category.name().to_uppercase())),
+                Some(category)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_unknown_names() {
+        assert_eq!(AppCategory::parse("chta"), None);
+        assert_eq!(AppCategory::parse(""), None);
     }
 }
