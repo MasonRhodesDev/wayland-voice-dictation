@@ -236,6 +236,17 @@ impl CommandQueue {
         self.deferred.insert(earlier_exits, exit);
     }
 
+    fn drop_deferred_recordings(&mut self) {
+        self.deferred.retain(|command| {
+            !matches!(
+                command,
+                DaemonCommand::StartRecording
+                    | DaemonCommand::Confirm
+                    | DaemonCommand::ConfirmCommand(_)
+            )
+        });
+    }
+
     async fn run<Work: Future>(
         &mut self,
         confirms: Confirms,
@@ -252,6 +263,7 @@ impl CommandQueue {
             };
             match command {
                 DaemonCommand::StopRecording => {
+                    self.drop_deferred_recordings();
                     stop.send_replace(true);
                 }
                 DaemonCommand::Shutdown | DaemonCommand::Restart => {
@@ -995,6 +1007,53 @@ pub(crate) mod tests {
             let kept = Some(command).filter(|command| *command != DaemonCommand::StopRecording);
             assert_eq!(commands.recv().await, kept);
         }
+    }
+
+    async fn left_after_a_cancelled_start(sent: Vec<DaemonCommand>) -> Vec<DaemonCommand> {
+        let (tx, mut commands) = queue();
+        for command in sent {
+            tx.send(command).await.unwrap();
+        }
+        drop(tx);
+        let state = watch::channel(DaemonState::Idle).0;
+        let loading = std::future::pending::<anyhow::Result<()>>();
+        let started = within_seconds(commands.begin_session(&state, None, loading)).await;
+        assert!(started.is_none());
+        let mut left = Vec::new();
+        while let Some(command) = commands.recv().await {
+            left.push(command);
+        }
+        left
+    }
+
+    #[tokio::test]
+    async fn a_second_start_sent_before_a_stop_does_not_start_again_after_it() {
+        let sent = vec![
+            DaemonCommand::StartRecording,
+            DaemonCommand::SnapshotCorrection,
+            DaemonCommand::StopRecording,
+        ];
+        assert_eq!(left_after_a_cancelled_start(sent).await, [DaemonCommand::SnapshotCorrection]);
+    }
+
+    #[tokio::test]
+    async fn a_confirm_sent_before_a_stop_does_not_act_on_a_later_session() {
+        let (reply, answer) = CommandReply::new();
+        let sent = vec![
+            DaemonCommand::Confirm,
+            DaemonCommand::ConfirmCommand(reply),
+            DaemonCommand::StopRecording,
+            DaemonCommand::StartRecording,
+        ];
+        assert_eq!(left_after_a_cancelled_start(sent).await, [DaemonCommand::StartRecording]);
+        assert!(answer.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_start_and_confirm_sent_after_a_stop_are_kept() {
+        let later = [DaemonCommand::StartRecording, DaemonCommand::Confirm];
+        let sent = [vec![DaemonCommand::StopRecording], later.to_vec()].concat();
+        assert_eq!(left_after_a_cancelled_start(sent).await, later);
     }
 
     #[tokio::test]

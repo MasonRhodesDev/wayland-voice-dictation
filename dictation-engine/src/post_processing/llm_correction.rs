@@ -608,6 +608,28 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_call_with_cached_credentials_stops_before_the_request() {
+        let config = LlmCorrectionConfig {
+            model: "test-model".into(),
+            region: "not a host name".into(),
+            aws_profile: "test-profile".into(),
+            timeout_ms: 5000,
+        };
+        let cached = CredentialCache(Arc::new(Mutex::new(Some(Credentials {
+            access_key_id: "id".into(),
+            secret_access_key: "test".into(),
+            session_token: None,
+            refresh_at: None,
+        }))));
+        let call = |abandoned: bool| {
+            let timeout = Duration::from_secs(5);
+            converse(&config, &cached, "system", "user", 64, timeout, &|| abandoned)
+        };
+        assert!(matches!(call(false), Err(ConverseError::Transport(e)) if e.is_builder()));
+        assert!(matches!(call(true), Err(ConverseError::TimedOut)));
+    }
+
+    #[test]
     fn unconfigured_stage_reports_not_configured() {
         assert!(!LlmCorrectionConfig::default().is_configured());
     }
