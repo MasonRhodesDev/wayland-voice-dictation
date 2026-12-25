@@ -8,7 +8,7 @@ Voice dictation for Linux Wayland desktops and macOS. Press a key to start recor
 - **NVIDIA Parakeet TDT 0.6b v3** through ONNX Runtime, with a live preview while you speak. Parakeet CTC models are also supported.
 - **Opt-in OpenAI engines.** `openai:<model>` sends audio to OpenAI with your `OPENAI_API_KEY`. The realtime model streams a live preview.
 - **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and an optional LLM correction pass.
-- **Command mode.** Select text, speak an instruction such as "make this more formal", and an LLM of your choice rewrites the selection. It is off by default and works on Linux only (see [Command mode](#command-mode)).
+- **Command mode.** Select text, speak an instruction such as "make this more formal", and an LLM of your choice rewrites the selection. It is off by default and works only on Hyprland (see [Command mode](#command-mode)).
 - **Per-app behaviour.** Text typed into terminals is escaped so the shell does not expand it, and the original window is refocused before typing.
 - **Correction learning.** After typing, the daemon watches for edits you make to the text. A fix you repeat becomes a word substitution.
 - **Overlay and tray.** A transparent overlay shows the recording state and the live text. A tray or menu bar icon offers device selection and daemon controls.
@@ -63,7 +63,7 @@ Optional:
 
 - `playerctl` to pause and resume media
 - `wl-clipboard`: the final text is also copied with `wl-copy`, so it survives an interrupted typing run. [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
-- Hyprland (`hyprctl`) for window refocus and terminal detection
+- Hyprland (`hyprctl`) for window refocus and terminal detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
 - `wezterm` for correction learning inside wezterm
 
@@ -238,7 +238,7 @@ Press `Super+V` to start recording and again to type the transcription. `Super+S
 | `start` | Start recording |
 | `confirm` | Stop recording, transcribe and type the text |
 | `stop` | Cancel the recording without typing anything |
-| `command` | Linux only: rewrite the selected text from a spoken instruction. Run it once to record the instruction and again to apply it (see [Command mode](#command-mode)). |
+| `command` | Hyprland only: rewrite the selected text from a spoken instruction. Run it once to record the instruction and again to apply it (see [Command mode](#command-mode)). |
 | `status` | Show whether the daemon is running, its state, and the health of the overlay, engine and audio |
 | `retry` | Type the last dictation again into the focused window, run from a keybind (`--retranscribe`, `--model`, `--back N`) |
 | `config` | Open the configuration editor in the terminal |
@@ -400,7 +400,7 @@ An empty `model` turns the stage off. On a timeout, an expired credential, or a 
 
 ### Command mode
 
-Command mode rewrites text you have selected. It works on Linux only and stays off until you set a backend:
+Command mode rewrites text you have selected. It works only on Hyprland and stays off until you set a backend:
 
 ```toml
 [command_mode]
@@ -429,11 +429,13 @@ To rewrite text:
 
 `voice-dictation stop` cancels while you are still speaking.
 
-On Hyprland, the daemon checks before typing that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It does not check again while it types, so do not switch windows until the reply is finished. If Hyprland reported no active window when you started, there is no check, and the reply goes to whichever window has focus. On other compositors it types into whichever window has focus when the reply arrives.
+Command mode types only into the window you started in, and `hyprctl` is how it identifies that window. On other compositors, or when Hyprland reports no active window, it refuses to run. It then sends and types nothing, and shows a desktop notification with the reason.
 
-The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks, and only on Hyprland, where the daemon can tell which app it types into.
+Before typing, the daemon checks that the window you started in is active. If another window is active, it tries to refocus the original one, and types nothing if that fails. It types the reply in pieces of at most 32 characters and checks the window again before each piece. If you switch windows while it types, it stops and does not switch back. A piece that is already being typed can still land in the new window. The selection may then be partly replaced, and the daemon logs how many characters it had typed.
 
-In a terminal, and in every window the daemon cannot identify, it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply. On compositors other than Hyprland that applies to every app, so rewritten prose can contain `\!`.
+The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks.
+
+In the terminals listed under [Per-app behaviour](#per-app-behaviour), it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply.
 
 If the backend fails, times out or cuts the reply short, nothing is typed and the daemon logs the reason.
 
@@ -461,7 +463,7 @@ When recording starts, the daemon notes the focused window: through `hyprctl act
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
-On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) treats an unknown target as a terminal instead, so its reply gets the backslashes from step 2.
+On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) refuses to run there.
 
 ### Correction learning
 
