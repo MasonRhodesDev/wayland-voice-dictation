@@ -30,11 +30,18 @@ impl UiClock {
             (1.., true) => *empty_since = None,
             _ => {}
         }
-        drop(empty_since);
+    }
+
+    fn finish_wake(&self) {
+        let mut generation = self.generation.lock().expect("UI clock poisoned");
+        *generation = generation.wrapping_add(1);
         self.changed.notify_one();
     }
 
     pub(crate) fn next_maintenance(&self, now: Instant) -> Option<Duration> {
+        if self.wake.is_pending() {
+            return None;
+        }
         let topology = monitor::pending_compositor_change()
             .map(|changed| changed + COMPOSITOR_SETTLE)
             .map(|deadline| deadline.saturating_duration_since(now));
@@ -286,6 +293,7 @@ fn run_shell(
                 }
             }
 
+            clock_for_callback.finish_wake();
         })
         .map_err(|e| format!("Failed to add UI wake source: {}", e))?;
     clock.signal();
@@ -314,5 +322,34 @@ mod tests {
 
         clock.note_surface_count(1);
         assert_eq!(clock.next_maintenance(Instant::now()), None);
+    }
+
+    #[test]
+    fn an_overdue_deadline_does_not_spin_the_clock_while_the_ui_thread_is_busy() {
+        let clock = UiClock::new(WakeHandle::new(|| {}));
+        *clock.empty_since.lock().unwrap() =
+            Instant::now().checked_sub(SURFACE_LOSS_GRACE + Duration::from_secs(1));
+        assert_eq!(clock.next_maintenance(Instant::now()), Some(Duration::ZERO));
+
+        spawn_ui_clock(Arc::new(RwLock::new(SharedState::default())), clock.clone());
+        std::thread::sleep(Duration::from_millis(300));
+
+        let signals = *clock.generation.lock().unwrap();
+        assert!((1..=3).contains(&signals), "the clock signalled {signals} times in 300 ms");
+    }
+
+    #[test]
+    fn a_deadline_still_due_after_the_ui_thread_ran_wakes_it_again() {
+        let (wakes, woken) = std::sync::mpsc::channel();
+        let clock = UiClock::new(WakeHandle::new(move || wakes.send(()).unwrap()));
+        *clock.empty_since.lock().unwrap() =
+            Instant::now().checked_sub(SURFACE_LOSS_GRACE + Duration::from_secs(1));
+        spawn_ui_clock(Arc::new(RwLock::new(SharedState::default())), clock.clone());
+
+        for _ in 0..3 {
+            woken.recv_timeout(Duration::from_secs(5)).expect("the clock stopped waking the UI");
+            clock.wake.acknowledge();
+            clock.finish_wake();
+        }
     }
 }
