@@ -617,21 +617,7 @@ impl WaylandShellSystem {
         info!("Starting WindowingSystem main loop");
 
         info!("Processing initial Wayland configuration events");
-        while self.event_queue.blocking_dispatch(&mut self.state)? > 0 {
-            self.connection
-                .flush()
-                .map_err(|e| LayerShikaError::WaylandProtocol { source: e })?;
-
-            update_timers_and_animations();
-
-            for surface in self.state.all_outputs() {
-                surface.render_frame_if_dirty().map_err(|e| {
-                    RenderingError::Operation {
-                        message: e.to_string(),
-                    }
-                })?;
-            }
-        }
+        self.event_queue.roundtrip(&mut self.state)?;
 
         info!("Initial configuration complete, requesting final render");
         for surface in self.state.all_outputs() {
