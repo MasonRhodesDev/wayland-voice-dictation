@@ -47,7 +47,7 @@ flowchart TD
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
-- **Model download:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face.
+- **Model downloads:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face. When the daemon starts and the Silero speech detection model is missing, it downloads that model from GitHub and checks its checksum. Set `vad_enabled = false` under `[daemon]` to prevent this download.
 
 ## Requirements
 
@@ -293,11 +293,14 @@ enable_word_substitution = true
 enable_fuzzy_vocab = true
 enable_grammar = true
 
-silence_threshold_db = -60.0            # captured audio quieter than this is dropped
+vad_enabled = true                      # detect speech with the Silero model; false uses the silence threshold
+vad_threshold = 0.5                     # speech probability above which Silero counts audio as speech
+silence_threshold_db = -60.0            # a recording that never gets louder than this types nothing
 trailing_buffer_ms = 750                # keep recording this long after you confirm
 idle_release_timeout_secs = 30          # keep the microphone open this long after a recording; 0 releases it at once
 engine_idle_timeout_secs = 300          # unload an idle engine after this long; the next recording loads it again
 media_resume_delay_ms = 25              # wait this long before resuming paused media
+recent_utterances = 5                   # recordings kept in memory for retry, see Retry
 
 enable_correction_learning = true       # see Correction learning
 correction_monitor_duration_secs = 60
