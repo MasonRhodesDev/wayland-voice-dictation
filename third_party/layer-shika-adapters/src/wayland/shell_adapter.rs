@@ -596,6 +596,7 @@ impl WaylandShellSystem {
         let init_size = PhysicalSize::new(1, 1);
 
         let context = render_factory.create_context(&surface.id(), init_size)?;
+        context.disable_swap_wait()?;
 
         let renderer = FemtoVGRenderer::new(context)
             .map_err(|e| LayerShikaError::FemtoVGRendererCreation { source: e })?;
