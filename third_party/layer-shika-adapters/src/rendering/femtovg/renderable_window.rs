@@ -5,6 +5,7 @@ use slint::{
 };
 use std::cell::Cell;
 
+#[derive(Clone, Copy)]
 pub enum RenderState {
     Clean,
     Dirty,

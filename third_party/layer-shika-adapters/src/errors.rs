@@ -65,6 +65,12 @@ pub enum EGLError {
         source: Box<dyn Error + Send + Sync>,
     },
 
+    #[error("failed to set the swap interval")]
+    SwapInterval {
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
+
     #[error("failed to swap buffers")]
     SwapBuffers {
         #[source]
