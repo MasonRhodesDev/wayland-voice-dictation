@@ -24,8 +24,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 
 pub struct SurfaceState {
     component: ComponentState,
-    rendering: RenderingState<FemtoVGWindow>,
     event_context: RefCell<EventContext>,
+    rendering: RenderingState<FemtoVGWindow>,
     display_metrics: SharedDisplayMetrics,
     /// Attaching a buffer before the first layer-surface configure is a protocol
     /// error that kills the whole Wayland connection, so rendering is held back

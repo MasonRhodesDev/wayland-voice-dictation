@@ -20,18 +20,28 @@ export WAYLAND_DISPLAY=wayland-2
 export HYPRLAND_INSTANCE_SIGNATURE=$(basename $XDG_RUNTIME_DIR/hypr/*/)
 
 add_monitor() { hyprctl output create headless $1 > /dev/null; }
+remove_monitor() { hyprctl output remove $1 > /dev/null; }
 screens() {
   hyprctl dispatch "hl.dsp.dpms(\"$1\")" > /dev/null
   SWAYSOCK=$(echo $XDG_RUNTIME_DIR/sway-ipc.*) swaymsg -q output HEADLESS-1 power $1 || die "sway cannot switch its output"
   sleep 1
 }
 
+wait_for_surfaces() {
+  for _ in $(seq 60); do
+    overlay_surfaces $2
+    [ "$SURFACES" = "$1" ] && return
+    sleep 0.5
+  done
+  die "$SURFACES overlay surfaces on ${2:-all monitors}, expected $1"
+}
+
 start_daemon() {
   RUST_LOG=info dbus-run-session -- /bin-under-test/voice-dictation daemon > /tmp/daemon.log 2>&1 &
-  sleep 6
-  PID=$(pgrep -x voice-dictation) || die "the daemon did not start"
-  overlay_surfaces
-  [ "$SURFACES" -gt 0 ] || die "the daemon shows no overlay surface"
+  for _ in $(seq 60); do PID=$(pgrep -x voice-dictation) && break; sleep 0.5; done
+  [ -n "$PID" ] || die "the daemon did not start"
+  wait_for_surfaces $(hyprctl monitors -j | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
+  sleep 4
 }
 
 overlay_surfaces() {
