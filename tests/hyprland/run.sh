@@ -11,7 +11,11 @@ out=$(realpath -m "${OUT:-target/hyprland/$scenario}")
 mkdir -p "$out"
 docker image inspect "$image" > /dev/null 2>&1 || docker build -t "$image" "$here"
 read -ra docker_args <<< "${DOCKER_ARGS:-}"
-timeout 110 docker run --rm --init --memory 3g --memory-swap 3g "${docker_args[@]}" \
+docker run --rm --init --memory 3g --memory-swap 3g "${docker_args[@]}" \
   --device "$render_node" -e RENDER_NODE="$render_node" \
   -v "$here:/tests:ro" -v "$bin:/bin-under-test:ro" -v "$out:/out" \
-  "$image" bash "/tests/$scenario.sh"
+  "$image" timeout 120 bash "/tests/$scenario.sh" || {
+  status=$?
+  [ "$status" = 124 ] && echo "FAIL: no verdict within 120 s"
+  exit "$status"
+}
