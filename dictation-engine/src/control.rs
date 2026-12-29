@@ -331,32 +331,39 @@ pub struct CommandModeHooks {
     pub max_selection_chars: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Released,
+    Pressed(Instant),
+    CancellingTap,
+}
+
 pub struct HoldTimer {
     min_hold: Duration,
-    pressed_at: Mutex<Option<Instant>>,
+    current: Mutex<Hold>,
 }
 
 impl HoldTimer {
     pub fn new(min_hold: Duration) -> Self {
-        Self { min_hold, pressed_at: Mutex::new(None) }
+        Self { min_hold, current: Mutex::new(Hold::Released) }
     }
 }
 
 pub fn relay_unheld(
-    hold: Arc<HoldTimer>,
+    timer: Arc<HoldTimer>,
     mut from: mpsc::Receiver<DaemonCommand>,
     to: mpsc::Sender<DaemonCommand>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(command) = from.recv().await {
-            let mut pressed_at = hold.pressed_at.lock().await;
+            let mut hold = timer.current.lock().await;
             if matches!(
                 command,
                 DaemonCommand::StartRecording
                     | DaemonCommand::StopRecording
                     | DaemonCommand::Confirm
             ) {
-                *pressed_at = None;
+                *hold = Hold::Released;
             }
             if to.send(command).await.is_err() {
                 break;
@@ -456,11 +463,17 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
             "the daemon is {state}, so command mode did not start. Try again once it is idle"
         ));
     }
+    {
+        let mut hold = ctx.hold.current.lock().await;
+        if *hold == Hold::CancellingTap {
+            *hold = Hold::Released;
+        }
+    }
     info!("Command mode: captured a selection of {} characters", selection.chars().count());
     let reply =
         ask(ctx, |reply| DaemonCommand::StartCommand { selection: selection.into(), reply }).await;
     if reply == ControlReply::Ok {
-        *ctx.hold.pressed_at.lock().await = None;
+        *ctx.hold.current.lock().await = Hold::Released;
     }
     reply
 }
@@ -506,12 +519,12 @@ async fn ask(
 }
 
 async fn toggle(ctx: &ControlContext) -> ControlReply {
-    let mut pressed_at = ctx.hold.pressed_at.lock().await;
+    let mut hold = ctx.hold.current.lock().await;
     let from = *ctx.state.borrow();
     let reply = match from {
-        DaemonState::Idle => start(ctx, &mut pressed_at, None).await,
+        DaemonState::Idle => start(ctx, &mut hold, Hold::Released).await,
         DaemonState::Recording => {
-            *pressed_at = None;
+            *hold = Hold::Released;
             forward(ctx, DaemonCommand::Confirm).await
         }
         DaemonState::Processing => {
@@ -525,58 +538,58 @@ async fn toggle(ctx: &ControlContext) -> ControlReply {
 }
 
 async fn press(ctx: &ControlContext) -> ControlReply {
-    let now = Instant::now();
-    let mut pressed_at = ctx.hold.pressed_at.lock().await;
+    let pressed_at = Instant::now();
+    let mut hold = ctx.hold.current.lock().await;
     let state = *ctx.state.borrow();
-    if state != DaemonState::Idle {
-        debug!("Ignoring a press because the daemon is {}", state);
-        return ControlReply::Ok;
+    match (state, *hold) {
+        (DaemonState::Idle, Hold::Pressed(_)) => {
+            debug!("Ignoring a press because an earlier press is still starting");
+            ControlReply::Ok
+        }
+        (DaemonState::Idle, _) | (DaemonState::Recording, Hold::CancellingTap) => {
+            start(ctx, &mut hold, Hold::Pressed(pressed_at)).await
+        }
+        _ => {
+            debug!("Ignoring a press because the daemon is {}", state);
+            ControlReply::Ok
+        }
     }
-    if pressed_at.is_some() {
-        debug!("Ignoring a press because an earlier press is still starting");
-        return ControlReply::Ok;
-    }
-    start(ctx, &mut pressed_at, Some(now)).await
 }
 
-async fn start(
-    ctx: &ControlContext,
-    pressed_at: &mut Option<Instant>,
-    press: Option<Instant>,
-) -> ControlReply {
+async fn start(ctx: &ControlContext, hold: &mut Hold, started: Hold) -> ControlReply {
     if let Some(message) = start_blocker(ctx) {
         error!("Cannot start recording: {}", message);
         return ControlReply::Error(message);
     }
-    *pressed_at = press;
     let reply = forward(ctx, DaemonCommand::StartRecording).await;
-    if reply != ControlReply::Ok {
-        *pressed_at = None;
-    }
+    *hold = if reply == ControlReply::Ok { started } else { Hold::Released };
     reply
 }
 
 async fn end_session(ctx: &ControlContext, command: DaemonCommand) -> ControlReply {
-    let mut pressed_at = ctx.hold.pressed_at.lock().await;
-    *pressed_at = None;
+    let mut hold = ctx.hold.current.lock().await;
+    *hold = Hold::Released;
     forward(ctx, command).await
 }
 
 async fn release(ctx: &ControlContext) -> ControlReply {
-    let mut pending = ctx.hold.pressed_at.lock().await;
-    let Some(pressed_at) = pending.take() else {
+    let mut hold = ctx.hold.current.lock().await;
+    let Hold::Pressed(pressed_at) = *hold else {
         debug!("Ignoring a release because no press is pending");
         return ControlReply::Ok;
     };
     let held = pressed_at.elapsed();
     let command = release_command(held, ctx.hold.min_hold);
-    if command == DaemonCommand::StopRecording {
+    *hold = if command == DaemonCommand::StopRecording {
         info!(
-            "Released after {} ms, under the {} ms minimum hold, so the recording is cancelled as an accidental tap",
+            "Released after {} ms, under the {} ms minimum hold, so the tap is cancelled",
             held.as_millis(),
             ctx.hold.min_hold.as_millis()
         );
-    }
+        Hold::CancellingTap
+    } else {
+        Hold::Released
+    };
     forward(ctx, command).await
 }
 
@@ -910,6 +923,49 @@ pub(crate) mod tests {
         assert_eq!(press.await.unwrap(), ControlReply::Ok);
         assert_eq!(release.await.unwrap(), ControlReply::Ok);
         assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+    }
+
+    #[tokio::test]
+    async fn a_press_while_a_tap_is_still_being_cancelled_starts_a_new_recording() {
+        let (mut ctx, mut rx, state) = context(granted);
+        ctx.hold = Arc::new(HoldTimer::new(Duration::from_millis(100)));
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        state.send(DaemonState::Recording).unwrap();
+        assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
+        assert_eq!(
+            drain(&mut rx),
+            vec![DaemonCommand::StartRecording, DaemonCommand::StopRecording]
+        );
+
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
+        assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+    }
+
+    #[tokio::test]
+    async fn a_press_during_a_toggle_or_command_session_after_a_tap_queues_nothing() {
+        for session in [ControlRequest::Toggle, ControlRequest::Command] {
+            let (mut ctx, mut rx, state) = context(granted);
+            ctx.command_mode = command_mode_on("some text", Arc::new(AtomicUsize::new(0)));
+            ctx.hold = Arc::new(HoldTimer::new(NEVER_LONG_ENOUGH));
+            handle(ControlRequest::StartRecording, &ctx).await;
+            handle(ControlRequest::Release, &ctx).await;
+            drain(&mut rx);
+
+            let (_, queued) = tokio::join!(handle(session, &ctx), async {
+                let started = rx.recv().await;
+                state.send(DaemonState::Recording).unwrap();
+                handle(ControlRequest::StartRecording, &ctx).await;
+                handle(ControlRequest::Release, &ctx).await;
+                if let Some(DaemonCommand::StartCommand { reply, .. }) = started {
+                    reply.send(Ok(()));
+                }
+                drain(&mut rx)
+            });
+            assert!(queued.is_empty(), "{queued:?}");
+        }
     }
 
     #[tokio::test]
