@@ -21,7 +21,11 @@ export HYPRLAND_INSTANCE_SIGNATURE=$(basename $XDG_RUNTIME_DIR/hypr/*/)
 
 add_monitor() { hyprctl output create headless $1 > /dev/null; }
 remove_monitor() { hyprctl output remove $1 > /dev/null; }
-screens() { hyprctl dispatch "hl.dsp.dpms(\"$1\")" > /dev/null; sleep 1; }
+screens() {
+  hyprctl dispatch "hl.dsp.dpms(\"$1\")" > /dev/null
+  SWAYSOCK=$(echo $XDG_RUNTIME_DIR/sway-ipc.*) swaymsg -q output HEADLESS-1 power $1 || die "sway cannot switch its output"
+  sleep 1
+}
 
 start_daemon() {
   RUST_LOG=info dbus-run-session -- /bin-under-test/voice-dictation daemon > /tmp/daemon.log 2>&1 &
