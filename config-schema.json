@@ -86,9 +86,28 @@
           "ui_widget": "toggle"
         },
         {
+          "id": "vad_enabled",
+          "label": "Silero VAD",
+          "description": "Detect speech with the Silero neural VAD (the model is downloaded on first start and needs the ONNX Runtime). When off or unavailable, the silence threshold below is used instead.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "vad_threshold",
+          "label": "Silero VAD Threshold",
+          "description": "Speech probability (0.0-1.0) above which Silero counts audio as speech.",
+          "type": "float",
+          "default": 0.5,
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05,
+          "ui_widget": "number_input"
+        },
+        {
           "id": "silence_threshold_db",
-          "label": "Silence Threshold",
-          "description": "Input level in dBFS below which audio counts as silence. Raise it (toward 0) in a noisy room, lower it for a quiet microphone.",
+          "label": "Silence Threshold (dB)",
+          "description": "Level in dBFS a buffer must exceed to count as sound. A session where nothing exceeds it is treated as no audio captured and types nothing. Also the speech threshold of the fallback VAD.",
           "type": "float",
           "default": -60.0,
           "min": -90.0,
@@ -114,6 +133,16 @@
           "default": 250,
           "min": 0,
           "max": 2000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "recent_utterances",
+          "label": "Recent Utterances Kept",
+          "description": "Number of recent utterances whose audio and final text the daemon keeps in memory for 'voice-dictation retry'. Nothing is written to disk and the audio is gone when the daemon stops. 0 keeps no audio, so only a plain retry of the last text works",
+          "type": "number",
+          "default": 5,
+          "min": 0,
+          "max": 20,
           "ui_widget": "number_input"
         },
         {
@@ -334,6 +363,96 @@
           "min": 500,
           "max": 15000,
           "ui_widget": "number_input"
+        }
+      ]
+    },
+    {
+      "id": "command_mode",
+      "title": "Command Mode",
+      "description": "The voice-dictation command verb rewrites the selected text from a spoken instruction and types the LLM reply over the selection. It is off by default. When invoked, the selected text, the transcribed instruction and a fixed system prompt are sent to the backend below, and nothing else.",
+      "fields": [
+        {
+          "id": "backend",
+          "label": "Backend",
+          "description": "off disables command mode. openai_compatible posts to a chat completions endpoint (llama.cpp server, Ollama, or any OpenAI compatible server). bedrock reuses the model, region and profile from LLM Correction.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["off", "openai_compatible", "bedrock"]
+          },
+          "default": "off",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "endpoint",
+          "label": "Endpoint",
+          "description": "Full chat completions URL for openai_compatible, for example http://localhost:11434/v1/chat/completions for a local Ollama.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "model",
+          "label": "Model",
+          "description": "Model name sent to the openai_compatible endpoint.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "api_key_env",
+          "label": "API Key Variable",
+          "description": "Name of an environment variable that holds a bearer token for the endpoint. Empty sends no Authorization header. The key itself never goes in this file.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "timeout_ms",
+          "label": "Timeout",
+          "description": "Milliseconds to wait for the rewrite. On timeout or any error the selection is left unchanged.",
+          "type": "number",
+          "default": 20000,
+          "min": 1000,
+          "max": 120000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "max_selection_chars",
+          "label": "Max Selection",
+          "description": "Longest selection, in characters, that command mode sends. A longer selection is refused rather than cut.",
+          "type": "number",
+          "default": 4000,
+          "min": 100,
+          "max": 100000,
+          "ui_widget": "number_input"
+        }
+      ]
+    },
+    {
+      "id": "appearance",
+      "title": "Appearance",
+      "description": "Overlay colors. By default the overlay follows the desktop, read from the freedesktop appearance portal on Linux and the system appearance on macOS. When the desktop reports nothing, the overlay is dark with white marks. Some desktops report no preference for their light style, GNOME among them, and stay dark under auto. Set color_scheme to light to force a light overlay. A custom dictation.slint follows these settings only if it declares the color-scheme and accent-color properties.",
+      "fields": [
+        {
+          "id": "color_scheme",
+          "label": "Color Scheme",
+          "description": "auto follows the desktop light or dark preference, and dark or light fixes it. A desktop that reports no preference stays dark under auto, so choose light to force a light overlay.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["auto", "dark", "light"]
+          },
+          "default": "auto",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "accent_color",
+          "label": "Accent Color",
+          "description": "Color of the spectrum bars, spinner and progress bar. auto uses the desktop accent color when there is one, none uses the text color, and a hex color such as #3584e4 fixes it.",
+          "type": "string",
+          "default": "auto",
+          "ui_widget": "text_input"
         }
       ]
     }

@@ -1,3 +1,6 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use futures_util::StreamExt;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Handle, Tray, TrayMethods};
@@ -113,6 +116,7 @@ impl Tray for DictationTray {
 
 pub fn spawn_tray(
     state_rx: watch::Receiver<DaemonState>,
+    in_command_session: Arc<AtomicBool>,
     command_tx: mpsc::Sender<DaemonCommand>,
     backend_type: BackendType,
     initial_device: Option<String>,
@@ -128,6 +132,7 @@ pub fn spawn_tray(
             let tray = DictationTray {
                 model: TrayModel {
                     state: *state_rx.borrow(),
+                    in_command_session: Arc::clone(&in_command_session),
                     devices: initial_devices,
                     selected_device: initial_device.clone(),
                 },

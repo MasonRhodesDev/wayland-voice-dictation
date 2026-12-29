@@ -63,7 +63,6 @@ impl AudioBackendFactory for PipewireBackend {
         pw::init();
 
         let sample_rate = config.sample_rate;
-        let silence_threshold = config.silence_threshold;
         let is_running = Arc::new(AtomicBool::new(false));
         let is_running_clone = is_running.clone();
 
@@ -111,7 +110,6 @@ impl AudioBackendFactory for PipewireBackend {
                     control_rx,
                     cb_tx,
                     sample_rate,
-                    silence_threshold,
                     is_running_clone,
                     target_serial,
                 ) {
@@ -287,11 +285,14 @@ fn build_audio_format_pod(sample_rate: u32) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
+fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
+    samples.iter().map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect()
+}
+
 fn run_pipewire_thread(
     control_rx: std::sync::mpsc::Receiver<PwCommand>,
     audio_tx: crossbeam_channel::Sender<Vec<i16>>,
     sample_rate: u32,
-    silence_threshold: f32,
     is_running: Arc<AtomicBool>,
     target_serial: Option<u32>,
 ) -> Result<()> {
@@ -313,7 +314,6 @@ fn run_pipewire_thread(
         target_serial,
         stream_name,
         &format_buffer,
-        silence_threshold,
         audio_tx,
         samples_dropped.clone(),
         is_running.clone(),
@@ -375,7 +375,6 @@ fn create_capture_stream(
     target_serial: Option<u32>,
     stream_name: &str,
     format_buffer: &[u8],
-    silence_threshold: f32,
     audio_tx: crossbeam_channel::Sender<Vec<i16>>,
     samples_dropped: Arc<AtomicU64>,
     is_running: Arc<AtomicBool>,
@@ -432,17 +431,7 @@ fn create_capture_stream(
                                 )
                             };
 
-                            let rms: f32 = (f32_samples.iter().map(|&s| s * s).sum::<f32>()
-                                / f32_samples.len() as f32)
-                                .sqrt();
-                            if rms < silence_threshold {
-                                return;
-                            }
-
-                            let i16_samples: Vec<i16> = f32_samples
-                                .iter()
-                                .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
-                                .collect();
+                            let i16_samples = f32_to_i16(f32_samples);
 
                             if !i16_samples.is_empty() && audio_tx.try_send(i16_samples).is_err() {
                                 samples_dropped.fetch_add(1, Ordering::Relaxed);
@@ -466,4 +455,20 @@ fn create_capture_stream(
     )?;
 
     Ok((stream, listener))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_buffer_keeps_its_length() {
+        let converted = f32_to_i16(&[0.0; 480]);
+        assert_eq!(converted, vec![0i16; 480]);
+    }
+
+    #[test]
+    fn conversion_clamps_full_scale() {
+        assert_eq!(f32_to_i16(&[1.0, -1.0, 2.0, -2.0]), vec![32767, -32767, 32767, -32768]);
+    }
 }

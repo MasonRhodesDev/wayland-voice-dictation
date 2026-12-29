@@ -68,9 +68,9 @@ impl CorrectionMonitor {
         let monitor_duration = Duration::from_secs(config.monitor_duration_secs);
 
         info!(
-            "Correction monitoring started for {}s (text: '{}...')",
+            "Correction monitoring started for {}s ({} chars of text)",
             config.monitor_duration_secs,
-            &context.text[..context.text.len().min(30)]
+            context.text.chars().count()
         );
 
         let mut events = Vec::new();
@@ -85,8 +85,11 @@ impl CorrectionMonitor {
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Some(event)) => {
                     debug!(
-                        "AT-SPI2 event: {:?} at pos {} text='{}' from '{}'",
-                        event.operation, event.start_pos, event.text, event.source
+                        "AT-SPI2 event: {:?} of {} chars at pos {} from '{}'",
+                        event.operation,
+                        event.text.chars().count(),
+                        event.start_pos,
+                        event.source
                     );
                     events.push(event);
                 }
@@ -136,10 +139,7 @@ impl CorrectionMonitor {
             match store.record_correction(correction.clone()) {
                 Ok(promoted) => {
                     if promoted {
-                        info!(
-                            "Correction auto-promoted to substitution: '{}' → '{}'",
-                            correction.original, correction.corrected
-                        );
+                        info!("Correction auto-promoted to substitution: {}", correction.lengths());
                     }
                 }
                 Err(e) => {

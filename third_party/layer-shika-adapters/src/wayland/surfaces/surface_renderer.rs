@@ -1,5 +1,5 @@
 use crate::errors::Result;
-use crate::rendering::femtovg::renderable_window::RenderableWindow;
+use crate::rendering::femtovg::renderable_window::{RenderState, RenderableWindow};
 use crate::wayland::managed_proxies::{
     ManagedWlSurface, ManagedZwlrLayerSurfaceV1, ManagedWpFractionalScaleV1, ManagedWpViewport,
 };
@@ -8,7 +8,30 @@ use layer_shika_domain::surface_dimensions::SurfaceDimensions;
 use log::{error, info};
 use slint::PhysicalSize;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use wayland_client::backend::{protocol::Message, Backend, ObjectData, ObjectId};
+use wayland_client::protocol::{wl_callback::WlCallback, wl_surface};
+use wayland_client::Proxy;
+
+struct FrameCallback {
+    pending: Arc<AtomicBool>,
+}
+
+impl ObjectData for FrameCallback {
+    fn event(
+        self: Arc<Self>,
+        _backend: &Backend,
+        _msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        self.pending.store(false, Ordering::Release);
+        None
+    }
+
+    fn destroyed(&self, _object_id: ObjectId) {}
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalingMode {
@@ -42,6 +65,7 @@ pub struct SurfaceRenderer<W: RenderableWindow> {
     viewport: Option<ManagedWpViewport>,
     fractional_scale: Option<ManagedWpFractionalScaleV1>,
     surface: ManagedWlSurface,
+    frame_pending: Arc<AtomicBool>,
     height: u32,
     size: PhysicalSize,
     logical_size: PhysicalSize,
@@ -53,6 +77,7 @@ impl<W: RenderableWindow> SurfaceRenderer<W> {
         Self {
             window: params.window,
             surface: params.surface,
+            frame_pending: Arc::new(AtomicBool::new(false)),
             layer_surface: params.layer_surface,
             viewport: params.viewport,
             fractional_scale: params.fractional_scale,
@@ -63,7 +88,29 @@ impl<W: RenderableWindow> SurfaceRenderer<W> {
     }
 
     pub fn render_frame_if_dirty(&self) -> Result<()> {
-        self.window.render_frame_if_dirty()
+        if matches!(self.window.render_state().get(), RenderState::Clean)
+            || self.frame_pending.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.request_frame_callback();
+        self.window
+            .render_frame_if_dirty()
+            .inspect_err(|_| self.frame_pending.store(false, Ordering::Release))
+    }
+
+    fn request_frame_callback(&self) {
+        let callback = Arc::new(FrameCallback {
+            pending: Arc::clone(&self.frame_pending),
+        });
+        self.frame_pending.store(true, Ordering::Release);
+        if let Err(e) = self
+            .surface
+            .send_constructor::<WlCallback>(wl_surface::Request::Frame {}, callback)
+        {
+            self.frame_pending.store(false, Ordering::Release);
+            error!("Failed to request a frame callback: {e}");
+        }
     }
 
     pub const fn window(&self) -> &Rc<W> {

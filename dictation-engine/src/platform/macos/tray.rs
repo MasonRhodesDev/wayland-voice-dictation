@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use objc2::rc::Retained;
@@ -234,6 +236,7 @@ fn activate(tag: isize) {
 
 pub fn spawn_tray(
     mut state_rx: watch::Receiver<DaemonState>,
+    in_command_session: Arc<AtomicBool>,
     command_tx: mpsc::Sender<DaemonCommand>,
     backend_type: BackendType,
     initial_device: Option<String>,
@@ -244,6 +247,7 @@ pub fn spawn_tray(
     Some(tokio::spawn(async move {
         let model = TrayModel {
             state: *state_rx.borrow_and_update(),
+            in_command_session,
             devices: list_devices_backend(backend_type).unwrap_or_default(),
             selected_device: initial_device,
         };

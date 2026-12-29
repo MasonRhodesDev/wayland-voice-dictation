@@ -10,6 +10,8 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
+    pub command_mode: CommandModeConfig,
+    pub appearance: AppearanceConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct DaemonConfig {
     pub enable_word_substitution: bool,
     pub enable_fuzzy_vocab: bool,
     pub silence_threshold_db: f32,
+    pub vad_enabled: bool,
+    pub vad_threshold: f32,
     pub trailing_buffer_ms: u64,
     pub min_hold_ms: u64,
     pub audio_backend: String,
@@ -37,6 +41,7 @@ pub struct DaemonConfig {
     pub correction_max_age_days: u32,
     pub enable_accessibility_bridge: bool,
     pub correction_backend_wezterm: bool,
+    pub recent_utterances: usize,
 }
 
 impl Default for DaemonConfig {
@@ -51,6 +56,8 @@ impl Default for DaemonConfig {
             enable_word_substitution: true,
             enable_fuzzy_vocab: true,
             silence_threshold_db: -60.0,
+            vad_enabled: true,
+            vad_threshold: 0.5,
             trailing_buffer_ms: 750,
             min_hold_ms: 250,
             audio_backend: "auto".to_string(),
@@ -63,6 +70,7 @@ impl Default for DaemonConfig {
             correction_max_age_days: 30,
             enable_accessibility_bridge: true,
             correction_backend_wezterm: true,
+            recent_utterances: DEFAULT_RECENT_UTTERANCES,
         }
     }
 }
@@ -86,6 +94,8 @@ pub struct OpenAiConfig {
     pub delay: String,
     pub realtime_url: String,
 }
+
+pub const DEFAULT_RECENT_UTTERANCES: usize = 5;
 
 pub const DEFAULT_OPENAI_DELAY: &str = "low";
 pub const DEFAULT_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
@@ -126,6 +136,49 @@ impl Default for LlmCorrectionConfig {
 impl LlmCorrectionConfig {
     pub fn is_configured(&self) -> bool {
         !self.model.trim().is_empty()
+    }
+}
+
+pub const COMMAND_BACKEND_OFF: &str = "off";
+pub const COMMAND_BACKEND_OPENAI_COMPATIBLE: &str = "openai_compatible";
+pub const COMMAND_BACKEND_BEDROCK: &str = "bedrock";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandModeConfig {
+    pub backend: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub max_selection_chars: usize,
+}
+
+impl Default for CommandModeConfig {
+    fn default() -> Self {
+        Self {
+            backend: COMMAND_BACKEND_OFF.to_string(),
+            endpoint: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            timeout_ms: 20000,
+            max_selection_chars: 4000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub color_scheme: String,
+    pub accent_color: String,
+}
+
+pub const FOLLOW_DESKTOP: &str = "auto";
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { color_scheme: FOLLOW_DESKTOP.to_string(), accent_color: FOLLOW_DESKTOP.to_string() }
     }
 }
 
@@ -223,6 +276,33 @@ mod tests {
     fn preview_model_alias_still_reads() {
         let cfg = Config::parse("[daemon]\npreview_model = \"openai:gpt-transcribe\"\n").unwrap();
         assert_eq!(cfg.daemon.model, "openai:gpt-transcribe");
+    }
+
+    #[test]
+    fn recent_utterances_defaults_to_five_and_zero_disables() {
+        assert_eq!(Config::default().daemon.recent_utterances, DEFAULT_RECENT_UTTERANCES);
+        let off = Config::parse("[daemon]\nrecent_utterances = 0\n").unwrap();
+        assert_eq!(off.daemon.recent_utterances, 0);
+    }
+
+    #[test]
+    fn command_mode_is_off_unless_a_backend_is_named() {
+        assert_eq!(Config::default().command_mode.backend, COMMAND_BACKEND_OFF);
+        let cfg = Config::parse(
+            "[llm_correction]\nmodel = \"some-model\"\n[command_mode]\ntimeout_ms = 5000\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.command_mode.backend, COMMAND_BACKEND_OFF);
+        assert_eq!(cfg.command_mode.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn appearance_follows_the_desktop_unless_set() {
+        assert_eq!(Config::parse("").unwrap().appearance.color_scheme, FOLLOW_DESKTOP);
+        assert_eq!(Config::parse("").unwrap().appearance.accent_color, FOLLOW_DESKTOP);
+        let cfg = Config::parse("[appearance]\ncolor_scheme = \"light\"\n").unwrap();
+        assert_eq!(cfg.appearance.color_scheme, "light");
+        assert_eq!(cfg.appearance.accent_color, FOLLOW_DESKTOP);
     }
 
     #[test]
