@@ -6,7 +6,7 @@ use log::info;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use std::rc::Rc;
 use wayland_client::{
-    globals::registry_queue_init,
+    globals::GlobalList,
     protocol::{wl_compositor::WlCompositor, wl_output::WlOutput, wl_seat::WlSeat},
     Connection, Proxy, QueueHandle,
 };
@@ -37,14 +37,11 @@ pub struct GlobalContext {
 impl GlobalContext {
     pub fn initialize(
         connection: &Connection,
+        global_list: &GlobalList,
         queue_handle: &QueueHandle<AppState>,
     ) -> Result<Self, LayerShikaError> {
-        let global_list = registry_queue_init::<AppState>(connection)
-            .map(|(global_list, _)| global_list)
-            .map_err(|e| LayerShikaError::GlobalInitialization { source: e })?;
-
         let (compositor, layer_shell, seat) = bind_globals!(
-            &global_list,
+            global_list,
             queue_handle,
             (WlCompositor, compositor, 3..=6),
             (ZwlrLayerShellV1, layer_shell, 1..=5),
