@@ -27,11 +27,10 @@ impl<Engine: Send + 'static> EngineLoad<Engine> {
         Some(loaded)
     }
 
-    pub async fn take_finished(&mut self) -> Option<Result<Engine>> {
-        if self.0.as_ref()?.is_finished() {
-            self.finish_running().await
-        } else {
-            None
+    pub async fn wait_finished(&mut self) -> Result<Engine> {
+        match self.finish_running().await {
+            Some(loaded) => loaded,
+            None => std::future::pending().await,
         }
     }
 }
@@ -61,7 +60,9 @@ mod tests {
             Ok("engine")
         });
         assert!(tokio::time::timeout(Duration::from_millis(20), abandoned).await.is_err());
-        assert!(load.take_finished().await.is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(20), load.wait_finished())
+            .await
+            .is_err());
 
         release.send(()).unwrap();
         assert_eq!(load.finish(unexpected_load).await.unwrap(), "engine");

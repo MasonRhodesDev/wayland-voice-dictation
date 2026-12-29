@@ -19,6 +19,7 @@ pub mod debug_audio;
 pub mod engine;
 mod engine_load;
 pub mod hotword_trie;
+mod idle_wait;
 pub mod model_selector;
 pub mod openai_engine;
 pub mod openai_realtime_engine;
@@ -39,6 +40,7 @@ use command_mode::{CapturedWindow, CommandFailure};
 use control::{CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState};
 use dictation_config::Config;
 use engine_load::EngineLoad;
+use idle_wait::{time_until_release, IdleEvent};
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
@@ -369,17 +371,21 @@ impl DeviceManager {
         Ok(())
     }
 
+    fn time_until_release(&self) -> Option<Duration> {
+        time_until_release(
+            self.backend.is_some(),
+            self.stopped_at.map(|stopped_at| stopped_at.elapsed()),
+            Duration::from_secs(self.config.idle_release_timeout_secs),
+        )
+    }
+
     fn check_idle_timeout(&mut self) -> bool {
-        if let Some(stopped_at) = self.stopped_at {
-            let idle_duration = stopped_at.elapsed();
-            let timeout = Duration::from_secs(self.config.idle_release_timeout_secs);
-            if idle_duration >= timeout {
-                self.release();
-                self.stopped_at = None;
-                return true;
-            }
+        let is_due = self.time_until_release() == Some(Duration::ZERO);
+        if is_due {
+            self.release();
+            self.stopped_at = None;
         }
-        false
+        is_due
     }
 
     fn release(&mut self) {
@@ -884,29 +890,35 @@ async fn daemon() -> Result<()> {
                     debug!("Idle timeout expired, mic released");
                 }
 
-                match engine_load.take_finished().await {
-                    Some(Ok(engine)) => {
+                let mut engine_release = time_until_release(
+                    preview_engine.is_some(),
+                    engine_stopped_at.map(|stopped_at| stopped_at.elapsed()),
+                    Duration::from_secs(config.daemon.engine_idle_timeout_secs),
+                );
+                if engine_release == Some(Duration::ZERO) {
+                    info!("Engine idle timeout expired, releasing ORT sessions to free memory");
+                    preview_engine = None;
+                    engine_stopped_at = None;
+                    engine_release = None;
+                    health_state.engine_healthy.store(false, Ordering::Relaxed);
+                }
+
+                let next_release = [device_manager.time_until_release(), engine_release]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match idle_wait::next_event(&mut commands, &mut engine_load, next_release).await {
+                    IdleEvent::EngineLoaded(Ok(engine)) => {
                         info!("Engine {} finished loading after a cancelled start", model_spec);
                         preview_engine = Some(engine);
                         engine_stopped_at = Some(Instant::now());
                         health_state.engine_healthy.store(true, Ordering::Relaxed);
                     }
-                    Some(Err(e)) => error!("Engine {} failed to load: {:#}", model_spec, e),
-                    None => {}
-                }
-
-                if let Some(stopped_at) = engine_stopped_at {
-                    let timeout = Duration::from_secs(config.daemon.engine_idle_timeout_secs);
-                    if stopped_at.elapsed() >= timeout && preview_engine.is_some() {
-                        info!("Engine idle timeout expired, releasing ORT sessions to free memory");
-                        preview_engine = None;
-                        engine_stopped_at = None;
-                        health_state.engine_healthy.store(false, Ordering::Relaxed);
+                    IdleEvent::EngineLoaded(Err(e)) => {
+                        error!("Engine {} failed to load: {:#}", model_spec, e);
                     }
-                }
-
-                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
-                    Ok(Some(cmd)) => match cmd {
+                    IdleEvent::ReleaseDue => {}
+                    IdleEvent::Command(Some(cmd)) => match cmd {
                         start @ (DaemonCommand::StartRecording
                         | DaemonCommand::StartCommand { .. }) => {
                             let (command_selection, start_reply) = match start {
@@ -1269,11 +1281,10 @@ async fn daemon() -> Result<()> {
                             warn!("Ignoring unexpected command in Idle state");
                         }
                     },
-                    Ok(None) => {
+                    IdleEvent::Command(None) => {
                         error!("Control command channel closed");
                         break;
                     }
-                    Err(_) => {}
                 }
             }
 
