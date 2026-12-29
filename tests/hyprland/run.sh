@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage="usage: $0 <directory with the voice-dictation binary> <format-tables>"
+usage="usage: $0 <directory with the voice-dictation binary> <format-tables|monitor-returns|monitor-flaps>"
 bin=$(realpath "${1:?$usage}")
 scenario=${2:?$usage}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

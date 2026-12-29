@@ -3,6 +3,7 @@ use crate::wayland::surfaces::display_metrics::DisplayMetrics;
 use crate::wayland::surfaces::surface_state::SurfaceState;
 use layer_shika_domain::value_objects::output_info::OutputGeometry;
 use log::{debug, info};
+use slint::PhysicalSize;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
     zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
@@ -115,6 +116,15 @@ impl Dispatch<WlOutput, ()> for AppState {
                 if is_current {
                     for surface in state.all_surfaces_for_output_mut(&output_id) {
                         surface.handle_output_mode(width, height);
+                    }
+                    if let Some(manager) = state.output_manager() {
+                        manager.borrow().set_pending_output_size(
+                            &output_id,
+                            PhysicalSize::new(
+                                width.try_into().unwrap_or_default(),
+                                height.try_into().unwrap_or_default(),
+                            ),
+                        );
                     }
                 }
             }

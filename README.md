@@ -149,10 +149,10 @@ ExecStart=%h/.local/bin/voice-dictation daemon
 
 > **Do not use `cargo install --path .`** It installs to `~/.cargo/bin`, which usually comes before `~/.local/bin` on `PATH`. Your keybind would then run one binary while the daemon runs another. `make install` keeps a single copy. Do not mix a source install with a package either. `make doctor` and `voice-dictation diagnose` both warn when more than one `voice-dictation` is on `PATH`.
 
-`tests/hyprland/run.sh` runs the daemon in a nested Hyprland and checks that the hidden overlay does not collect open files. It needs Docker and a GPU render node, so CI does not run it. Give it the directory of a built binary and the scenario `format-tables`. `RENDER_NODE` picks another GPU than `/dev/dri/renderD128`.
+`tests/hyprland/run.sh` runs the daemon in a nested Hyprland and checks that the overlay survives monitors that disappear and return. It needs Docker and a GPU render node, so CI does not run it. Give it the directory of a built binary and a scenario, either `format-tables`, `monitor-returns` or `monitor-flaps`. `RENDER_NODE` picks another GPU than `/dev/dri/renderD128`.
 
 ```bash
-tests/hyprland/run.sh target/release format-tables
+tests/hyprland/run.sh target/release monitor-returns
 ```
 
 ### macOS
