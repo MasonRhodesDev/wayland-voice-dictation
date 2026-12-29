@@ -187,7 +187,8 @@ impl WaylandShellSystem {
                 .with_exclusive_zone(config.exclusive_zone)
                 .with_connection(Rc::new(connection.clone()))
                 .with_pointer(Rc::clone(pointer))
-                .with_window(Rc::clone(&window));
+                .with_window(Rc::clone(&window))
+                .with_dmabuf(global_ctx.dmabuf.clone());
 
             if let Some(fs) = &surface_ctx.fractional_scale {
                 builder = builder.with_fractional_scale(Rc::clone(fs));
@@ -485,7 +486,8 @@ impl WaylandShellSystem {
                     .with_exclusive_zone(config.exclusive_zone)
                     .with_connection(Rc::new(connection.clone()))
                     .with_pointer(Rc::clone(pointer))
-                    .with_window(Rc::clone(&window));
+                    .with_window(Rc::clone(&window))
+                    .with_dmabuf(global_ctx.dmabuf.clone());
 
                 if let Some(fs) = &surface_ctx.fractional_scale {
                     builder = builder.with_fractional_scale(Rc::clone(fs));
@@ -520,6 +522,7 @@ impl WaylandShellSystem {
             layer_shell: params.global_ctx.layer_shell.clone(),
             fractional_scale_manager: params.global_ctx.fractional_scale_manager.clone(),
             viewporter: params.global_ctx.viewporter.clone(),
+            dmabuf: params.global_ctx.dmabuf.clone(),
             render_factory: Rc::clone(params.render_factory),
             popup_context: params.popup_context.clone(),
             pointer: Rc::clone(params.pointer),

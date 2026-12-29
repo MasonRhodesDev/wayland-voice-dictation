@@ -29,6 +29,7 @@ use wayland_client::{
 };
 use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     wp::viewporter::client::wp_viewporter::WpViewporter,
 };
 
@@ -39,6 +40,7 @@ pub struct OutputManagerContext {
     pub layer_shell: ZwlrLayerShellV1,
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub render_factory: Rc<RenderContextFactory>,
     pub popup_context: PopupContext,
     pub pointer: Rc<WlPointer>,
@@ -213,7 +215,8 @@ impl OutputManager {
             .with_exclusive_zone(self.config.exclusive_zone)
             .with_connection(Rc::clone(self.context.connection()))
             .with_pointer(Rc::clone(&self.context.pointer))
-            .with_window(Rc::clone(&window));
+            .with_window(Rc::clone(&window))
+            .with_dmabuf(self.context.dmabuf.clone());
 
         if let Some(fs) = &surface_ctx.fractional_scale {
             builder = builder.with_fractional_scale(Rc::clone(fs));
