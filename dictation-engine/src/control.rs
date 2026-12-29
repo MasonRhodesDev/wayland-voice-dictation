@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::{debug, error, info, warn};
 
 use crate::platform::Permission;
@@ -333,25 +333,12 @@ pub struct CommandModeHooks {
 
 pub struct HoldTimer {
     min_hold: Duration,
-    order: tokio::sync::Mutex<()>,
     pressed_at: Mutex<Option<Instant>>,
 }
 
 impl HoldTimer {
     pub fn new(min_hold: Duration) -> Self {
-        Self { min_hold, order: tokio::sync::Mutex::new(()), pressed_at: Mutex::new(None) }
-    }
-
-    fn set_press(&self, pressed_at: Option<Instant>) {
-        *self.pressed_at.lock().unwrap_or_else(|e| e.into_inner()) = pressed_at;
-    }
-
-    fn take_press(&self) -> Option<Instant> {
-        self.pressed_at.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-
-    fn press_pending(&self) -> bool {
-        self.pressed_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        Self { min_hold, pressed_at: Mutex::new(None) }
     }
 }
 
@@ -362,14 +349,14 @@ pub fn relay_unheld(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(command) = from.recv().await {
-            let _order = hold.order.lock().await;
+            let mut pressed_at = hold.pressed_at.lock().await;
             if matches!(
                 command,
                 DaemonCommand::StartRecording
                     | DaemonCommand::StopRecording
                     | DaemonCommand::Confirm
             ) {
-                hold.set_press(None);
+                *pressed_at = None;
             }
             if to.send(command).await.is_err() {
                 break;
@@ -473,8 +460,7 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     let reply =
         ask(ctx, |reply| DaemonCommand::StartCommand { selection: selection.into(), reply }).await;
     if reply == ControlReply::Ok {
-        let _order = ctx.hold.order.lock().await;
-        ctx.hold.set_press(None);
+        *ctx.hold.pressed_at.lock().await = None;
     }
     reply
 }
@@ -520,12 +506,12 @@ async fn ask(
 }
 
 async fn toggle(ctx: &ControlContext) -> ControlReply {
-    let _order = ctx.hold.order.lock().await;
+    let mut pressed_at = ctx.hold.pressed_at.lock().await;
     let from = *ctx.state.borrow();
     let reply = match from {
-        DaemonState::Idle => start(ctx, None).await,
+        DaemonState::Idle => start(ctx, &mut pressed_at, None).await,
         DaemonState::Recording => {
-            ctx.hold.set_press(None);
+            *pressed_at = None;
             forward(ctx, DaemonCommand::Confirm).await
         }
         DaemonState::Processing => {
@@ -539,50 +525,54 @@ async fn toggle(ctx: &ControlContext) -> ControlReply {
 }
 
 async fn press(ctx: &ControlContext) -> ControlReply {
-    let pressed_at = Instant::now();
-    let _order = ctx.hold.order.lock().await;
+    let now = Instant::now();
+    let mut pressed_at = ctx.hold.pressed_at.lock().await;
     let state = *ctx.state.borrow();
     if state != DaemonState::Idle {
-        debug!("Press while {}: nothing to start", state);
+        debug!("Ignoring a press because the daemon is {}", state);
         return ControlReply::Ok;
     }
-    if ctx.hold.press_pending() {
-        debug!("Press while an earlier press is still starting: keeping the first press time");
+    if pressed_at.is_some() {
+        debug!("Ignoring a press because an earlier press is still starting");
         return ControlReply::Ok;
     }
-    start(ctx, Some(pressed_at)).await
+    start(ctx, &mut pressed_at, Some(now)).await
 }
 
-async fn start(ctx: &ControlContext, pressed_at: Option<Instant>) -> ControlReply {
+async fn start(
+    ctx: &ControlContext,
+    pressed_at: &mut Option<Instant>,
+    press: Option<Instant>,
+) -> ControlReply {
     if let Some(message) = start_blocker(ctx) {
         error!("Cannot start recording: {}", message);
         return ControlReply::Error(message);
     }
-    ctx.hold.set_press(pressed_at);
+    *pressed_at = press;
     let reply = forward(ctx, DaemonCommand::StartRecording).await;
     if reply != ControlReply::Ok {
-        ctx.hold.set_press(None);
+        *pressed_at = None;
     }
     reply
 }
 
 async fn end_session(ctx: &ControlContext, command: DaemonCommand) -> ControlReply {
-    let _order = ctx.hold.order.lock().await;
-    ctx.hold.set_press(None);
+    let mut pressed_at = ctx.hold.pressed_at.lock().await;
+    *pressed_at = None;
     forward(ctx, command).await
 }
 
 async fn release(ctx: &ControlContext) -> ControlReply {
-    let _order = ctx.hold.order.lock().await;
-    let Some(pressed_at) = ctx.hold.take_press() else {
-        debug!("Release with no held start: nothing to do");
+    let mut pending = ctx.hold.pressed_at.lock().await;
+    let Some(pressed_at) = pending.take() else {
+        debug!("Ignoring a release because no press is pending");
         return ControlReply::Ok;
     };
     let held = pressed_at.elapsed();
     let command = release_command(held, ctx.hold.min_hold);
     if command == DaemonCommand::StopRecording {
         info!(
-            "Released after {} ms, under the {} ms minimum hold: cancelling as an accidental tap",
+            "Released after {} ms, under the {} ms minimum hold, so the recording is cancelled as an accidental tap",
             held.as_millis(),
             ctx.hold.min_hold.as_millis()
         );
