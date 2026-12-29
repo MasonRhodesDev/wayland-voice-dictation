@@ -1,0 +1,16 @@
+export component Dictation inherits Window {
+    in property <int> mode;
+    in property <float> spinner-angle;
+    in property <float> progress;
+    in property <float> fade;
+    in property <[float]> spectrum;
+    in property <string> text;
+    in property <bool> pre-listening;
+    in property <float> closing-progress;
+    in property <string> color-scheme;
+    in property <color> accent-color;
+    no-frame: true;
+    background: transparent;
+    Rectangle { background: #ff0000; }
+    Rectangle { background: #00ff00; width: 40px; height: 40px; y: 20px; x: 340px * Math.mod(animation-tick() / 1ms, 2000) / 2000; }
+}
