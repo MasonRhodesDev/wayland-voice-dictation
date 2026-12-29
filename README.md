@@ -125,12 +125,6 @@ Build dependencies: Rust, `pkg-config`, `clang`, and the development files for O
 
 `cargo test` also needs at least one installed font, because the overlay render tests create a window and the font loader panics when fontconfig finds none. A minimal container or CI image needs one added, such as `ttf-dejavu` on Arch or `dejavu-sans-fonts` on Fedora, which are the packages the PKGBUILD and the RPM spec install for their checks.
 
-`tests/hyprland/run.sh` runs the daemon in a nested Hyprland and checks that the hidden overlay does not collect open files. It needs Docker and a GPU render node, so CI does not run it. Give it the directory of a built binary and the scenario `format-tables`. `RENDER_NODE` picks another GPU than `/dev/dri/renderD128`.
-
-```bash
-tests/hyprland/run.sh target/release format-tables
-```
-
 ```bash
 git clone https://github.com/MasonRhodesDev/wayland-voice-dictation
 cd wayland-voice-dictation
@@ -154,6 +148,12 @@ ExecStart=%h/.local/bin/voice-dictation daemon
 `make uninstall` stops the daemon and removes the binary and the unit. Your model and config under `~/.config/voice-dictation` are kept.
 
 > **Do not use `cargo install --path .`** It installs to `~/.cargo/bin`, which usually comes before `~/.local/bin` on `PATH`. Your keybind would then run one binary while the daemon runs another. `make install` keeps a single copy. Do not mix a source install with a package either. `make doctor` and `voice-dictation diagnose` both warn when more than one `voice-dictation` is on `PATH`.
+
+`tests/hyprland/run.sh` runs the daemon in a nested Hyprland and checks that the hidden overlay does not collect open files. It needs Docker and a GPU render node, so CI does not run it. Give it the directory of a built binary and the scenario `format-tables`. `RENDER_NODE` picks another GPU than `/dev/dri/renderD128`.
+
+```bash
+tests/hyprland/run.sh target/release format-tables
+```
 
 ### macOS
 
