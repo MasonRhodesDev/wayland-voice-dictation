@@ -113,6 +113,7 @@ impl SurfaceState {
             layer_surface,
             viewport,
             fractional_scale,
+            dmabuf: builder.dmabuf,
             height: builder.height,
             size,
         });

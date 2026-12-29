@@ -11,6 +11,9 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    ZwpLinuxDmabufV1, REQ_GET_SURFACE_FEEDBACK_SINCE,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
@@ -27,6 +30,7 @@ pub struct GlobalContext {
     pub xdg_wm_base: Option<XdgWmBase>,
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub render_context_manager: Rc<RenderContextManager>,
 }
 
@@ -96,6 +100,10 @@ impl GlobalContext {
             .bind::<WpViewporter, _, _>(queue_handle, 1..=1, ())
             .ok();
 
+        let dmabuf = global_list
+            .bind::<ZwpLinuxDmabufV1, _, _>(queue_handle, REQ_GET_SURFACE_FEEDBACK_SINCE..=5, ())
+            .ok();
+
         if xdg_wm_base.is_none() {
             info!("xdg-shell protocol not available, popup support disabled");
         }
@@ -119,6 +127,7 @@ impl GlobalContext {
             xdg_wm_base,
             fractional_scale_manager,
             viewporter,
+            dmabuf,
             render_context_manager,
         })
     }
