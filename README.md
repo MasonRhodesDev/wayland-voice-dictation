@@ -125,6 +125,12 @@ Build dependencies: Rust, `pkg-config`, `clang`, and the development files for O
 
 `cargo test` also needs at least one installed font, because the overlay render tests create a window and the font loader panics when fontconfig finds none. A minimal container or CI image needs one added, such as `ttf-dejavu` on Arch or `dejavu-sans-fonts` on Fedora, which are the packages the PKGBUILD and the RPM spec install for their checks.
 
+`tests/hyprland/run.sh` runs the daemon in a nested Hyprland and checks that the overlay survives monitors that disappear and return. It needs Docker and a GPU render node, so CI does not run it. Give it the directory of a built binary and a scenario, either `format-tables`, `monitor-returns` or `monitor-flaps`. `RENDER_NODE` picks another GPU than `/dev/dri/renderD128`.
+
+```bash
+tests/hyprland/run.sh target/release monitor-returns
+```
+
 ```bash
 git clone https://github.com/MasonRhodesDev/wayland-voice-dictation
 cd wayland-voice-dictation
@@ -546,7 +552,8 @@ dictation-types/              Shared types
 correction-engine/            Correction learning store, diffing and wezterm backend
 slint-gui/                    Overlay (Slint)
 test-loop-ui/                 The test-loop window
-third_party/layer-shika-adapters/  Patched crate for overlay mouse passthrough
+third_party/layer-shika-adapters/  Patched crate for overlay mouse passthrough and monitor changes
+tests/hyprland/               Overlay scenarios in a nested Hyprland
 dist/
   voice-dictation.service     systemd user unit
   macos/                      LaunchAgent template and the Info.plist embedded in the binary
