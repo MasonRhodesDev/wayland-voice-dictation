@@ -384,7 +384,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
         registry: &WlRegistry,
         event: <WlRegistry as Proxy>::Event,
         _data: &GlobalListContents,
-        _conn: &Connection,
+        conn: &Connection,
         qhandle: &QueueHandle<Self>,
     ) {
         match event {
@@ -424,6 +424,12 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
                     if let Some(manager) = state.output_manager() {
                         let mut manager_ref = manager.borrow_mut();
                         manager_ref.remove_output(&output_id, state);
+                    }
+
+                    if let Ok(output) = WlOutput::from_id(conn, output_id) {
+                        if output.version() >= wl_output::REQ_RELEASE_SINCE {
+                            output.release();
+                        }
                     }
                 }
             }
