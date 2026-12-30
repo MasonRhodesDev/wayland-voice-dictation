@@ -153,6 +153,17 @@ impl Segmenter {
     fn open_has_speech(&self) -> bool {
         self.closed.is_empty() || self.last_speech_end.is_some()
     }
+
+    fn preview_parts(&self) -> (&[Range<usize>], usize) {
+        (&self.closed, self.open_start)
+    }
+
+    fn final_parts(&self) -> (&[Range<usize>], usize) {
+        match self.closed.split_last() {
+            Some((last, earlier)) if !self.open_has_speech() => (earlier, last.start),
+            _ => self.preview_parts(),
+        }
+    }
 }
 
 struct Session {
@@ -306,11 +317,13 @@ impl Progress {
             *self = Progress::new(session.id);
         }
         let Session { audio, segments, previewed_len, .. } = session;
-        let (closed, open_start) = if self.segmenting {
-            (&segments.closed[self.frozen.len()..], segments.open_start)
-        } else {
-            (&[][..], 0)
+        let (closed, open_start) = match (self.segmenting, finishing) {
+            (false, _) => (&[][..], 0),
+            (true, false) => segments.preview_parts(),
+            (true, true) => segments.final_parts(),
         };
+        self.frozen.truncate(closed.len());
+        let closed = &closed[self.frozen.len()..];
         let is_preview_due = audio.len() >= MIN_AUDIO_SAMPLES
             && (!closed.is_empty() || audio.len() > previewed_len + RETRANSCRIBE_THRESHOLD);
         if !finishing && !is_preview_due {
@@ -324,7 +337,7 @@ impl Progress {
             len: audio.len(),
             closed: closed.iter().map(|range| audio[range.clone()].to_vec()).collect(),
             open: needs_open.then(|| open.to_vec()),
-            is_split: self.segmenting && !segments.closed.is_empty(),
+            is_split: open_start > 0,
         })
     }
 
@@ -712,6 +725,9 @@ pub(crate) mod tests {
             if samples.len() < self.fail_below {
                 anyhow::bail!("scripted failure on {} samples", samples.len());
             }
+            if samples.iter().all(|&sample| sample == 0) {
+                return Ok("yeah".into());
+            }
             let mut words = Vec::new();
             let mut previous = 0;
             for &sample in samples {
@@ -904,6 +920,17 @@ pub(crate) mod tests {
         driver.finish();
 
         assert_eq!(final_text(&mut rx).await, "w1 w7");
+    }
+
+    #[tokio::test]
+    async fn silence_after_the_last_pause_adds_no_word_to_the_final() {
+        let driver = LocalEngineDriver::new(Arc::new(TokenModel::default()), RATE);
+        let mut rx = driver.subscribe();
+
+        speak(&driver, &[(1, 2000), (0, 1000), (2, 1000), (0, 1500)], true);
+        driver.finish();
+
+        assert_eq!(final_text(&mut rx).await, "w1 w2");
     }
 
     #[tokio::test]
