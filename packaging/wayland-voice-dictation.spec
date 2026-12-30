@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.10.0
+Version:        0.11.0
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -83,6 +83,27 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Wed Dec 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.11.0-1
+- Long dictations keep every sentence. The default Parakeet engine lost
+  whole sentences and repeated phrases in recordings of about a minute.
+  Shorter dictations have fewer wrong words too.
+- The focused app picks a writing style. Chat apps now drop the final
+  period of a single sentence, and code editors skip the punctuation and
+  grammar stages. Set chat = "formal" or editor = "formal" under
+  [app_styles] to get the old behaviour back.
+- New LLM formatting, off by default: a chat model you choose removes
+  "um", false starts and repeated words, and fixes punctuation and casing.
+  Set enabled = true under [llm_format], and endpoint and model under
+  [command_mode]. The daemon then sends the text of each dictation to that
+  endpoint, except in terminals and code editors by default. When the
+  model is slow, unreachable or changes more than a light edit, the text
+  is typed without that cleanup. Raise timeout_ms, for example to 5000,
+  for a model on a CPU.
+- retry --retranscribe types into the window that had focus when you ran
+  it, also when you switch windows while it transcribes.
+- The daemon logs a warning with the reason when incremental_finalize is
+  on and cannot work.
+
 * Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.10.0-1
 - New push to talk: bind start to the press of a key and the new release
   command to letting it go. A tap shorter than min_hold_ms, 250 ms by
