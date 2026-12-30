@@ -86,6 +86,7 @@ async fn only_loopback_endpoints_bypass_the_proxy() {
                     ..CommandModeConfig::default()
                 },
                 category: Default::default(),
+                overlay: None,
             }),
             ..StageContext::default()
         };

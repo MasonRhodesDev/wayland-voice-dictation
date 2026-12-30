@@ -56,9 +56,19 @@ export component Dictation inherits Window {
 A `dictation.slint` that does not compile, has no `Dictation` component, or lacks one of these
 properties is skipped: the daemon logs the reason and shows the built-in style.
 
+### Showing that the text is being formatted
+
+`formatting` is optional. It is true while the `llm_format` stage waits for its model, and `mode`
+stays 2 during that time. The built-in style then writes "Formatting..." next to the spinner. A
+style without this property, such as style2-minimal, keeps showing its processing spinner:
+
+```slint
+    in property <bool> formatting: false;
+```
+
 ### Following the desktop colors
 
-Two more properties are optional. A style that declares both follows the desktop light or dark
+Two more properties are optional too. A style that declares both follows the desktop light or dark
 preference and accent color, and the `[appearance]` section of `config.toml` can fix either one:
 
 ```slint

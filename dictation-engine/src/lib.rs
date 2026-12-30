@@ -146,6 +146,7 @@ impl EngineConfig for Config {
                 config: self.llm_format.clone(),
                 server: self.command_mode.clone(),
                 category,
+                overlay: None,
             }),
             context: ContextBias::default(),
         }
@@ -1447,12 +1448,14 @@ async fn daemon() -> Result<()> {
                                     model_spec: &model_spec,
                                     daemon_engine: &mut preview_engine,
                                     unavailable: ModelSpec::unavailable_reason,
-                                    stage_ctx: config.final_stage_context(
-                                        &user_dict,
-                                        word_sub.clone(),
-                                        aws_credentials.clone(),
-                                        profile.category,
-                                    ),
+                                    stage_ctx: config
+                                        .final_stage_context(
+                                            &user_dict,
+                                            word_sub.clone(),
+                                            aws_credentials.clone(),
+                                            profile.category,
+                                        )
+                                        .showing_formatting_on(&gui_control_tx),
                                     gui_control_tx: &gui_control_tx,
                                 },
                                 |spec, rate| {
@@ -1696,12 +1699,14 @@ async fn daemon() -> Result<()> {
                         .restrict(&config.session_stages(&model_spec, session_engine.as_ref()));
                     let final_ctx = StageContext {
                         context: context_bias.clone(),
-                        ..config.final_stage_context(
-                            &user_dict,
-                            word_sub.clone(),
-                            aws_credentials.clone(),
-                            session_profile.category,
-                        )
+                        ..config
+                            .final_stage_context(
+                                &user_dict,
+                                word_sub.clone(),
+                                aws_credentials.clone(),
+                                session_profile.category,
+                            )
+                            .showing_formatting_on(&gui_control_tx)
                     };
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);

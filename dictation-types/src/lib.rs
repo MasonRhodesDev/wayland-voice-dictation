@@ -14,6 +14,8 @@ pub enum GuiControl {
 
     SetTranscribing,
 
+    SetFormatting,
+
     SetTyping { done: usize, total: usize },
 
     SetClosing,
@@ -38,6 +40,7 @@ pub enum GuiState {
     PreListening,
     Listening,
     Transcribing,
+    Formatting,
     Typing,
     Closing,
 }
