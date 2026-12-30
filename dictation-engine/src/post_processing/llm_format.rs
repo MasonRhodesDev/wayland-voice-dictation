@@ -198,7 +198,9 @@ impl fmt::Display for Rejection {
             Rejection::Empty => f.write_str("empty"),
             Rejection::PromptTags => f.write_str("contains prompt tags"),
             Rejection::TooLong => f.write_str("much longer than the input"),
-            Rejection::LayoutChanged => f.write_str("changed line breaks, tabs, quotes or markup"),
+            Rejection::LayoutChanged => f.write_str(
+                "changed line breaks, tabs, quotes, markup or the punctuation inside a word",
+            ),
             Rejection::NoWordsLeft => f.write_str("no words left"),
             Rejection::AddedOrReordered => f.write_str("added or reordered words"),
             Rejection::DroppedWords(n) => write!(f, "dropped {n} words"),
