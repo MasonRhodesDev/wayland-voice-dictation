@@ -123,7 +123,6 @@ pub struct PipelineConfig {
 pub struct OpenAiConfig {
     pub prompt: String,
     pub keywords_from_dictionary: bool,
-    pub keywords_from_context: bool,
     pub extra_keywords: String,
     pub languages: String,
     pub delay: String,
@@ -140,7 +139,6 @@ impl Default for OpenAiConfig {
         Self {
             prompt: String::new(),
             keywords_from_dictionary: true,
-            keywords_from_context: false,
             extra_keywords: String::new(),
             languages: String::new(),
             delay: DEFAULT_OPENAI_DELAY.to_string(),
@@ -386,10 +384,9 @@ mod tests {
     }
 
     #[test]
-    fn context_biasing_is_off_and_never_sent_by_default() {
+    fn context_biasing_is_off_by_default() {
         let cfg = Config::default();
         assert!(!cfg.daemon.enable_context_biasing);
-        assert!(!cfg.openai.keywords_from_context);
     }
 
     #[test]

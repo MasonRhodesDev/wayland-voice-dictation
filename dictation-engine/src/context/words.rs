@@ -79,8 +79,6 @@ const CREDENTIAL_PREFIXES: &[&str] = &[
 
 const CLOUD_KEY_ID_PREFIXES: &[&str] = &["AKIA", "ASIA"];
 
-const MIN_SHARED_PART: usize = 3;
-
 const MIN_ENCODED_RUN: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,21 +136,6 @@ impl ContextWords {
 
     pub fn glossary(&self) -> Vec<String> {
         self.words.iter().map(|w| w.text.clone()).collect()
-    }
-
-    pub fn shareable_glossary(&self) -> Vec<String> {
-        self.words.iter().filter(|w| w.shareable()).map(|w| w.text.clone()).collect()
-    }
-}
-
-impl ContextWord {
-    pub fn shareable(&self) -> bool {
-        let parts = split_identifier(&self.text);
-        !parts.is_empty()
-            && !looks_like_credential(&self.text)
-            && parts
-                .iter()
-                .all(|p| p.chars().count() >= MIN_SHARED_PART && p.chars().all(char::is_alphabetic))
     }
 }
 
@@ -598,37 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn only_alphabetic_words_with_long_parts_are_shareable() {
-        let screen = format!(
-            "{} hunter2Secret K7MDENG utf8Decode get_user_id hotword_trie hyprctl Hyprland \
-             fetch_user_data",
-            FAKE_SECRETS.join(" ")
-        );
-        let words = ContextWords::new(extract(&[&screen], 100));
-        let all = words.glossary();
-        assert!(all.contains(&"hunter2Secret".to_string()), "{all:?}");
-        let mut shared = words.shareable_glossary();
-        shared.sort();
-        assert_eq!(shared, vec!["Hyprland", "fetch_user_data", "hotword_trie", "hyprctl"]);
-        for word in &all {
-            if FAKE_SECRETS.iter().chain(&["hunter2Secret", "K7MDENG"]).any(|f| f == word) {
-                assert!(!shared.contains(word), "{word} would be sent");
-            }
-        }
-    }
-
-    #[test]
-    fn hand_built_secret_words_are_not_shareable() {
-        let words = ContextWords::spelled(&[
-            ("hunter2Secret", "hunter 2 secret"),
-            ("ghp_FAKEFAKEFAKEFAKE", "ghp fakefakefakefake"),
-            ("xkcd-plmq-7trw-zzvb", "xkcd plmq 7 trw zzvb"),
-            ("hyprctl", "hyprctl"),
-        ]);
-        assert_eq!(words.shareable_glossary(), vec!["hyprctl"]);
-    }
-
-    #[test]
     fn typos_and_variants_of_english_words_are_dropped() {
         let got = extract(&["recieve the seperate definately teh hyprctl"], 10);
         assert_eq!(texts(&got), vec!["hyprctl"]);
@@ -657,18 +609,26 @@ mod tests {
         }
     }
 
-    fn screens_that_share(samples: usize, screen: impl Fn(&mut FakeRandom) -> String) -> usize {
+    fn is_letters_only(word: &str) -> bool {
+        split_identifier(word)
+            .iter()
+            .all(|p| p.chars().count() >= MIN_LEN && p.chars().all(char::is_alphabetic))
+    }
+
+    fn screens_that_keep_letters(
+        samples: usize,
+        screen: impl Fn(&mut FakeRandom) -> String,
+    ) -> usize {
         let mut random = FakeRandom(7);
         (0..samples)
             .filter(|_| {
-                let words = ContextWords::new(extract(&[&screen(&mut random)], 100));
-                !words.shareable_glossary().is_empty()
+                extract(&[&screen(&mut random)], 100).iter().any(|w| is_letters_only(&w.text))
             })
             .count()
     }
 
     #[test]
-    fn pieces_of_encoded_secrets_are_never_shared() {
+    fn letters_from_unbroken_encoded_secrets_are_not_kept() {
         type Screen = fn(&mut FakeRandom) -> String;
         let screens: &[(&str, usize, Screen)] = &[
             ("bare 40", 1000, |r| r.base64(40)),
@@ -692,7 +652,7 @@ mod tests {
         ];
         let leaks: Vec<(&str, usize)> = screens
             .iter()
-            .map(|(name, samples, screen)| (*name, screens_that_share(*samples, screen)))
+            .map(|(name, samples, screen)| (*name, screens_that_keep_letters(*samples, screen)))
             .filter(|(_, leaked)| *leaked > 0)
             .collect();
         assert!(leaks.is_empty(), "{leaks:?}");

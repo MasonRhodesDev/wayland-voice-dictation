@@ -157,7 +157,7 @@ impl EngineConfig for Config {
 
     fn engine_options(&self, user_dict: &UserDictionary, context: &ContextBias) -> EngineOptions {
         EngineOptions {
-            openai: openai_engine::options(&self.openai, &user_dict.app_words(), context),
+            openai: openai_engine::options(&self.openai, &user_dict.app_words()),
             context: context.clone(),
         }
     }
@@ -805,10 +805,7 @@ async fn daemon() -> Result<()> {
     let context_gatherer = ContextGatherer::new(context_bias.clone(), context_settings);
     context_gatherer.warm();
     if context_gatherer.is_active() {
-        info!(
-            "Context biasing on (up to {} words per recording, OpenAI keywords: {})",
-            config.daemon.context_max_words, config.openai.keywords_from_context
-        );
+        info!("Context biasing on (up to {} words per recording)", config.daemon.context_max_words);
     } else if context_settings.enabled {
         let reason = if context_settings.max_words == 0 {
             "context_max_words is 0"
@@ -2373,7 +2370,7 @@ mod config_tests {
             cfg.stage_switches(),
         );
         assert!(!local.contains(&Stage::Grammar));
-        let opts = openai_engine::options(&cfg.openai, &[], &ContextBias::default());
+        let opts = openai_engine::options(&cfg.openai, &[]);
         assert_eq!(opts.keywords, vec!["WorkOS", "JWKS"]);
         assert_eq!(opts.languages, vec!["en"]);
     }
