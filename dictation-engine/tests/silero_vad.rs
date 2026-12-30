@@ -133,7 +133,7 @@ fn voiced_audio_is_speech_and_silence_or_noise_is_not() {
 fn a_pause_between_words_is_counted_as_silence_at_full_length() {
     let Some(detector) = silero() else { return };
     let shared: SharedVad = Arc::new(Mutex::new(Box::new(detector)));
-    let mut session = SessionVad::begin(&shared, -60.0);
+    let mut session = SessionVad::begin(&shared, -60.0, true);
 
     let recording =
         [vowels(1.0), vec![0i16; 2 * SAMPLE_RATE as usize], vowels(1.0), vec![0i16; 8_000]]

@@ -367,11 +367,16 @@ pub struct SessionVad {
     detector: SharedVad,
     silence_threshold_db: f32,
     name: &'static str,
+    segments_at_pauses: bool,
     tracker: SpeechTracker,
 }
 
 impl SessionVad {
-    pub fn begin(detector: &SharedVad, silence_threshold_db: f32) -> Self {
+    pub fn begin(
+        detector: &SharedVad,
+        silence_threshold_db: f32,
+        segments_at_pauses: bool,
+    ) -> Self {
         let name = {
             let mut detector = lock(detector);
             detector.reset();
@@ -381,6 +386,7 @@ impl SessionVad {
             detector: Arc::clone(detector),
             silence_threshold_db,
             name,
+            segments_at_pauses,
             tracker: SpeechTracker::default(),
         }
     }
@@ -412,7 +418,7 @@ impl SessionVad {
         };
         drop(detector);
         self.tracker.observe(samples.len(), is_speech);
-        (self.name == SILERO).then_some(is_speech)
+        (self.segments_at_pauses && self.name == SILERO).then_some(is_speech)
     }
 
     pub fn summary(&self, sample_rate: u32) -> String {
@@ -655,7 +661,7 @@ mod tests {
     #[test]
     fn test_session_vad_resets_detector_and_tracks_speech() {
         let shared = settings(false, 16000).shared_fallback();
-        let mut session = SessionVad::begin(&shared, -40.0);
+        let mut session = SessionVad::begin(&shared, -40.0, true);
         session.observe(&[0i16; 1600]);
         session.observe(&tone(1600));
         session.observe(&[0i16; 800]);
@@ -683,12 +689,12 @@ mod tests {
     #[test]
     fn test_session_vad_gives_segmenting_verdicts_only_from_silero() {
         let silero: SharedVad = Arc::new(Mutex::new(Box::new(ScriptedSilero)));
-        let mut session = SessionVad::begin(&silero, -40.0);
+        let mut session = SessionVad::begin(&silero, -40.0, true);
         assert_eq!(session.observe(&tone(1600)), Some(true));
         assert_eq!(session.observe(&[0i16; 1600]), Some(false));
 
         let db = settings(false, 16000).shared_fallback();
-        let mut session = SessionVad::begin(&db, -40.0);
+        let mut session = SessionVad::begin(&db, -40.0, true);
         assert_eq!(session.observe(&tone(1600)), None);
         assert_eq!(session.observe(&[0i16; 1600]), None);
     }
@@ -696,7 +702,7 @@ mod tests {
     #[test]
     fn test_session_vad_replaces_failing_detector_with_db_threshold() {
         let shared: SharedVad = Arc::new(Mutex::new(Box::new(FailingVad)));
-        let mut session = SessionVad::begin(&shared, -40.0);
+        let mut session = SessionVad::begin(&shared, -40.0, true);
         assert_eq!(session.name(), SILERO);
 
         assert_eq!(session.observe(&tone(1600)), None);
