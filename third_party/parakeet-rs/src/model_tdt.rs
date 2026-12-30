@@ -288,15 +288,11 @@ pub fn greedy_search(
             frame_indices.push(t);
             durations.push(duration);
             tokens_on_frame += 1;
-        } else {
-            if duration > 0 && tokens_on_frame > 0 {
-                t += duration;
-            } else {
-                t += 1;
-            }
-            tokens_on_frame = 0;
         }
-        if tokens_on_frame >= MAX_TOKENS_PER_FRAME {
+        if duration > 0 {
+            t += duration;
+            tokens_on_frame = 0;
+        } else if token == blank_id || tokens_on_frame >= MAX_TOKENS_PER_FRAME {
             t += 1;
             tokens_on_frame = 0;
         }
