@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_default_setting_selects_the_full_chain() {
-        assert_eq!(chain_for(dictation_config::DEFAULT_TEXT_WRITER), &FULL_CHAIN);
+        assert_eq!(chain_for(&dictation_config::DaemonConfig::default().text_writer), &FULL_CHAIN);
     }
 
     #[test]
