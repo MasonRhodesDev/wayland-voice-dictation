@@ -3,6 +3,7 @@ use crate::wayland::surfaces::display_metrics::DisplayMetrics;
 use crate::wayland::surfaces::surface_state::SurfaceState;
 use layer_shika_domain::value_objects::output_info::OutputGeometry;
 use log::{debug, info};
+use slint::PhysicalSize;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
     zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
@@ -25,6 +26,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -114,6 +116,15 @@ impl Dispatch<WlOutput, ()> for AppState {
                 if is_current {
                     for surface in state.all_surfaces_for_output_mut(&output_id) {
                         surface.handle_output_mode(width, height);
+                    }
+                    if let Some(manager) = state.output_manager() {
+                        manager.borrow().set_pending_output_size(
+                            &output_id,
+                            PhysicalSize::new(
+                                width.try_into().unwrap_or_default(),
+                                height.try_into().unwrap_or_default(),
+                            ),
+                        );
                     }
                 }
             }
@@ -383,7 +394,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
         registry: &WlRegistry,
         event: <WlRegistry as Proxy>::Event,
         _data: &GlobalListContents,
-        _conn: &Connection,
+        conn: &Connection,
         qhandle: &QueueHandle<Self>,
     ) {
         match event {
@@ -424,6 +435,12 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
                         let mut manager_ref = manager.borrow_mut();
                         manager_ref.remove_output(&output_id, state);
                     }
+
+                    if let Ok(output) = WlOutput::from_id(conn, output_id) {
+                        if output.version() >= wl_output::REQ_RELEASE_SINCE {
+                            output.release();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -458,6 +475,7 @@ impl_empty_dispatch_app!(
     (WlSeat, ()),
     (WpFractionalScaleManagerV1, ()),
     (WpViewporter, ()),
+    (ZwpLinuxDmabufV1, ()),
     (WpViewport, ()),
     (XdgPositioner, ())
 );
