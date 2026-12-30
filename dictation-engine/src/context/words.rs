@@ -216,7 +216,7 @@ fn without_encoded_runs(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut copied = 0;
     for group in encoding_runs(text).chunk_by(|a, b| continues_run(&text[a.end..b.start])) {
-        if group.iter().any(|run| looks_encoded(&text[run.clone()])) {
+        if group.iter().any(|run| looks_encoded(&text[run.clone()], &text[run.end..])) {
             kept.push_str(&text[copied..group[0].start]);
             copied = group[group.len() - 1].end;
         }
@@ -242,8 +242,10 @@ fn continues_run(gap: &str) -> bool {
         && gap.chars().all(|c| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '\\' | ','))
 }
 
-fn looks_encoded(run: &str) -> bool {
-    run.len() >= MIN_ENCODED_RUN && churns_like_random(run)
+fn looks_encoded(run: &str, following: &str) -> bool {
+    let is_padded = following.starts_with("==") && run.len() % 4 == 2;
+    let chars_per_change = if run.contains(['+', '/']) { 5 } else { 3 };
+    run.len() >= MIN_ENCODED_RUN && (is_padded || shape_churns(run, chars_per_change))
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -333,14 +335,18 @@ fn shape(c: char) -> CharShape {
 }
 
 fn churns_like_random(token: &str) -> bool {
+    shape_churns(token, 3)
+}
+
+fn shape_churns(text: &str, chars_per_change: usize) -> bool {
     let mut changes = 0;
     let mut length = 0;
-    for chunk in token.split(|c: char| !c.is_alphanumeric()) {
+    for chunk in text.split(|c: char| !c.is_alphanumeric()) {
         let shapes: Vec<CharShape> = chunk.chars().map(shape).collect();
         length += shapes.len();
         changes += shapes.windows(2).filter(|w| w[0] != w[1]).count();
     }
-    changes >= 4 && changes * 3 >= length
+    changes >= 4 && changes * chars_per_change >= length
 }
 
 fn looks_like_recovery_code(token: &str) -> bool {
@@ -668,6 +674,8 @@ mod tests {
             ("bare 40", 1000, |r| r.base64(40)),
             ("bare 44", 1000, |r| format!("{}=", r.base64(43))),
             ("bare 24", 1000, |r| format!("{}==", r.base64(22))),
+            ("bare 24 without padding", 1000, |r| r.base64(24)),
+            ("bare 32", 1000, |r| r.base64(32)),
             ("assignment", 1000, |r| format!("SECRET_KEY={}", r.base64(40))),
             ("double quotes", 1000, |r| format!("SECRET_KEY=\"{}\"", r.base64(40))),
             ("json", 1000, |r| format!("{{\"secret\": \"{}\"}}", r.base64(40))),
