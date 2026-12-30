@@ -1,4 +1,5 @@
 use super::clipboard_owner::{self, Snapshot};
+use super::shortcut::Keyboard;
 use super::WriteError;
 use crate::command_mode::CapturedWindow;
 use anyhow::{Context, Result};
@@ -18,12 +19,15 @@ const SNAPSHOT_LIMITS: SnapshotLimits =
     SnapshotLimits { deadline: Duration::from_millis(1500), max_bytes: 64 * 1024 * 1024 };
 
 pub(super) trait Clipboard {
+    type Keys;
+
     async fn list_types(&mut self) -> Result<Option<Vec<String>>>;
     async fn read(&self, mime: &str) -> Result<Vec<u8>>;
     async fn set(&mut self, mime: Option<&str>, data: &[u8]) -> Result<()>;
     async fn clear(&mut self) -> Result<()>;
     async fn restore(&mut self, snapshot: Snapshot) -> Result<()>;
-    async fn send_paste(&mut self, terminal: bool) -> Result<()>;
+    async fn open_keys(&mut self) -> Result<Self::Keys>;
+    async fn press_paste(&mut self, keys: Self::Keys, terminal: bool) -> Result<()>;
     async fn sleep(&mut self, d: Duration);
 }
 
@@ -37,14 +41,6 @@ fn best_single_type(snapshot: &Snapshot) -> Option<usize> {
         .or_else(|| pos(&|m| m == "text/plain"))
         .or_else(|| pos(&|m| m.starts_with("text/")))
         .or(if snapshot.is_empty() { None } else { Some(0) })
-}
-
-fn paste_keystroke_args(terminal: bool) -> &'static [&'static str] {
-    if terminal {
-        &["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
-    } else {
-        &["-M", "ctrl", "-k", "v", "-m", "ctrl"]
-    }
 }
 
 fn is_empty_clipboard_message(stderr: &str) -> bool {
@@ -191,6 +187,9 @@ pub(super) async fn paste<C: Clipboard>(
         None
     };
 
+    let keys =
+        c.open_keys().await.map_err(|e| unavailable("cannot press the paste shortcut", e))?;
+
     if let Err(e) = c.set(Some(TEXT_MIME), text.as_bytes()).await {
         put_back_quietly(c, snapshot).await;
         return Err(unavailable("wl-copy failed", e));
@@ -210,9 +209,9 @@ pub(super) async fn paste<C: Clipboard>(
         )));
     }
 
-    if let Err(e) = c.send_paste(terminal).await {
+    if let Err(e) = c.press_paste(keys, terminal).await {
         put_back_unless_replaced(c, text, snapshot).await;
-        return Err(unavailable("paste keystroke failed", e));
+        return Err(WriteError::Failed(e.context("the paste shortcut may not have arrived")));
     }
 
     Ok(snapshot.map(|snapshot| PendingRestore {
@@ -265,6 +264,8 @@ impl SystemClipboard {
 }
 
 impl Clipboard for SystemClipboard {
+    type Keys = Keyboard;
+
     async fn list_types(&mut self) -> Result<Option<Vec<String>>> {
         let out = Self::wl_paste(&["--list-types"]).await?;
         if !out.status.success() {
@@ -326,17 +327,12 @@ impl Clipboard for SystemClipboard {
         }
     }
 
-    async fn send_paste(&mut self, terminal: bool) -> Result<()> {
-        let out = tokio::process::Command::new("wtype")
-            .args(paste_keystroke_args(terminal))
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .context("cannot run wtype")?;
-        if !out.status.success() {
-            anyhow::bail!("wtype: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(())
+    async fn open_keys(&mut self) -> Result<Keyboard> {
+        tokio::task::spawn_blocking(Keyboard::open).await?
+    }
+
+    async fn press_paste(&mut self, keys: Keyboard, terminal: bool) -> Result<()> {
+        tokio::task::spawn_blocking(move || keys.press_paste(terminal)).await?
     }
 
     async fn sleep(&mut self, d: Duration) {
@@ -378,6 +374,7 @@ mod tests {
         contents: Snapshot,
         log: Vec<String>,
         fail_paste: bool,
+        no_keyboard: bool,
         fail_set_after_taking: bool,
         set_is_ignored: bool,
         steal_after_paste: Option<Snapshot>,
@@ -390,6 +387,8 @@ mod tests {
     }
 
     impl Clipboard for FakeClipboard {
+        type Keys = ();
+
         async fn list_types(&mut self) -> Result<Option<Vec<String>>> {
             self.log.push("list".into());
             if self.pasted && self.listing_fails_after_paste {
@@ -437,13 +436,17 @@ mod tests {
             self.restored = Some(snapshot);
             Ok(())
         }
-        async fn send_paste(&mut self, terminal: bool) -> Result<()> {
+        async fn open_keys(&mut self) -> Result<()> {
+            anyhow::ensure!(!self.no_keyboard, "no virtual keyboard");
+            Ok(())
+        }
+        async fn press_paste(&mut self, _: (), terminal: bool) -> Result<()> {
             self.log.push(format!("paste terminal={terminal}"));
             if let Some(stolen) = self.steal_after_paste.take() {
                 self.contents = stolen;
             }
             if self.fail_paste {
-                anyhow::bail!("wtype missing");
+                anyhow::bail!("broken pipe");
             }
             self.pasted = true;
             Ok(())
@@ -541,7 +544,7 @@ mod tests {
             ..Default::default()
         };
         let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
-        assert!(matches!(err, WriteError::Unavailable(_)), "{err:?}");
+        assert!(matches!(err, WriteError::Failed(_)), "{err:?}");
         assert_eq!(c.contents, stolen);
         assert_eq!(c.restored, None);
     }
@@ -638,12 +641,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_keystroke_restores_the_clipboard_and_falls_through() {
+    async fn a_paste_shortcut_that_may_not_have_arrived_stops_the_chain_and_restores() {
         let original = snap(&[(TEXT_MIME, "old")]);
         let mut c =
             FakeClipboard { contents: original.clone(), fail_paste: true, ..Default::default() };
         let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
-        assert!(matches!(err, WriteError::Unavailable(ref m) if m.contains("paste keystroke")));
+        assert!(matches!(err, WriteError::Failed(_)), "{err:?}");
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
+    async fn a_compositor_without_virtual_keyboards_falls_through_with_the_clipboard_untouched() {
+        let original = snap(&[(TEXT_MIME, "old")]);
+        let mut c =
+            FakeClipboard { contents: original.clone(), no_keyboard: true, ..Default::default() };
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
+        assert!(matches!(err, WriteError::Unavailable(_)), "{err:?}");
+        assert_eq!(c.log, vec!["list"]);
         assert_eq!(c.contents, original);
     }
 
@@ -697,15 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn terminals_paste_with_ctrl_shift_v() {
-        assert_eq!(paste_keystroke_args(false), ["-M", "ctrl", "-k", "v", "-m", "ctrl"]);
-        assert_eq!(
-            paste_keystroke_args(true),
-            ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
-        );
-    }
-
-    #[test]
     fn wl_paste_empty_clipboard_messages_mean_empty() {
         assert!(is_empty_clipboard_message("Nothing is copied\n"));
         assert!(is_empty_clipboard_message("No selection\n"));
@@ -718,6 +723,8 @@ mod tests {
     }
 
     impl Clipboard for NoKeystroke {
+        type Keys = ();
+
         async fn list_types(&mut self) -> Result<Option<Vec<String>>> {
             self.inner.list_types().await
         }
@@ -733,7 +740,10 @@ mod tests {
         async fn restore(&mut self, snapshot: Snapshot) -> Result<()> {
             self.inner.restore(snapshot).await
         }
-        async fn send_paste(&mut self, terminal: bool) -> Result<()> {
+        async fn open_keys(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn press_paste(&mut self, _: (), terminal: bool) -> Result<()> {
             self.pastes.push(terminal);
             Ok(())
         }

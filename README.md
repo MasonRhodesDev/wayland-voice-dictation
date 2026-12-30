@@ -56,7 +56,7 @@ flowchart TD
 ### Linux
 
 - A Wayland compositor. Hyprland gets the most features (see [Per-app behaviour](#per-app-behaviour)).
-- `wtype` to type the text and to press the paste shortcut
+- `wtype` to type the text
 - PipeWire, or ALSA through the cpal backend
 - ONNX Runtime (`libonnxruntime.so`). The daemon loads it at runtime from the library path, or from `ORT_DYLIB_PATH` if you set it.
 - About 2.5 GB of disk space for the Parakeet model
@@ -354,7 +354,7 @@ The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[llm_forma
 On Linux the daemon has three ways to put the final text into the focused window. It tries them in this order and uses the first one that is available:
 
 1. **Input method** (`zwp_input_method_v2`): commits the whole text in one step and does not use the clipboard. It needs a window that supports Wayland text input, such as a GTK app, or Chromium or Electron started with `--enable-wayland-ime`. It is skipped when another input method (fcitx5, ibus) is active, when the compositor lacks the protocol, when the text is longer than 3500 bytes, or when the window accepts no input-method text within 300 ms.
-2. **Clipboard paste**: copies the text and presses Ctrl+V, or Ctrl+Shift+V in terminals. It needs `wl-clipboard`. The daemon cannot tell whether the window accepted the paste. If no text appears, press your [`retry`](#retry) key.
+2. **Clipboard paste**: copies the text and presses Ctrl+V, or Ctrl+Shift+V in terminals. It needs `wl-clipboard` and a compositor that supports virtual keyboards. The daemon cannot tell whether the window accepted the paste. If no text appears, press your [`retry`](#retry) key.
 3. **`wtype`**: types the text.
 
 Trying a writer takes time, so the daemon checks again that the window you dictated into is active before it moves on to the next writer and before it presses the paste shortcut. If another window is active and it cannot refocus yours, it writes nothing, logs an error and shows a notification, and `retry` types the text later.

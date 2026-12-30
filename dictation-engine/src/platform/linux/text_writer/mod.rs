@@ -1,6 +1,7 @@
 mod clipboard_owner;
 mod ime;
 mod paste;
+mod shortcut;
 
 use crate::command_mode::CapturedWindow;
 use crate::platform::typing::refuse_in_unit_tests;
@@ -326,10 +327,10 @@ pub fn text_writer_report() -> Vec<String> {
         };
         lines.push(format!("ime    {}", ime::probe_slot(IME_ACTIVATE_TIMEOUT)));
         lines.push(format!(
-            "paste  {}, {}, {} (keystroke); {}",
+            "paste  {}, {}, {}; {}",
             command_found("wl-copy"),
             command_found("wl-paste"),
-            command_found("wtype"),
+            shortcut::availability(),
             restore
         ));
         lines.push(format!("wtype  {}", command_found("wtype")));
