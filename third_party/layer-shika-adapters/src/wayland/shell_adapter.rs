@@ -40,6 +40,7 @@ use smithay_client_toolkit::reexports::calloop::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use wayland_client::{
+    globals::{registry_queue_init, GlobalList},
     Connection, EventQueue, Proxy, QueueHandle,
     backend::ObjectId,
     protocol::{wl_pointer::WlPointer, wl_surface::WlSurface},
@@ -78,11 +79,11 @@ pub struct WaylandShellSystem {
 impl WaylandShellSystem {
     pub fn new(config: &WaylandSurfaceConfig) -> Result<Self> {
         info!("Initializing WindowingSystem");
-        let (connection, mut event_queue) = Self::init_wayland_connection()?;
+        let (connection, globals, mut event_queue) = Self::init_wayland_connection()?;
         let event_loop =
             EventLoop::try_new().map_err(|e| EventLoopError::Creation { source: e })?;
 
-        let state = Self::init_state(config, &connection, &mut event_queue)?;
+        let state = Self::init_state(config, &connection, &globals, &mut event_queue)?;
 
         Ok(Self {
             state,
@@ -103,11 +104,11 @@ impl WaylandShellSystem {
             "Initializing WindowingSystem with {} surface configs",
             configs.len()
         );
-        let (connection, mut event_queue) = Self::init_wayland_connection()?;
+        let (connection, globals, mut event_queue) = Self::init_wayland_connection()?;
         let event_loop =
             EventLoop::try_new().map_err(|e| EventLoopError::Creation { source: e })?;
 
-        let state = Self::init_state_multi(configs, &connection, &mut event_queue)?;
+        let state = Self::init_state_multi(configs, &connection, &globals, &mut event_queue)?;
 
         Ok(Self {
             state,
@@ -117,10 +118,11 @@ impl WaylandShellSystem {
         })
     }
 
-    fn init_wayland_connection() -> Result<(Rc<Connection>, EventQueue<AppState>)> {
+    fn init_wayland_connection() -> Result<(Rc<Connection>, GlobalList, EventQueue<AppState>)> {
         let connection = Rc::new(Connection::connect_to_env()?);
-        let event_queue = connection.new_event_queue();
-        Ok((connection, event_queue))
+        let (globals, event_queue) = registry_queue_init(&connection)
+            .map_err(|e| LayerShikaError::GlobalInitialization { source: e })?;
+        Ok((connection, globals, event_queue))
     }
 
     fn create_layer_surface_config(config: &WaylandSurfaceConfig) -> LayerSurfaceConfig {
@@ -187,7 +189,8 @@ impl WaylandShellSystem {
                 .with_exclusive_zone(config.exclusive_zone)
                 .with_connection(Rc::new(connection.clone()))
                 .with_pointer(Rc::clone(pointer))
-                .with_window(Rc::clone(&window));
+                .with_window(Rc::clone(&window))
+                .with_dmabuf(global_ctx.dmabuf.clone());
 
             if let Some(fs) = &surface_ctx.fractional_scale {
                 builder = builder.with_fractional_scale(Rc::clone(fs));
@@ -271,9 +274,10 @@ impl WaylandShellSystem {
     fn init_state(
         config: &WaylandSurfaceConfig,
         connection: &Connection,
+        globals: &GlobalList,
         event_queue: &mut EventQueue<AppState>,
     ) -> Result<AppState> {
-        let global_ctx = GlobalContext::initialize(connection, &event_queue.handle())?;
+        let global_ctx = GlobalContext::initialize(connection, globals, &event_queue.handle())?;
         let layer_surface_config = Self::create_layer_surface_config(config);
 
         let pointer = Rc::new(global_ctx.seat.get_pointer(&event_queue.handle(), ()));
@@ -350,9 +354,10 @@ impl WaylandShellSystem {
     fn init_state_multi(
         configs: &[ShellSurfaceConfig],
         connection: &Connection,
+        globals: &GlobalList,
         event_queue: &mut EventQueue<AppState>,
     ) -> Result<AppState> {
-        let global_ctx = GlobalContext::initialize(connection, &event_queue.handle())?;
+        let global_ctx = GlobalContext::initialize(connection, globals, &event_queue.handle())?;
 
         let pointer = Rc::new(global_ctx.seat.get_pointer(&event_queue.handle(), ()));
         let shared_serial = Rc::new(SharedPointerSerial::new());
@@ -485,7 +490,8 @@ impl WaylandShellSystem {
                     .with_exclusive_zone(config.exclusive_zone)
                     .with_connection(Rc::new(connection.clone()))
                     .with_pointer(Rc::clone(pointer))
-                    .with_window(Rc::clone(&window));
+                    .with_window(Rc::clone(&window))
+                    .with_dmabuf(global_ctx.dmabuf.clone());
 
                 if let Some(fs) = &surface_ctx.fractional_scale {
                     builder = builder.with_fractional_scale(Rc::clone(fs));
@@ -520,6 +526,7 @@ impl WaylandShellSystem {
             layer_shell: params.global_ctx.layer_shell.clone(),
             fractional_scale_manager: params.global_ctx.fractional_scale_manager.clone(),
             viewporter: params.global_ctx.viewporter.clone(),
+            dmabuf: params.global_ctx.dmabuf.clone(),
             render_factory: Rc::clone(params.render_factory),
             popup_context: params.popup_context.clone(),
             pointer: Rc::clone(params.pointer),
