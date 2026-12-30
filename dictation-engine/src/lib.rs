@@ -72,6 +72,13 @@ trait EngineConfig {
     fn session_stages(&self, spec: &ModelSpec, engine: &dyn StreamingEngine) -> Vec<Stage>;
     fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions;
     fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings;
+    fn begin_session_vad(&self, detector: &vad::SharedVad) -> vad::SessionVad;
+    fn incremental_finalize_obstacle(
+        &self,
+        provider: Provider,
+        sample_rate: u32,
+        session_vad: &vad::SessionVad,
+    ) -> Option<String>;
     fn correction_settings(&self) -> platform::CorrectionSettings;
 }
 
@@ -111,6 +118,37 @@ impl EngineConfig for Config {
             silero_threshold: self.daemon.vad_threshold,
             silence_threshold_db: self.daemon.silence_threshold_db,
             sample_rate,
+        }
+    }
+
+    fn begin_session_vad(&self, detector: &vad::SharedVad) -> vad::SessionVad {
+        vad::SessionVad::begin(
+            detector,
+            self.daemon.silence_threshold_db,
+            self.daemon.incremental_finalize,
+        )
+    }
+
+    fn incremental_finalize_obstacle(
+        &self,
+        provider: Provider,
+        sample_rate: u32,
+        session_vad: &vad::SessionVad,
+    ) -> Option<String> {
+        if !self.daemon.incremental_finalize {
+            return None;
+        }
+        let settings = self.vad_settings(sample_rate);
+        if provider != Provider::Parakeet {
+            Some(format!("the {} engine is not a local model", provider.key()))
+        } else if !settings.silero_enabled {
+            Some("vad_enabled is false".into())
+        } else if !settings.silero_supports_sample_rate() {
+            Some(format!("Silero does not support a sample rate of {sample_rate} Hz"))
+        } else if session_vad.name() != vad::SILERO {
+            Some("the Silero model is not loaded".into())
+        } else {
+            None
         }
     }
 
@@ -1050,10 +1088,15 @@ async fn daemon() -> Result<()> {
                                 *vad.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                     loaded;
                             }
-                            let mut session_vad =
-                                vad::SessionVad::begin(&vad, silence_threshold_db);
+                            let mut session_vad = config.begin_session_vad(&vad);
                             let mut audible_gate = vad::AudibleGate::new(silence_threshold_db);
-                            let incremental_finalize = config.daemon.incremental_finalize;
+                            if let Some(obstacle) = config.incremental_finalize_obstacle(
+                                model_spec.provider,
+                                sample_rate,
+                                &session_vad,
+                            ) {
+                                warn!("incremental_finalize is on but cannot work, so the whole recording is transcribed at the end: {obstacle}");
+                            }
                             info!(
                                 "Session VAD: {} (audio is kept from the first buffer above {:.1} dB)",
                                 session_vad.name(),
@@ -1110,9 +1153,7 @@ async fn daemon() -> Result<()> {
                                                         let _ = spectrum_tx_clone.send(chunk);
                                                     }
 
-                                                    let verdict = session_vad
-                                                        .observe(&samples)
-                                                        .filter(|_| incremental_finalize);
+                                                    let verdict = session_vad.observe(&samples);
                                                     if let Some(audio) = audible_gate.admit(samples) {
                                                         if let Err(e) = engine_clone.process_audio_with_vad(&audio, verdict) {
                                                             error!("Processing error: {}", e);
@@ -1915,10 +1956,9 @@ pub async fn transcribe_file(
 
     let mut session_vad = if paced && config.daemon.incremental_finalize {
         let settings = config.vad_settings(16_000);
-        let silence_threshold_db = settings.silence_threshold_db;
         let detector = tokio::task::spawn_blocking(move || vad::create_vad(&settings)).await?;
         let shared: vad::SharedVad = Arc::new(std::sync::Mutex::new(detector));
-        Some(vad::SessionVad::begin(&shared, silence_threshold_db))
+        Some(config.begin_session_vad(&shared))
     } else {
         None
     };
@@ -1981,6 +2021,64 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    const RATE: u32 = 16_000;
+
+    struct NamedVad(&'static str);
+
+    impl vad::VoiceActivityDetector for NamedVad {
+        fn process(&mut self, samples: &[i16]) -> Result<bool> {
+            Ok(samples.iter().any(|&s| s != 0))
+        }
+
+        fn reset(&mut self) {}
+
+        fn name(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    fn session_vad(config: &Config, detector: &'static str) -> vad::SessionVad {
+        config.begin_session_vad(&Arc::new(std::sync::Mutex::new(Box::new(NamedVad(detector)))))
+    }
+
+    fn incremental(extra: &str) -> Config {
+        Config::parse(&format!("[daemon]\nincremental_finalize = true\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn a_dictation_is_split_at_pauses_only_with_incremental_finalize() {
+        let mut default = session_vad(&Config::default(), vad::SILERO);
+        assert_eq!(default.observe(&[1; 1_600]), None);
+        assert_eq!(default.observe(&[0; 1_600]), None);
+
+        let mut on = session_vad(&incremental(""), vad::SILERO);
+        assert_eq!(on.observe(&[1; 1_600]), Some(true));
+        assert_eq!(on.observe(&[0; 1_600]), Some(false));
+    }
+
+    #[test]
+    fn incremental_finalize_names_what_keeps_it_from_working() {
+        let obstacle = |config: &Config, provider, rate, detector| {
+            config.incremental_finalize_obstacle(provider, rate, &session_vad(config, detector))
+        };
+        let on = incremental("");
+        let no_vad = incremental("vad_enabled = false");
+        let local = Provider::Parakeet;
+
+        for (config, provider, rate, detector, expected) in [
+            (&on, Provider::OpenAi, RATE, vad::SILERO, "openai"),
+            (&no_vad, local, RATE, vad::DB_THRESHOLD, "vad_enabled"),
+            (&on, local, 48_000, vad::DB_THRESHOLD, "48000"),
+            (&on, local, RATE, vad::DB_THRESHOLD, "Silero model"),
+        ] {
+            let reason = obstacle(config, provider, rate, detector).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+        }
+
+        assert_eq!(obstacle(&on, local, RATE, vad::SILERO), None);
+        assert_eq!(obstacle(&Config::default(), Provider::OpenAi, RATE, vad::DB_THRESHOLD), None);
+    }
 
     #[test]
     fn legacy_config_parses_and_keeps_local_chain() {
