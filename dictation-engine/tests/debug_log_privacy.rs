@@ -7,7 +7,8 @@ use dictation_engine::chunking::{
 };
 use dictation_engine::platform::type_words;
 use dictation_engine::stream_engine::{
-    transcribe_samples, LocalEngineDriver, LocalModel, StreamingEngine, TranscriptEvent,
+    final_transcript, transcribe_samples, LocalEngineDriver, LocalModel, StreamingEngine,
+    TranscriptEvent,
 };
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -91,12 +92,18 @@ async fn debug_logs_hold_no_transcribed_typed_or_observed_text() {
         .with_writer(log.clone())
         .init();
 
-    let engine = LocalEngineDriver::new(Arc::new(PrivateSpeech));
+    let engine = LocalEngineDriver::new(Arc::new(PrivateSpeech), 16_000);
     let mut events = engine.subscribe();
     engine.process_audio(&vec![1; 160_000]).unwrap();
     let partial = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap();
     assert!(matches!(partial, Some(TranscriptEvent::Partial(_))));
     assert_eq!(transcribe_samples(&engine, &[1; 1600]).await.unwrap(), "private instruction");
+
+    let mut events = engine.subscribe();
+    engine.process_audio_with_vad(&[1; 32_000], Some(true)).unwrap();
+    engine.process_audio_with_vad(&[0; 16_000], Some(false)).unwrap();
+    engine.finish();
+    final_transcript(&mut events, || {}).await.unwrap();
 
     let chunks = ChunkConfig::new(2, 1, 16_000);
     let merged = transcribe_chunked_with_timestamps(&vec![1; 80_000], &chunks, |_| {
@@ -113,6 +120,7 @@ async fn debug_logs_hold_no_transcribed_typed_or_observed_text() {
     let mut expected_lines = vec![
         "driver: partial",
         "driver: final",
+        "driver: froze segment 0",
         "transcribe_chunked_ts: chunk 0 -> 13 chars",
         "Typing 13 characters",
     ];

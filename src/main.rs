@@ -96,7 +96,9 @@ enum Commands {
         about = "Transcribe a WAV through an engine and its post-processing stages",
         long_about = "Run a 16 kHz mono WAV through the configured engine (or --model) and the\n\
                       same resolved post-processing stages the daemon uses, then print the raw\n\
-                      and processed text with timings. Use it to compare engines on one clip."
+                      and processed text with timings. Use it to compare engines on one clip.\n\n\
+                      With --paced and incremental_finalize = true it also runs the speech\n\
+                      detection of the daemon, which downloads the Silero model if it is missing."
     )]
     TranscribeFile {
         #[arg(help = "Path to a 16 kHz mono 16-bit WAV")]
@@ -1177,6 +1179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))?;
             println!("model:      {}", r.model);
             println!("stages:     {}", r.stages);
+            println!("vad:        {}", r.vad);
             println!("audio:      {:.1} s", r.audio_secs);
             match r.first_partial_ms {
                 Some(ms) => println!("partials:   {} (first after {} ms)", r.partials, ms),
@@ -1284,7 +1287,7 @@ mod tests {
             .filter(|section| section.id == "daemon")
             .flat_map(|section| section.fields.iter().map(|field| field.id.as_str()))
             .collect();
-        for id in ["vad_enabled", "vad_threshold", "silence_threshold_db"] {
+        for id in ["vad_enabled", "vad_threshold", "incremental_finalize", "silence_threshold_db"] {
             assert!(daemon_fields.contains(&id), "schema is missing daemon.{id}");
         }
     }
