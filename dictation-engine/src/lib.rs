@@ -143,6 +143,7 @@ impl EngineConfig for Config {
                 server: self.command_mode.clone(),
                 category,
             }),
+            context: ContextBias::default(),
         }
     }
 
