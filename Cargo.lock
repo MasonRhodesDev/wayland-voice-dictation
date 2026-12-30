@@ -7503,19 +7503,21 @@ dependencies = [
 [[package]]
 name = "schema-tui"
 version = "0.1.0"
-source = "git+https://github.com/MasonRhodesDev/schema-tui.git?rev=90bf1526f31cf20852b9c02fb3d17c94746fc425#90bf1526f31cf20852b9c02fb3d17c94746fc425"
+source = "git+https://github.com/MasonRhodesDev/schema-tui.git?rev=24259905603ec2b9bfd85508bd31f2c24a2ea0bb#24259905603ec2b9bfd85508bd31f2c24a2ea0bb"
 dependencies = [
  "anyhow",
  "crossterm",
  "dirs 5.0.1",
  "glob",
+ "libc",
  "ratatui",
  "regex",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "signal-hook",
  "tokio",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]

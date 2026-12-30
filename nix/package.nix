@@ -81,7 +81,7 @@ rustPlatform.buildRustPackage {
     outputHashes = {
       "hypr-slint-runtime-0.1.0" = "sha256-ZUbG7x10FNSXCOGjA+Q+bdtTflTSZ0XSVmdlB6PIjts=";
       "ksni-0.3.3" = "sha256-zYUT8op7aSSPq9lpwijSN9j9bsgbld/UUNvpJ1jBGTs=";
-      "schema-tui-0.1.0" = "sha256-YbVTwxVyRJSSTyDERmhmaO+a8/AWQCiFSnW9bl9vzx0=";
+      "schema-tui-0.1.0" = "sha256-Y24ilpljD7o9pHO8MAGbXawmn8oJlL2Cr2Rtwrv+ORs=";
     };
   };
 
