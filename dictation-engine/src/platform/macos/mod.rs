@@ -13,7 +13,7 @@ mod wezterm;
 use anyhow::Result;
 use std::path::Path;
 
-use crate::platform::ImeProbeOptions;
+use crate::platform::{ImeProbeOptions, WriteRequest};
 
 #[cfg(not(feature = "tray"))]
 pub use super::no_tray::spawn_tray;
@@ -48,6 +48,21 @@ pub fn notify_watchdog() -> Result<()> {
 
 pub fn copy_to_clipboard(_text: &str) -> Result<bool> {
     Ok(false)
+}
+
+pub(crate) async fn write_text(
+    req: &WriteRequest<'_>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<String> {
+    if let Some(target) = req.target {
+        target.refocus().await.ok();
+    }
+    type_text_with_progress(req.text, req.word_delay_ms, on_progress).await?;
+    Ok("keyboard events".to_string())
+}
+
+pub fn text_writer_report() -> Vec<String> {
+    Vec::new()
 }
 
 const COMMAND_MODE_UNSUPPORTED: &str = "command mode is not supported on macOS yet";

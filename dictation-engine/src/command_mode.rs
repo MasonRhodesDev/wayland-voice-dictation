@@ -238,6 +238,18 @@ pub trait CapturedWindow {
     fn class(&self) -> &str;
     fn refocus(&self) -> impl Future<Output = Result<()>>;
     fn is_active(&self) -> impl Future<Output = bool>;
+
+    fn bring_back(&self) -> impl Future<Output = bool> {
+        async {
+            if self.is_active().await {
+                return true;
+            }
+            if let Err(error) = self.refocus().await {
+                warn!("Could not refocus the captured window: {error:#}");
+            }
+            self.is_active().await
+        }
+    }
 }
 
 impl CapturedWindow for FocusTarget {
@@ -335,13 +347,8 @@ where
         return Err(anyhow!("the rewrite has no text that can be typed").into());
     }
 
-    if !window.is_active().await {
-        if let Err(error) = window.refocus().await {
-            warn!("Command mode could not refocus the captured window: {error:#}");
-        }
-        if !window.is_active().await {
-            return Err(anyhow!("the captured window is no longer the active one").into());
-        }
+    if !window.bring_back().await {
+        return Err(anyhow!("the captured window is no longer the active one").into());
     }
 
     let total_chars = text.chars().count();

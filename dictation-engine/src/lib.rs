@@ -42,7 +42,7 @@ use command_mode::{CapturedWindow, CommandFailure};
 use control::{
     relay_unheld, CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState, HoldTimer,
 };
-use dictation_config::Config;
+use dictation_config::{Config, DaemonConfig};
 use engine_load::EngineLoad;
 use idle_wait::{time_until_release, IdleEvent};
 use model_selector::{EngineOptions, ModelSpec, Provider};
@@ -1393,6 +1393,7 @@ async fn daemon() -> Result<()> {
                                         text,
                                         target.as_ref(),
                                         &profile,
+                                        &config.daemon,
                                         &gui_control_tx,
                                         corrections,
                                     )
@@ -1656,15 +1657,17 @@ async fn daemon() -> Result<()> {
                         &processed_result,
                         focus_target.as_ref(),
                         &session_profile,
+                        &config.daemon,
                         &gui_control_tx,
                         &mut corrections,
                     )
                     .await
                     {
                         error!(
-                            "Could not type the dictation, so focus the right window and run `voice-dictation retry`: {:#}",
+                            "The dictation may be missing. If it is, focus the right window and run `voice-dictation retry`: {:#}",
                             e
                         );
+                        notify_in_background(DICTATION_NOT_WRITTEN);
                     }
 
                     let _ = gui_control_tx.send(GuiControl::SetClosing);
@@ -1833,10 +1836,13 @@ async fn type_retried_text(
     text: String,
     target: Option<&platform::FocusTarget>,
     profile: &app_profile::AppProfile,
+    daemon: &DaemonConfig,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
-    let typed = type_final_text(&text, target, profile, gui_control_tx, corrections).await?;
+    let typing_only = DaemonConfig { text_writer: "wtype".to_string(), ..daemon.clone() };
+    let typed =
+        type_final_text(&text, target, profile, &typing_only, gui_control_tx, corrections).await?;
     let _ = gui_control_tx.send(GuiControl::SetClosing);
     tokio::time::sleep(Duration::from_millis(350)).await;
     let _ = gui_control_tx.send(GuiControl::SetHidden);
@@ -1847,6 +1853,7 @@ async fn type_final_text(
     text: &str,
     target: Option<&platform::FocusTarget>,
     profile: &app_profile::AppProfile,
+    daemon: &DaemonConfig,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
@@ -1854,16 +1861,14 @@ async fn type_final_text(
         .process(text)
         .map_err(|e| anyhow::anyhow!("sanitizing the text failed: {e:#}"))?;
 
-    let copied = platform::copy_to_clipboard(&typed).unwrap_or_else(|e| {
-        warn!("{:#}", e);
-        false
-    });
+    let copied = daemon.keep_result_in_clipboard
+        && !typed.is_empty()
+        && platform::copy_to_clipboard(&typed).unwrap_or_else(|e| {
+            warn!("{:#}", e);
+            false
+        });
     if copied {
         debug!("Copied to clipboard ({} chars)", typed.len());
-    }
-
-    if let Some(target) = target {
-        target.refocus().await.ok();
     }
 
     let word_count = typed.split_whitespace().count() as u64;
@@ -1876,14 +1881,24 @@ async fn type_final_text(
         );
     }
     info!(
-        "Typing into {:?} ({:?} mode, delay={}ms)...",
+        "Writing into {:?} ({:?} mode, delay={}ms)...",
         target.map(|t| t.class()),
         profile.category,
         profile.word_delay_ms
     );
+    let request = platform::WriteRequest {
+        text: &typed,
+        target,
+        category: writer_category(profile.category, target.map(|t| t.class())),
+        word_delay_ms: profile.word_delay_ms,
+        preferred_writer: &daemon.text_writer,
+        ime_in_terminals: daemon.ime_in_terminals,
+        keep_in_clipboard: copied,
+        paste_restore_delay: daemon.paste_restore_delay(),
+    };
     let typing_tx = gui_control_tx.clone();
     let mut last_sent = 0usize;
-    platform::type_text_with_progress(&typed, profile.word_delay_ms, move |done, total| {
+    let writer = platform::write_text(&request, move |done, total| {
         let step = (total / 50).max(1);
         if done == 0 || done == total || done - last_sent >= step {
             last_sent = done;
@@ -1891,7 +1906,7 @@ async fn type_final_text(
         }
     })
     .await?;
-    info!("Typed!");
+    info!("Text written via {}", writer);
 
     corrections.record_injection(
         &typed,
@@ -1899,6 +1914,20 @@ async fn type_final_text(
         target.and_then(|t| t.pid()),
     );
     Ok(typed)
+}
+
+const DICTATION_NOT_WRITTEN: &str = "The dictation may be missing. If it is, focus the right window and press your voice-dictation retry key.";
+
+fn writer_category(
+    profile: window_detect::AppCategory,
+    window_class: Option<&str>,
+) -> window_detect::AppCategory {
+    use window_detect::AppCategory::{Editor, Terminal};
+    let builtin = window_class.map(app_profile::builtin_category);
+    [Terminal, Editor]
+        .into_iter()
+        .find(|&category| profile == category || builtin == Some(category))
+        .unwrap_or(profile)
 }
 
 fn notify_in_background(message: &'static str) {
@@ -2096,6 +2125,17 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[test]
+    fn a_known_terminal_or_editor_stays_one_when_its_style_is_overridden() {
+        use window_detect::AppCategory::*;
+        assert_eq!(writer_category(Chat, Some("kitty")), Terminal);
+        assert_eq!(writer_category(Editor, Some("kitty")), Terminal);
+        assert_eq!(writer_category(Terminal, Some("my-own-terminal")), Terminal);
+        assert_eq!(writer_category(Chat, Some("code")), Editor);
+        assert_eq!(writer_category(Browser, Some("firefox")), Browser);
+        assert_eq!(writer_category(General, None), General);
+    }
 
     #[tokio::test]
     async fn a_failed_stage_leaves_the_raw_transcript() {

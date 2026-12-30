@@ -29,7 +29,7 @@ flowchart TD
         post -.->|"opt-in"| llm["LLM correction: final text sent to Amazon Bedrock"]
         post -.->|"opt-in"| fmt["LLM formatting: final text sent to your chat server"]
         post --> san["Per-app sanitisation"]
-        san --> inject["Refocus the window, type the text"]
+        san --> inject["Refocus the window, write the text"]
         inject --> learn["Correction learning"]
         learn -->|"promote to substitutions.txt"| post
     end
@@ -64,7 +64,7 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
-- `wl-clipboard`: the final text is also copied with `wl-copy`, so it survives an interrupted typing run. [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
+- `wl-clipboard` to paste text into windows that take no input-method text, and, if you turn that on, to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
 - Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
 - `wezterm` for correction learning inside wezterm
@@ -299,7 +299,7 @@ Debug recordings are saved to `/tmp/voice-dictation-debug` when the daemon runs 
 
 ### Retry
 
-If the text lands in the wrong window or the transcript is wrong, focus the right window and press the `voice-dictation retry` key from the [Keybind](#keybind) section or your macOS hotkey tool. It types the last dictation's text again. Run `retry` from a keybind, because the daemon types into whichever window has focus when the request arrives. Run from a shell, it types into that terminal.
+If the text lands in the wrong window or the transcript is wrong, focus the right window and press the `voice-dictation retry` key from the [Keybind](#keybind) section or your macOS hotkey tool. It types the last dictation's text again, on Linux always with `wtype`, so it also helps in a window that ignored the paste shortcut. Run `retry` from a keybind, because the daemon types into whichever window has focus when the request arrives. Run from a shell, it types into that terminal.
 
 `retry --retranscribe` runs the dictation's audio through the engine again first, and `--model SPEC` picks another engine for that run, for example `openai:gpt-live-transcribe`. `--back N` picks an older dictation, where 1 is the last one and 2 the one before it.
 
@@ -348,6 +348,31 @@ correction_backend_wezterm = true
 ```
 
 The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[llm_format]`, `[command_mode]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
+
+### Text writers
+
+On Linux the daemon has three ways to put the final text into the focused window. It tries them in this order and uses the first one that is available:
+
+1. **Input method** (`zwp_input_method_v2`): commits the whole text in one step and does not use the clipboard. It needs a window that supports Wayland text input, such as a GTK app, or Chromium or Electron started with `--enable-wayland-ime`. It is skipped when another input method (fcitx5, ibus) is active, when the compositor lacks the protocol, when the text is longer than 3500 bytes, or when the window accepts no input-method text within 300 ms.
+2. **Clipboard paste**: copies the text and presses Ctrl+V, or Ctrl+Shift+V in terminals. It needs `wl-clipboard` and a compositor that supports virtual keyboards. The daemon cannot tell whether the window accepted the paste. If no text appears, press your [`retry`](#retry) key.
+3. **`wtype`**: types the text.
+
+Trying a writer takes time, so the daemon checks again that the window you dictated into is active before it moves on to the next writer and before it presses the paste shortcut. If another window is active and it cannot refocus yours, it writes nothing, logs an error and shows a notification, and `retry` types the text later.
+
+These keys go in the `[daemon]` section:
+
+```toml
+text_writer = "ime"                     # first writer to try: ime, paste or wtype
+keep_result_in_clipboard = false        # true also leaves each result on the clipboard
+ime_in_terminals = false                # let terminals use the first two writers
+paste_restore_delay_ms = 500            # wait before the old clipboard is put back, 50 to 5000
+```
+
+**Clipboard.** By default your clipboard stays yours: the input method and `wtype` do not use it, and the paste writer puts back everything that was on it after `paste_restore_delay_ms`. Something you copy during that delay is kept, as long as the daemon can read the clipboard. If the clipboard cannot be read completely within 1.5 seconds, or holds more than 64 MiB, the paste writer is skipped. Without the `wlr-data-control` protocol only one type, preferably plain text, is put back. The daemon itself serves the clipboard it put back, so your old clipboard is lost if the daemon stops before you copy something else, or during the delay. With `keep_result_in_clipboard = true` every result replaces what was on the clipboard, so you can paste it by hand.
+
+**Terminals.** Terminals get `wtype` only, unless `ime_in_terminals = true`. The daemon knows the terminals listed under [Per-app behaviour](#per-app-behaviour). If yours is missing, add it to `overrides` there as a `terminal`, because Ctrl+V does not paste in most terminals. Editors use the input method or `wtype` and never the paste writer, because their built-in terminals have the same problem. The window class comes from `hyprctl`, so on other compositors every window is unknown. Unknown windows also get `wtype` only, or the input method and then `wtype` with `ime_in_terminals = true`. They never get the paste writer, because the right paste shortcut is not known.
+
+`voice-dictation diagnose` shows which writers are available and which one wrote the last text that was written. [Command mode](#command-mode) always uses `wtype`, because it checks the window before each piece of text. macOS always uses keyboard events.
 
 ### Models
 
@@ -534,7 +559,7 @@ When recording starts, the daemon notes the focused app. On Linux that is the wi
 
 The categories are terminal, editor, chat, browser, email and general. Terminals match these names exactly, and every other built-in app matches case-insensitively:
 
-- Terminal, Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`
+- Terminal, Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`, `XTerm`, `URxvt`, `org.kde.konsole`, `konsole`, `org.gnome.Terminal`, `gnome-terminal-server`, `org.gnome.Console`, `org.gnome.Ptyxis`, `xfce4-terminal`, `com.gexperts.Tilix`, `terminator`, and under XWayland `Gnome-terminal`, `Xfce4-terminal`, `Terminator`, `Tilix`, `UXTerm`, `St`, `st-256color`
 - Terminal, macOS bundle ids: `com.apple.Terminal`, `com.googlecode.iterm2`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.mitchellh.ghostty`
 - Editor: VS Code, VSCodium, Cursor, Zed, Neovide, Sublime Text and Xcode
 - Chat: Discord, Slack, Signal, Telegram, Element and Messages
@@ -568,9 +593,9 @@ When you confirm, the daemon:
 
 1. Runs the stages the style allows on the final text, then the style's final step. The live preview uses the same stage list.
 2. Sanitises the text. Every category strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them, whatever their style.
-3. On Linux, copies the text with `wl-copy` as a backup.
+3. On Linux, copies the text with `wl-copy` as a backup if `keep_result_in_clipboard = true`.
 4. Refocuses the original window, in case you switched windows while speaking.
-5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
+5. Types the text. Linux uses the first [text writer](#text-writers) that works. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
 `retry` sanitises and types for the window focused when it runs. It types the stored text, which already had the original app's style applied. With `--retranscribe` it runs every configured stage and applies no style, but `llm_format` still skips the categories in `skip_categories`.
 
@@ -645,7 +670,7 @@ dictation-engine/             The daemon
   src/audio_backend/          PipeWire and cpal capture
   src/post_processing/        Stages and sanitisation
   src/app_profile.rs          App categories, writing styles and typing profiles
-  src/platform/linux/         D-Bus control, hyprctl focus, wtype, tray, IME probe
+  src/platform/linux/         D-Bus control, hyprctl focus, text writers, tray, IME probe
   src/platform/macos/         Socket control, permissions, focus, typing, menu bar, media
 dictation-config/             The config file model shared by the daemon and tools
 dictation-types/              Shared types
