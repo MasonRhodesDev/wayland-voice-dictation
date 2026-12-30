@@ -3,9 +3,10 @@ use hypr_slint_runtime::WakeHandle;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSScreen, NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSScreen,
+    NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSSize};
+use objc2_foundation::{NSArray, NSPoint, NSSize};
 use slint::winit_030::winit::event_loop::EventLoop;
 use slint::winit_030::winit::platform::macos::{
     ActivationPolicy, EventLoopBuilderExtMacOS, WindowAttributesExtMacOS,
@@ -14,7 +15,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::winit_030::winit::window::Window;
 use slint::winit_030::{SlintEvent, WinitWindowAccessor};
 use slint::ComponentHandle;
-use slint_interpreter::{ComponentDefinition, ComponentInstance};
+use slint_interpreter::ComponentInstance;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -24,8 +25,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::placement::{bottom_center, Rect, Size};
 use crate::{
-    apply_state, compile_overlay, get_ui_config_dir, overlay_visible, spawn_channel_listener,
-    spawn_ui_clock, spawn_ui_file_watcher, GuiResult, SharedState, Spinner, UiClock, DEFAULT_UI,
+    apply_state, load_overlay, note_desktop_appearance, overlay_visible, spawn_channel_listener,
+    spawn_ui_clock, spawn_ui_file_watcher, user_ui_file, AppearancePreference, ColorScheme,
+    CompiledOverlay, DesktopAppearance, GuiResult, Rgb, SharedState, Spinner, UiClock,
     EXIT_CODE_RELOAD,
 };
 
@@ -45,6 +47,7 @@ impl UiClock {
 
 struct Overlay {
     instance: ComponentInstance,
+    themed: bool,
     window: Option<Retained<NSWindow>>,
     ordered_in: bool,
     hide_timer: slint::Timer,
@@ -93,8 +96,9 @@ pub fn attach_overlay(
     spectrum_tx: broadcast::Sender<Vec<f32>>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
     runtime_handle: tokio::runtime::Handle,
+    appearance: AppearancePreference,
 ) {
-    let shared_state = Arc::new(RwLock::new(SharedState::default()));
+    let shared_state = Arc::new(RwLock::new(SharedState::new(appearance)));
     let clock = UiClock::new(WakeHandle::new(|| run_on_ui_thread(tick)));
     let reload_flag = Arc::new(AtomicBool::new(false));
 
@@ -118,37 +122,27 @@ pub fn attach_overlay(
     spawn_ui_clock(shared_state, clock);
 }
 
-fn load_overlay() -> Result<ComponentDefinition, String> {
-    let user_ui =
-        get_ui_config_dir().map(|dir| dir.join("dictation.slint")).filter(|path| path.exists());
-    if let Some(path) = user_ui {
-        let ui_file = path.to_string_lossy();
-        info!("Loading UI from: {}", ui_file);
-        match compile_overlay(&ui_file, None) {
-            Ok(definition) => return Ok(definition),
-            Err(e) => error!("{e}; falling back to the built-in UI"),
-        }
-    }
-    compile_overlay("dictation.slint", Some(DEFAULT_UI.to_string()))
-}
-
 fn create_overlay(
     shared_state: Arc<RwLock<SharedState>>,
     clock: Arc<UiClock>,
     reload_flag: Arc<AtomicBool>,
     gui_status_tx: mpsc::Sender<GuiStatus>,
 ) {
-    let shown = load_overlay().and_then(|definition| {
+    if let Some(mtm) = MainThreadMarker::new() {
+        note_desktop_appearance(&shared_state, system_appearance(mtm));
+    }
+    let shown = load_overlay(user_ui_file().as_deref()).and_then(|overlay| {
+        let CompiledOverlay { definition, themed, .. } = overlay;
         let instance = definition.create().map_err(|e| e.to_string())?;
         instance.window().set_size(slint::LogicalSize::new(
             OVERLAY_SIZE.width as f32,
             OVERLAY_SIZE.height as f32,
         ));
         instance.show().map_err(|e| e.to_string())?;
-        Ok(instance)
+        Ok((instance, themed))
     });
-    let instance = match shown {
-        Ok(instance) => instance,
+    let (instance, themed) = match shown {
+        Ok(shown) => shown,
         Err(e) => {
             return give_up(&gui_status_tx, format!("Overlay window could not be created: {e}"))
         }
@@ -158,6 +152,7 @@ fn create_overlay(
     OVERLAY.with_borrow_mut(|overlay| {
         *overlay = Some(Overlay {
             instance,
+            themed,
             window: None,
             ordered_in: true,
             hide_timer: slint::Timer::default(),
@@ -224,6 +219,27 @@ fn configure(window: &NSWindow) {
     window.setIgnoresMouseEvents(true);
 }
 
+fn system_appearance(mtm: MainThreadMarker) -> DesktopAppearance {
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let scheme =
+        NSApplication::sharedApplication(mtm)
+            .effectiveAppearance()
+            .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]))
+            .map(|best| {
+                if best.isEqualToString(dark_aqua) {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                }
+            });
+    let accent = NSColor::controlAccentColor()
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+        .and_then(|srgb| {
+            Rgb::from_unit(srgb.redComponent(), srgb.greenComponent(), srgb.blueComponent())
+        });
+    DesktopAppearance { scheme, accent }
+}
+
 fn place(window: &NSWindow, mtm: MainThreadMarker) {
     let Some(screen) = NSScreen::mainScreen(mtm) else {
         return;
@@ -275,15 +291,24 @@ impl Overlay {
             std::process::exit(EXIT_CODE_RELOAD);
         }
 
+        let Ok(gui_state) = self.shared_state.read().map(|state| state.gui_state) else {
+            return;
+        };
+        let mtm = MainThreadMarker::new();
+        let appearing = overlay_visible(gui_state) && !self.ordered_in;
+        if let (true, Some(mtm)) = (appearing, mtm) {
+            note_desktop_appearance(&self.shared_state, system_appearance(mtm));
+        }
+
         let Ok(state) = self.shared_state.read() else {
             return;
         };
+        let spinner_angle = self.spinner.advance(state.gui_state, Instant::now());
+        apply_state(&self.instance, &state, self.themed, true, spinner_angle);
         let gui_state = state.gui_state;
-        let spinner_angle = self.spinner.advance(gui_state, Instant::now());
-        apply_state(&self.instance, &state, true, spinner_angle);
         drop(state);
 
-        let (Some(window), Some(mtm)) = (&self.window, MainThreadMarker::new()) else {
+        let (Some(window), Some(mtm)) = (&self.window, mtm) else {
             return;
         };
         if overlay_visible(gui_state) {

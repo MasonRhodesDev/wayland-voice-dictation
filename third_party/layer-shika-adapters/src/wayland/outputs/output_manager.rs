@@ -20,6 +20,7 @@ use layer_shika_domain::value_objects::{
     output_info::OutputInfo,
 };
 use log::{info, warn};
+use slint::PhysicalSize;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use wayland_client::{
@@ -29,6 +30,7 @@ use wayland_client::{
 };
 use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     wp::viewporter::client::wp_viewporter::WpViewporter,
 };
 
@@ -39,6 +41,7 @@ pub struct OutputManagerContext {
     pub layer_shell: ZwlrLayerShellV1,
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub render_factory: Rc<RenderContextFactory>,
     pub popup_context: PopupContext,
     pub pointer: Rc<WlPointer>,
@@ -61,6 +64,7 @@ struct PendingOutput {
     #[allow(dead_code)]
     output_id: ObjectId,
     info: OutputInfo,
+    size: PhysicalSize,
 }
 
 pub struct OutputManager {
@@ -107,10 +111,17 @@ impl OutputManager {
                 proxy: output,
                 output_id,
                 info,
+                size: PhysicalSize::default(),
             },
         );
 
         handle
+    }
+
+    pub fn set_pending_output_size(&self, output_id: &ObjectId, size: PhysicalSize) {
+        if let Some(pending) = self.pending_outputs.borrow_mut().get_mut(output_id) {
+            pending.size = size;
+        }
     }
 
     pub fn finalize_output(
@@ -128,7 +139,7 @@ impl OutputManager {
         };
 
         let handle = pending_output.info.handle();
-        let mut info = pending_output.info;
+        let mut info = pending_output.info.clone();
 
         let is_primary = app_state
             .get_output_info(handle)
@@ -158,7 +169,7 @@ impl OutputManager {
         );
 
         let (surface, main_surface_id) =
-            self.create_window_for_output(&pending_output.proxy, output_id, queue_handle)?;
+            self.create_window_for_output(&pending_output, queue_handle)?;
 
         app_state.add_output(
             output_id,
@@ -173,13 +184,12 @@ impl OutputManager {
 
     fn create_window_for_output(
         &self,
-        output: &WlOutput,
-        _output_id: &ObjectId,
+        pending_output: &PendingOutput,
         queue_handle: &QueueHandle<AppState>,
     ) -> Result<(SurfaceState, ObjectId)> {
         let setup_params = SurfaceSetupParams {
             compositor: &self.context.compositor,
-            output,
+            output: &pending_output.proxy,
             layer_shell: &self.context.layer_shell,
             fractional_scale_manager: self.context.fractional_scale_manager.as_ref(),
             viewporter: self.context.viewporter.as_ref(),
@@ -210,10 +220,12 @@ impl OutputManager {
             .with_scale_factor(self.config.scale_factor)
             .with_height(self.config.height)
             .with_width(self.config.width)
+            .with_output_size(pending_output.size)
             .with_exclusive_zone(self.config.exclusive_zone)
             .with_connection(Rc::clone(self.context.connection()))
             .with_pointer(Rc::clone(&self.context.pointer))
-            .with_window(Rc::clone(&window));
+            .with_window(Rc::clone(&window))
+            .with_dmabuf(self.context.dmabuf.clone());
 
         if let Some(fs) = &surface_ctx.fractional_scale {
             builder = builder.with_fractional_scale(Rc::clone(fs));

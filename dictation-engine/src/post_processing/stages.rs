@@ -5,8 +5,8 @@ use tracing::{debug, warn};
 use dictation_config::LlmCorrectionConfig;
 
 use super::{
-    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionProcessor, Pipeline,
-    PunctuationProcessor, WordSubstitutionProcessor,
+    AcronymProcessor, CredentialCache, FuzzyVocabularyProcessor, GrammarProcessor,
+    LlmCorrectionProcessor, Pipeline, PunctuationProcessor, WordSubstitutionProcessor,
 };
 use crate::user_dictionary::UserDictionary;
 
@@ -137,6 +137,7 @@ pub struct StageContext {
     pub user_dict: Option<Arc<UserDictionary>>,
     pub word_sub: Option<WordSubstitutionProcessor>,
     pub llm: Option<LlmCorrectionConfig>,
+    pub llm_credentials: CredentialCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +170,11 @@ impl Pipeline {
                 Stage::Grammar => pipeline.add_processor(Box::new(GrammarProcessor::new())),
                 Stage::LlmCorrection => match &ctx.llm {
                     Some(cfg) if cfg.is_configured() => pipeline.add_processor(Box::new(
-                        LlmCorrectionProcessor::new(cfg.clone(), ctx.user_dict.clone()),
+                        LlmCorrectionProcessor::new(
+                            cfg.clone(),
+                            ctx.user_dict.clone(),
+                            ctx.llm_credentials.clone(),
+                        ),
                     )),
                     _ => warn!(
                         "pipeline: llm_correction listed but [llm_correction] model is not set; skipping"

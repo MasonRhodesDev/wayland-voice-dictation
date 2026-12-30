@@ -41,6 +41,10 @@ impl FocusTarget {
         Ok(())
     }
 
+    pub fn is_same_window(&self, other: &Self) -> bool {
+        self.pid == other.pid
+    }
+
     pub fn class(&self) -> &str {
         &self.class
     }

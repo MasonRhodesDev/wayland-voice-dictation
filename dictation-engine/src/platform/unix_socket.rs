@@ -100,8 +100,8 @@ pub async fn peer_pid(path: &Path) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::tests::context;
-    use crate::control::{DaemonCommand, DaemonState};
+    use crate::control::tests::{answer_retry, context};
+    use crate::control::{DaemonCommand, DaemonState, HoldTimer};
 
     #[tokio::test]
     async fn requests_round_trip_over_the_socket() {
@@ -120,6 +120,37 @@ mod tests {
             ControlReply::Status { state: DaemonState::Recording, session_active: true }
         );
         assert_eq!(peer_pid(&path).await, Some(std::process::id() as i32));
+    }
+
+    #[tokio::test]
+    async fn retry_round_trips_over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (ctx, commands, _state) = context(Vec::new);
+        let daemon = answer_retry(commands, Ok("typed again".into()));
+        let _server = serve(&path, ctx).await.unwrap();
+
+        let retry =
+            ControlRequest::Retry { retranscribe: true, model: Some("openai:x".into()), back: 2 };
+        assert_eq!(
+            request(&path, retry).await.unwrap(),
+            ControlReply::Retried { text: "typed again".into() }
+        );
+        assert_eq!(daemon.await.unwrap(), (true, Some("openai:x".into()), 2));
+    }
+
+    #[tokio::test]
+    async fn a_tap_over_the_socket_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (mut ctx, mut commands, _state) = context(Vec::new);
+        ctx.hold = Arc::new(HoldTimer::new(Duration::from_secs(3600)));
+        let _server = serve(&path, ctx).await.unwrap();
+
+        assert_eq!(request(&path, ControlRequest::StartRecording).await.unwrap(), ControlReply::Ok);
+        assert_eq!(request(&path, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
+        assert_eq!(commands.recv().await, Some(DaemonCommand::StartRecording));
+        assert_eq!(commands.recv().await, Some(DaemonCommand::StopRecording));
     }
 
     #[tokio::test]
