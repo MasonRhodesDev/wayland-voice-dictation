@@ -39,6 +39,41 @@ const SOFT_FILLER_PAIRS: &[(&str, &str)] = &[("you", "know"), ("i", "mean")];
 const NEGATIONS: &[&str] =
     &["not", "no", "never", "nor", "neither", "none", "nothing", "nobody", "nowhere", "cannot"];
 
+const NUMBER_WORDS: &[&str] = &[
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "million",
+    "billion",
+];
+
 const STUTTER_WINDOW: usize = 3;
 
 const NEGATION_STUTTER_WINDOW: usize = 1;
@@ -187,7 +222,7 @@ enum Rejection {
     PromptTags,
     TooLong,
     AddedOrReordered,
-    DroppedSymbol,
+    DroppedNumberOrSymbol,
     DroppedWords(usize),
     DroppedNegation,
     TermAltered,
@@ -202,8 +237,8 @@ impl fmt::Display for Rejection {
             Rejection::AddedOrReordered => {
                 f.write_str("added, changed or reordered a word, symbol or line break")
             }
-            Rejection::DroppedSymbol => {
-                f.write_str("dropped a line break, a symbol or a word that contains one")
+            Rejection::DroppedNumberOrSymbol => {
+                f.write_str("dropped a line break, a number, a symbol or a word that contains one")
             }
             Rejection::DroppedWords(n) => write!(f, "dropped {n} words"),
             Rejection::DroppedNegation => f.write_str("dropped a negation"),
@@ -235,8 +270,8 @@ fn accept_format(
     if charged.iter().any(|&i| is_negation(&in_words[i])) {
         return Err(Rejection::DroppedNegation);
     }
-    if charged.iter().any(|&i| has_symbol(&in_words[i])) {
-        return Err(Rejection::DroppedSymbol);
+    if charged.iter().any(|&i| must_stay(&in_words[i])) {
+        return Err(Rejection::DroppedNumberOrSymbol);
     }
     if charged.len() > allowance.max_dropped_words {
         return Err(Rejection::DroppedWords(charged.len()));
@@ -275,8 +310,8 @@ fn without_sentence_punctuation(word: &str) -> &str {
     }
 }
 
-fn has_symbol(word: &str) -> bool {
-    !word.chars().all(|c| c.is_alphanumeric() || is_apostrophe(c))
+fn must_stay(word: &str) -> bool {
+    NUMBER_WORDS.contains(&word) || !word.chars().all(|c| c.is_alphabetic() || is_apostrophe(c))
 }
 
 fn kept_positions(input: &[String], reply: &[String]) -> Option<Vec<bool>> {
@@ -297,8 +332,7 @@ fn charged_drops(input: &[String], kept: &[bool], soft_fillers: bool) -> Vec<usi
         }
         let word = input[i].as_str();
         let window = if is_negation(word) { NEGATION_STUTTER_WINDOW } else { STUTTER_WINDOW };
-        let is_spoken = word.contains(char::is_alphanumeric);
-        let restated = is_spoken
+        let restated = !must_stay(word)
             && (i + 1..(i + 1 + window).min(input.len()))
                 .any(|j| input[j] == word && (kept[j] || free[j]));
         free[i] = FILLERS.contains(&word)
@@ -504,8 +538,11 @@ mod tests {
         )
         .is_ok());
         assert!(ok("line one\nline two", "Line one.\nLine two.").is_ok());
-        assert_eq!(ok("line one\nline two", "Line one. Line two."), Err(Rejection::DroppedSymbol));
-        assert_eq!(ok("a\nb\nc", "A b\nc"), Err(Rejection::DroppedSymbol));
+        assert_eq!(
+            ok("line one\nline two", "Line one. Line two."),
+            Err(Rejection::DroppedNumberOrSymbol)
+        );
+        assert_eq!(ok("a\nb\nc", "A b\nc"), Err(Rejection::DroppedNumberOrSymbol));
         assert_eq!(ok("the users' files", "The users files."), Err(Rejection::AddedOrReordered));
     }
 
@@ -545,11 +582,41 @@ mod tests {
             for max_dropped_words in [0, 1] {
                 let got = accept_format(input, reply, &[], allowance(max_dropped_words));
                 assert!(
-                    matches!(got, Err(Rejection::AddedOrReordered | Rejection::DroppedSymbol)),
+                    matches!(
+                        got,
+                        Err(Rejection::AddedOrReordered | Rejection::DroppedNumberOrSymbol)
+                    ),
                     "{input:?} -> {reply:?}: {got:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn numbers_and_words_with_a_symbol_are_never_dropped() {
+        for (input, reply) in [
+            ("call 555 555 1234", "Call 555 1234."),
+            ("x is -5 y is -5", "X is y is -5."),
+            ("pay $5 or $5", "Pay or $5."),
+            ("use -v and -V", "Use and -V."),
+            ("at 10:30 or 10:30", "At or 10:30."),
+            ("run ./run.sh then ./run.sh", "Run then ./run.sh."),
+            ("it is (not) good (not) bad", "It is good (not) bad."),
+            ("step 5. 5 items", "Step 5 items."),
+            ("pay bob 5 not alice 5", "Pay Bob, not Alice 5."),
+            ("I owe you 100 dollars", "I owe you dollars."),
+            ("five five five one two one two", "Five one two."),
+        ] {
+            for max_dropped_words in [0, 1] {
+                assert_eq!(
+                    accept_format(input, reply, &[], allowance(max_dropped_words)),
+                    Err(Rejection::DroppedNumberOrSymbol),
+                    "{input:?} -> {reply:?}"
+                );
+            }
+        }
+        let kept = accept_format("um call 555 555 1234", "Call 555 555 1234.", &[], allowance(0));
+        assert_eq!(kept.as_deref(), Ok("Call 555 555 1234."));
     }
 
     #[test]
@@ -611,7 +678,7 @@ mod tests {
         let server = serve_reply("Go.");
         let mut p = processor(&server.url, AppCategory::General, &[]);
         p.config.max_dropped_words = 1000;
-        let input = "one two three four five six seven eight nine ten eleven twelve go";
+        let input = "we and you and they all want to see what comes next so go";
         assert_eq!(p.process(input).unwrap(), input);
     }
 
@@ -723,12 +790,12 @@ mod tests {
     fn rejection_reasons_carry_no_dictated_words() {
         let reasons = [
             accept_format("deploy the build", "Deploy the secret build.", &[], allowance(1)),
-            accept_format("one two three four", "Four.", &[], allowance(1)),
+            accept_format("alpha bravo charlie delta", "Delta.", &[], allowance(1)),
             accept_format("deploy WorkOS", "Deploy Workos.", &["WorkOS"], allowance(1)),
         ];
         for reason in reasons {
             let text = reason.unwrap_err().to_string().to_lowercase();
-            for word in ["secret", "one", "two", "three", "workos", "deploy"] {
+            for word in ["secret", "alpha", "bravo", "charlie", "delta", "workos", "deploy"] {
                 assert!(!text.contains(word), "{text}");
             }
         }
