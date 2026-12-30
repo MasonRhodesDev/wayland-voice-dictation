@@ -2,6 +2,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::window_detect::AppCategory;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -88,7 +90,7 @@ pub struct ImeProbeOptions {
 pub struct WriteRequest<'a> {
     pub text: &'a str,
     pub target: Option<&'a FocusTarget>,
-    pub terminal: bool,
+    pub category: AppCategory,
     pub word_delay_ms: u64,
     pub preferred_writer: &'a str,
     pub ime_in_terminals: bool,

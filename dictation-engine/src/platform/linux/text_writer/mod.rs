@@ -5,6 +5,7 @@ mod paste;
 use crate::command_mode::CapturedWindow;
 use crate::platform::typing::refuse_in_unit_tests;
 use crate::platform::WriteRequest;
+use crate::window_detect::AppCategory;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -55,16 +56,18 @@ fn chain_for(preferred: &str) -> &'static [WriterKind] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowKind {
     Terminal,
+    Editor,
     Other,
     Unknown,
 }
 
 impl WindowKind {
-    fn of(window_class: Option<&str>, terminal: bool) -> Self {
-        match (window_class, terminal) {
+    fn of(window_class: Option<&str>, category: AppCategory) -> Self {
+        match (window_class, category) {
             (None, _) => WindowKind::Unknown,
-            (Some(_), true) => WindowKind::Terminal,
-            (Some(_), false) => WindowKind::Other,
+            (Some(_), AppCategory::Terminal) => WindowKind::Terminal,
+            (Some(_), AppCategory::Editor) => WindowKind::Editor,
+            (Some(_), _) => WindowKind::Other,
         }
     }
 }
@@ -77,7 +80,9 @@ fn chain_for_target(
     let chain = chain_for(preferred);
     match window {
         WindowKind::Terminal | WindowKind::Unknown if !ime_in_terminals => vec![WriterKind::Wtype],
-        WindowKind::Unknown => chain.iter().copied().filter(|&w| w != WriterKind::Paste).collect(),
+        WindowKind::Unknown | WindowKind::Editor => {
+            chain.iter().copied().filter(|&w| w != WriterKind::Paste).collect()
+        }
         _ => chain.to_vec(),
     }
 }
@@ -169,7 +174,7 @@ impl<P: FnMut(usize, usize)> Attempt for LiveWriters<'_, P> {
                     &mut paste::SystemClipboard,
                     window,
                     self.req.text,
-                    self.req.terminal,
+                    self.req.category == AppCategory::Terminal,
                     !self.req.keep_in_clipboard,
                     self.req.paste_restore_delay,
                 )
@@ -227,7 +232,7 @@ pub(crate) async fn write_text(
     let window_class = req.target.map(|target| target.class());
     let chain = chain_for_target(
         req.preferred_writer,
-        WindowKind::of(window_class, req.terminal),
+        WindowKind::of(window_class, req.category),
         req.ime_in_terminals,
     );
     let mut live = LiveWriters { req, on_progress, total_words };
@@ -502,13 +507,20 @@ mod tests {
         WriteRequest {
             text,
             target: None,
-            terminal: false,
+            category: AppCategory::General,
             word_delay_ms: 0,
             preferred_writer: "ime",
             ime_in_terminals: true,
             keep_in_clipboard: false,
             paste_restore_delay: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn an_editor_never_gets_a_paste_keystroke_because_its_terminal_would_swallow_it() {
+        use WindowKind::Editor;
+        assert_eq!(chain_for_target("ime", Editor, false), [WriterKind::Ime, WriterKind::Wtype]);
+        assert_eq!(chain_for_target("paste", Editor, false), [WriterKind::Wtype]);
     }
 
     #[tokio::test]
@@ -540,9 +552,10 @@ mod tests {
 
     #[test]
     fn the_window_kind_comes_from_the_captured_class() {
-        assert_eq!(WindowKind::of(None, false), WindowKind::Unknown);
-        assert_eq!(WindowKind::of(Some("kitty"), true), WindowKind::Terminal);
-        assert_eq!(WindowKind::of(Some("firefox"), false), WindowKind::Other);
+        assert_eq!(WindowKind::of(None, AppCategory::General), WindowKind::Unknown);
+        assert_eq!(WindowKind::of(Some("kitty"), AppCategory::Terminal), WindowKind::Terminal);
+        assert_eq!(WindowKind::of(Some("code"), AppCategory::Editor), WindowKind::Editor);
+        assert_eq!(WindowKind::of(Some("firefox"), AppCategory::Browser), WindowKind::Other);
     }
 
     #[test]

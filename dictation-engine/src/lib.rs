@@ -1889,7 +1889,7 @@ async fn type_final_text(
     let request = platform::WriteRequest {
         text: &typed,
         target,
-        terminal: is_terminal(profile.category, target.map(|t| t.class())),
+        category: writer_category(profile.category, target.map(|t| t.class())),
         word_delay_ms: profile.word_delay_ms,
         preferred_writer: &daemon.text_writer,
         ime_in_terminals: daemon.ime_in_terminals,
@@ -1918,10 +1918,16 @@ async fn type_final_text(
 
 const DICTATION_NOT_WRITTEN: &str = "The dictation may be missing. If it is, focus the right window and press your voice-dictation retry key.";
 
-fn is_terminal(category: window_detect::AppCategory, window_class: Option<&str>) -> bool {
-    let terminal = window_detect::AppCategory::Terminal;
-    category == terminal
-        || window_class.is_some_and(|class| app_profile::builtin_category(class) == terminal)
+fn writer_category(
+    profile: window_detect::AppCategory,
+    window_class: Option<&str>,
+) -> window_detect::AppCategory {
+    use window_detect::AppCategory::{Editor, Terminal};
+    let builtin = window_class.map(app_profile::builtin_category);
+    [Terminal, Editor]
+        .into_iter()
+        .find(|&category| profile == category || builtin == Some(category))
+        .unwrap_or(profile)
 }
 
 fn notify_in_background(message: &'static str) {
@@ -2121,12 +2127,14 @@ mod config_tests {
     use super::*;
 
     #[test]
-    fn a_known_terminal_stays_a_terminal_when_its_style_is_overridden() {
-        use window_detect::AppCategory;
-        assert!(is_terminal(AppCategory::Chat, Some("kitty")));
-        assert!(is_terminal(AppCategory::Terminal, Some("my-own-terminal")));
-        assert!(!is_terminal(AppCategory::Browser, Some("firefox")));
-        assert!(!is_terminal(AppCategory::General, None));
+    fn a_known_terminal_or_editor_stays_one_when_its_style_is_overridden() {
+        use window_detect::AppCategory::*;
+        assert_eq!(writer_category(Chat, Some("kitty")), Terminal);
+        assert_eq!(writer_category(Editor, Some("kitty")), Terminal);
+        assert_eq!(writer_category(Terminal, Some("my-own-terminal")), Terminal);
+        assert_eq!(writer_category(Chat, Some("code")), Editor);
+        assert_eq!(writer_category(Browser, Some("firefox")), Browser);
+        assert_eq!(writer_category(General, None), General);
     }
 
     #[tokio::test]
