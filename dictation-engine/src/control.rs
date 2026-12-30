@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -49,6 +49,7 @@ impl std::str::FromStr for DaemonState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonCommand {
     StartRecording,
+    StartHeld(PressTicket),
     StopRecording,
     Confirm,
     Shutdown,
@@ -76,6 +77,15 @@ impl DaemonCommand {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PressTicket(Arc<()>);
+
+impl PressTicket {
+    fn watch(&self) -> Weak<()> {
+        Arc::downgrade(&self.0)
     }
 }
 
@@ -180,10 +190,12 @@ impl CommandQueue {
     pub async fn begin_session<Ready>(
         &mut self,
         state: &watch::Sender<DaemonState>,
+        press: Option<PressTicket>,
         reply: Option<CommandReply>,
         prepare: impl Future<Output = anyhow::Result<Ready>>,
     ) -> Option<Ready> {
         state.send_replace(DaemonState::Recording);
+        drop(press);
         let outcome = match self.run_until_stopped(Confirms::Keep, prepare).await {
             Some(Ok(ready)) => Ok(ready),
             Some(Err(e)) => {
@@ -242,6 +254,7 @@ impl CommandQueue {
             !matches!(
                 command,
                 DaemonCommand::StartRecording
+                    | DaemonCommand::StartHeld(_)
                     | DaemonCommand::Confirm
                     | DaemonCommand::ConfirmCommand(_)
             )
@@ -331,11 +344,17 @@ pub struct CommandModeHooks {
     pub max_selection_chars: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Hold {
     Released,
-    Pressed(Instant),
+    Pressed { at: Instant, queued: Weak<()> },
     CancellingTap,
+}
+
+impl Hold {
+    fn is_waiting_for_its_start(&self) -> bool {
+        matches!(self, Hold::Pressed { queued, .. } if queued.strong_count() > 0)
+    }
 }
 
 pub struct HoldTimer {
@@ -465,7 +484,7 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     }
     {
         let mut hold = ctx.hold.current.lock().await;
-        if *hold == Hold::CancellingTap {
+        if matches!(*hold, Hold::CancellingTap) {
             *hold = Hold::Released;
         }
     }
@@ -522,7 +541,9 @@ async fn toggle(ctx: &ControlContext) -> ControlReply {
     let mut hold = ctx.hold.current.lock().await;
     let from = *ctx.state.borrow();
     let reply = match from {
-        DaemonState::Idle => start(ctx, &mut hold, Hold::Released).await,
+        DaemonState::Idle => {
+            start(ctx, &mut hold, DaemonCommand::StartRecording, Hold::Released).await
+        }
         DaemonState::Recording => {
             *hold = Hold::Released;
             forward(ctx, DaemonCommand::Confirm).await
@@ -540,14 +561,17 @@ async fn toggle(ctx: &ControlContext) -> ControlReply {
 async fn press(ctx: &ControlContext) -> ControlReply {
     let pressed_at = Instant::now();
     let mut hold = ctx.hold.current.lock().await;
+    let is_starting = hold.is_waiting_for_its_start();
     let state = *ctx.state.borrow();
-    match (state, *hold) {
-        (DaemonState::Idle, Hold::Pressed(_)) => {
+    match (state, &*hold) {
+        (DaemonState::Idle, _) if is_starting => {
             debug!("Ignoring a press because an earlier press is still starting");
             ControlReply::Ok
         }
         (DaemonState::Idle, _) | (DaemonState::Recording, Hold::CancellingTap) => {
-            start(ctx, &mut hold, Hold::Pressed(pressed_at)).await
+            let ticket = PressTicket::default();
+            let pressed = Hold::Pressed { at: pressed_at, queued: ticket.watch() };
+            start(ctx, &mut hold, DaemonCommand::StartHeld(ticket), pressed).await
         }
         _ => {
             debug!("Ignoring a press because the daemon is {}", state);
@@ -556,12 +580,17 @@ async fn press(ctx: &ControlContext) -> ControlReply {
     }
 }
 
-async fn start(ctx: &ControlContext, hold: &mut Hold, started: Hold) -> ControlReply {
+async fn start(
+    ctx: &ControlContext,
+    hold: &mut Hold,
+    command: DaemonCommand,
+    started: Hold,
+) -> ControlReply {
     if let Some(message) = start_blocker(ctx) {
         error!("Cannot start recording: {}", message);
         return ControlReply::Error(message);
     }
-    let reply = forward(ctx, DaemonCommand::StartRecording).await;
+    let reply = forward(ctx, command).await;
     *hold = if reply == ControlReply::Ok { started } else { Hold::Released };
     reply
 }
@@ -574,7 +603,7 @@ async fn end_session(ctx: &ControlContext, command: DaemonCommand) -> ControlRep
 
 async fn release(ctx: &ControlContext) -> ControlReply {
     let mut hold = ctx.hold.current.lock().await;
-    let Hold::Pressed(pressed_at) = *hold else {
+    let Hold::Pressed { at: pressed_at, .. } = *hold else {
         debug!("Ignoring a release because no press is pending");
         return ControlReply::Ok;
     };
@@ -684,7 +713,7 @@ pub(crate) mod tests {
     async fn start_is_queued_when_permissions_are_granted() {
         let (ctx, mut rx, _state) = context(granted);
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
-        assert!(matches!(rx.try_recv(), Ok(DaemonCommand::StartRecording)));
+        assert!(matches!(rx.try_recv(), Ok(DaemonCommand::StartHeld(_))));
     }
 
     #[tokio::test]
@@ -768,7 +797,7 @@ pub(crate) mod tests {
         ctx.hold = Arc::new(HoldTimer::new(NEVER_LONG_ENOUGH));
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
         assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StopRecording));
         assert!(rx.try_recv().is_err());
     }
@@ -780,7 +809,7 @@ pub(crate) mod tests {
         state.send(DaemonState::Recording).unwrap();
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
         assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::Confirm));
         assert!(rx.try_recv().is_err());
     }
@@ -816,7 +845,7 @@ pub(crate) mod tests {
         assert_eq!(
             queued,
             vec![
-                DaemonCommand::StartRecording,
+                DaemonCommand::StartHeld(PressTicket::default()),
                 DaemonCommand::StopRecording,
                 DaemonCommand::StartRecording,
             ]
@@ -836,7 +865,7 @@ pub(crate) mod tests {
         state.send(DaemonState::Idle).unwrap();
         handle(ControlRequest::StartRecording, &ctx).await;
         handle(ControlRequest::Confirm, &ctx).await;
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
         assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::Confirm));
     }
 
@@ -864,7 +893,65 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
-        assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+        assert_eq!(
+            drain(&mut rx),
+            vec![DaemonCommand::StartHeld(PressTicket::default()), DaemonCommand::Confirm]
+        );
+    }
+
+    async fn press_and_take(
+        ctx: &ControlContext,
+        rx: &mut mpsc::Receiver<DaemonCommand>,
+    ) -> PressTicket {
+        assert_eq!(handle(ControlRequest::StartRecording, ctx).await, ControlReply::Ok);
+        match rx.try_recv() {
+            Ok(DaemonCommand::StartHeld(ticket)) => ticket,
+            other => panic!("expected a held start, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_press_after_a_start_that_failed_in_the_daemon_tries_again() {
+        let (ctx, mut rx, state) = context(granted);
+        let (_tx, mut commands) = queue();
+
+        let device_failed = press_and_take(&ctx, &mut rx).await;
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        assert!(rx.try_recv().is_err(), "the first press is still starting");
+        drop(device_failed);
+
+        let engine_failed = press_and_take(&ctx, &mut rx).await;
+        let failing = async { anyhow::bail!("no model") };
+        let started =
+            commands.begin_session::<()>(&state, Some(engine_failed), None, failing).await;
+        assert_eq!(started, None);
+
+        let audio_crashed = press_and_take(&ctx, &mut rx).await;
+        let ready = async { Ok(()) };
+        let started = commands.begin_session(&state, Some(audio_crashed), None, ready).await;
+        assert_eq!(started, Some(()));
+        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
+        assert!(rx.try_recv().is_err(), "a press during its own recording is a repeat");
+        state.send(DaemonState::Idle).unwrap();
+
+        let _retried = press_and_take(&ctx, &mut rx).await;
+        assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::Confirm));
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_does_not_forget_a_later_press() {
+        let (mut ctx, mut rx, _state) = context(granted);
+        ctx.hold = Arc::new(HoldTimer::new(Duration::from_millis(100)));
+        let tapped = press_and_take(&ctx, &mut rx).await;
+        assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StopRecording));
+
+        let _held = press_and_take(&ctx, &mut rx).await;
+        drop(tapped);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::Confirm));
     }
 
     #[tokio::test]
@@ -881,7 +968,7 @@ pub(crate) mod tests {
         assert_eq!(
             drain(&mut rx),
             vec![
-                DaemonCommand::StartRecording,
+                DaemonCommand::StartHeld(PressTicket::default()),
                 DaemonCommand::StopRecording,
                 DaemonCommand::StartRecording,
             ]
@@ -899,7 +986,10 @@ pub(crate) mod tests {
         drop(tray_tx);
         relay.await.unwrap();
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
-        assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+        assert_eq!(
+            drain(&mut rx),
+            vec![DaemonCommand::StartHeld(PressTicket::default()), DaemonCommand::Confirm]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -922,7 +1012,10 @@ pub(crate) mod tests {
             tokio::spawn(async move { handle(ControlRequest::Release, &release_ctx).await });
         assert_eq!(press.await.unwrap(), ControlReply::Ok);
         assert_eq!(release.await.unwrap(), ControlReply::Ok);
-        assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+        assert_eq!(
+            drain(&mut rx),
+            vec![DaemonCommand::StartHeld(PressTicket::default()), DaemonCommand::Confirm]
+        );
     }
 
     #[tokio::test]
@@ -934,14 +1027,17 @@ pub(crate) mod tests {
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
         assert_eq!(
             drain(&mut rx),
-            vec![DaemonCommand::StartRecording, DaemonCommand::StopRecording]
+            vec![DaemonCommand::StartHeld(PressTicket::default()), DaemonCommand::StopRecording]
         );
 
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
-        assert_eq!(drain(&mut rx), vec![DaemonCommand::StartRecording, DaemonCommand::Confirm]);
+        assert_eq!(
+            drain(&mut rx),
+            vec![DaemonCommand::StartHeld(PressTicket::default()), DaemonCommand::Confirm]
+        );
     }
 
     #[tokio::test]
@@ -992,7 +1088,7 @@ pub(crate) mod tests {
         let (mut ctx, mut rx, _state) = context(granted);
         ctx.command_mode = command_mode_on("some text", Arc::new(AtomicUsize::new(0)));
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
         let (reply, ()) = tokio::join!(handle(ControlRequest::Command, &ctx), async {
             assert!(matches!(rx.recv().await, Some(DaemonCommand::StartCommand { .. })));
         });
@@ -1006,7 +1102,7 @@ pub(crate) mod tests {
         let (mut ctx, mut rx, state) = context(granted);
         ctx.command_mode = command_mode_on("some text", Arc::new(AtomicUsize::new(0)));
         assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
         let (reply, ()) = tokio::join!(handle(ControlRequest::Command, &ctx), async {
             let Some(DaemonCommand::StartCommand { reply, .. }) = rx.recv().await else {
                 panic!("expected a command start");
@@ -1379,7 +1475,7 @@ pub(crate) mod tests {
             tx.send(command.clone()).await.unwrap();
             let state = watch::channel(DaemonState::Idle).0;
             let loading = std::future::pending::<anyhow::Result<()>>();
-            let start = commands.begin_session(&state, Some(reply), loading);
+            let start = commands.begin_session(&state, None, Some(reply), loading);
             let started = within_seconds(start).await;
             assert_eq!(*state.borrow(), DaemonState::Idle);
             assert!(started.is_none(), "{command:?}");
@@ -1398,7 +1494,7 @@ pub(crate) mod tests {
         drop(tx);
         let state = watch::channel(DaemonState::Idle).0;
         let loading = std::future::pending::<anyhow::Result<()>>();
-        let started = within_seconds(commands.begin_session(&state, None, loading)).await;
+        let started = within_seconds(commands.begin_session(&state, None, None, loading)).await;
         assert!(started.is_none());
         let mut left = Vec::new();
         while let Some(command) = commands.recv().await {
@@ -1411,6 +1507,7 @@ pub(crate) mod tests {
     async fn a_second_start_sent_before_a_stop_does_not_start_again_after_it() {
         let sent = vec![
             DaemonCommand::StartRecording,
+            DaemonCommand::StartHeld(PressTicket::default()),
             DaemonCommand::SnapshotCorrection,
             DaemonCommand::StopRecording,
         ];
@@ -1443,14 +1540,14 @@ pub(crate) mod tests {
         let (reply, answer) = CommandReply::new();
         let state = watch::channel(DaemonState::Idle).0;
         let loading = async { Ok(*state.borrow()) };
-        let state_while_loading = commands.begin_session(&state, Some(reply), loading).await;
+        let state_while_loading = commands.begin_session(&state, None, Some(reply), loading).await;
         assert_eq!(state_while_loading, Some(DaemonState::Recording));
         assert_eq!(*state.borrow(), DaemonState::Recording);
         assert_eq!(answer.await.unwrap(), Ok(()));
 
         let (reply, answer) = CommandReply::new();
         let failing = async { anyhow::bail!("no model") };
-        assert_eq!(commands.begin_session::<()>(&state, Some(reply), failing).await, None);
+        assert_eq!(commands.begin_session::<()>(&state, None, Some(reply), failing).await, None);
         assert_eq!(answer.await.unwrap(), Err("no model".to_string()));
         assert_eq!(*state.borrow(), DaemonState::Idle);
     }
@@ -1464,7 +1561,7 @@ pub(crate) mod tests {
         for confirm in confirms.clone() {
             tx.send(confirm).await.unwrap();
         }
-        assert_eq!(commands.begin_session(&state, None, async { Ok(()) }).await, Some(()));
+        assert_eq!(commands.begin_session(&state, None, None, async { Ok(()) }).await, Some(()));
         for confirm in confirms {
             assert_eq!(within_seconds(commands.recv()).await, Some(confirm));
         }

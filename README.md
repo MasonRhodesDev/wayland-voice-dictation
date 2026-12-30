@@ -256,6 +256,7 @@ bindsym $mod+b exec voice-dictation toggle
 - **Short taps:** if you let go sooner than `min_hold_ms` after the press (250 ms by default), the daemon cancels the recording, types nothing, and resumes any media it paused. Set `min_hold_ms = 0` under `[daemon]` to turn this off. `toggle` and `confirm` ignore this setting.
 - **Other sessions:** `release` only ends a recording that `start` began. It does nothing to a recording started by `toggle`, `command` or the tray.
 - **While a dictation is processing:** a press is ignored, and so is its release. Press again when the text has been typed.
+- **After an upgrade:** restart the daemon before you add these binds. An older daemon that is still running starts the recording but does not know `release`, so the recording continues until `voice-dictation stop`.
 - **A missed release:** if the compositor does not run `release`, for example because you let go of the modifier first, the recording continues. Press and release the key again to type the text, or run `voice-dictation stop` to cancel.
 
 ## Commands

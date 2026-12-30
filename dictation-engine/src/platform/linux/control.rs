@@ -210,7 +210,7 @@ pub async fn daemon_exe() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::control::tests::{answer_retry, context};
-    use crate::control::{DaemonCommand, DaemonState};
+    use crate::control::{DaemonCommand, DaemonState, PressTicket};
     use crate::platform::Permission;
     use tokio::net::UnixStream;
 
@@ -290,7 +290,10 @@ mod tests {
             ControlReply::Ok
         );
         assert_eq!(request_on(&client, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
-        assert_eq!(commands.try_recv().ok(), Some(DaemonCommand::StartRecording));
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(DaemonCommand::StartHeld(PressTicket::default()))
+        );
         assert_eq!(commands.try_recv().ok(), Some(DaemonCommand::Confirm));
 
         let proxy = proxy(&client).await.unwrap();
