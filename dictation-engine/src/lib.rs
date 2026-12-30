@@ -37,7 +37,9 @@ pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
 use command_mode::{CapturedWindow, CommandFailure};
-use control::{CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState};
+use control::{
+    relay_unheld, CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState, HoldTimer,
+};
 use dictation_config::Config;
 use engine_load::EngineLoad;
 use idle_wait::{time_until_release, IdleEvent};
@@ -811,6 +813,7 @@ async fn daemon() -> Result<()> {
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
     let (command_tx, command_rx) = mpsc::channel::<DaemonCommand>(10);
     let mut commands = CommandQueue::new(command_rx);
+    let hold = Arc::new(HoldTimer::new(Duration::from_millis(config.daemon.min_hold_ms)));
 
     let _control_server = platform::serve_control(ControlContext {
         commands: command_tx.clone(),
@@ -841,6 +844,7 @@ async fn daemon() -> Result<()> {
             read_selection: Arc::new(|| Box::pin(platform::read_primary_selection())),
             max_selection_chars: config.command_mode.max_selection_chars,
         },
+        hold: Arc::clone(&hold),
     })
     .await?;
 
@@ -851,10 +855,12 @@ async fn daemon() -> Result<()> {
     device_manager.preload();
 
     let in_command_session = Arc::new(AtomicBool::new(false));
+    let (tray_command_tx, tray_command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let _tray_relay = relay_unheld(hold, tray_command_rx, command_tx.clone());
     let _tray_handle = platform::spawn_tray(
         state_tx.subscribe(),
         Arc::clone(&in_command_session),
-        command_tx.clone(),
+        tray_command_tx,
         backend_type,
         audio_device_name.clone(),
     );
@@ -879,7 +885,7 @@ async fn daemon() -> Result<()> {
     let mut focus_target: Option<platform::FocusTarget> = None;
     let aws_credentials = CredentialCache::default();
     let mut restart_requested = false;
-    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(CaptureEnd::Running);
 
     let _audio_health_timeout = Duration::from_secs(3);
 
@@ -1022,7 +1028,7 @@ async fn daemon() -> Result<()> {
                                 engine: Arc::clone(&session_engine),
                             });
 
-                            let _ = cancel_tx.send(false);
+                            let _ = cancel_tx.send(CaptureEnd::Running);
 
                             let audio_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -1061,9 +1067,18 @@ async fn daemon() -> Result<()> {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx.changed() => {
-                                            if *cancel_rx.borrow() && trailing_deadline.is_none() {
-                                                debug!("Audio task: cancellation received, starting trailing capture");
-                                                trailing_deadline = Some(tokio::time::Instant::now() + trailing_duration);
+                                            let end = *cancel_rx.borrow();
+                                            match end {
+                                                CaptureEnd::Running => {}
+                                                CaptureEnd::Discard => {
+                                                    debug!("Audio task: session discarded, skipping trailing capture");
+                                                    break;
+                                                }
+                                                CaptureEnd::Finish if trailing_deadline.is_none() => {
+                                                    debug!("Audio task: cancellation received, starting trailing capture");
+                                                    trailing_deadline = Some(tokio::time::Instant::now() + trailing_duration);
+                                                }
+                                                CaptureEnd::Finish => {}
                                             }
                                         }
                                         samples = async {
@@ -1132,7 +1147,7 @@ async fn daemon() -> Result<()> {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx_preview.changed() => {
-                                            if *cancel_rx_preview.borrow() {
+                                            if *cancel_rx_preview.borrow() != CaptureEnd::Running {
                                                 debug!("Preview task: cancellation received");
                                                 break;
                                             }
@@ -1336,6 +1351,10 @@ async fn daemon() -> Result<()> {
                             .await;
 
                             let _ = gui_control_tx.send(GuiControl::SetHidden);
+                            resume_paused_media(
+                                media_pause.take(),
+                                config.daemon.media_resume_delay_ms,
+                            );
 
                             _idle_inhibit = None;
                             daemon_state = DaemonState::Idle;
@@ -1347,7 +1366,7 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
-                            let _ = cancel_tx.send(true);
+                            let _ = cancel_tx.send(CaptureEnd::Discard);
 
                             if let Some(task) = audio_task.take() {
                                 let _ = task.await;
@@ -1365,7 +1384,7 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
-                            let _ = cancel_tx.send(true);
+                            let _ = cancel_tx.send(CaptureEnd::Discard);
 
                             if let Some(task) = audio_task.take() {
                                 let _ = task.await;
@@ -1395,17 +1414,7 @@ async fn daemon() -> Result<()> {
             DaemonState::Processing => {
                 info!("Entering Processing state");
 
-                if let Some(pause) = media_pause.take() {
-                    let delay = config.daemon.media_resume_delay_ms;
-                    tokio::spawn(async move {
-                        if let Ok(Some(paused)) = pause.await {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let _ =
-                                tokio::task::spawn_blocking(move || platform::resume_media(paused))
-                                    .await;
-                        }
-                    });
-                }
+                resume_paused_media(media_pause.take(), config.daemon.media_resume_delay_ms);
 
                 let _ = gui_control_tx.send(GuiControl::SetTranscribing);
 
@@ -1415,7 +1424,7 @@ async fn daemon() -> Result<()> {
 
                 let _ = device_manager.flush();
 
-                let _ = cancel_tx.send(true);
+                let _ = cancel_tx.send(CaptureEnd::Finish);
 
                 if let Some(task) = audio_task.take() {
                     let _ = task.await;
@@ -1562,13 +1571,35 @@ async fn daemon() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureEnd {
+    Running,
+    Finish,
+    Discard,
+}
+
+fn resume_paused_media(
+    pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>>,
+    delay_ms: u64,
+) {
+    let Some(pause) = pause else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Ok(Some(paused)) = pause.await {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let _ = tokio::task::spawn_blocking(move || platform::resume_media(paused)).await;
+        }
+    });
+}
+
 async fn abandon_session(
     session: &mut Option<RecordingSession>,
-    cancel_tx: &tokio::sync::watch::Sender<bool>,
+    cancel_tx: &tokio::sync::watch::Sender<CaptureEnd>,
     tasks: [&mut Option<tokio::task::JoinHandle<()>>; 2],
 ) {
     *session = None;
-    let _ = cancel_tx.send(true);
+    let _ = cancel_tx.send(CaptureEnd::Discard);
     for task in tasks {
         if let Some(task) = task.take() {
             let _ = task.await;
@@ -2019,27 +2050,27 @@ mod session_tests {
     #[tokio::test]
     async fn a_stopped_or_crashed_session_leaves_no_selection_behind() {
         for crashed in [false, true] {
-            let (cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+            let (cancel_tx, capture_end) = tokio::sync::watch::channel(CaptureEnd::Running);
             let mut session = Some(RecordingSession {
                 command_selection: Some("selected text".into()),
                 start_time: Instant::now(),
                 engine: Arc::new(ScriptedEngine::answering("")),
             });
-            let until_cancelled = |mut cancelled: tokio::sync::watch::Receiver<bool>| async move {
-                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+            let until_cancelled = |mut end: tokio::sync::watch::Receiver<CaptureEnd>| async move {
+                let _ = end.wait_for(|end| *end != CaptureEnd::Running).await;
             };
             let mut audio_task = Some(if crashed {
                 tokio::spawn(async { panic!("the audio task crashed") })
             } else {
-                tokio::spawn(until_cancelled(cancelled.clone()))
+                tokio::spawn(until_cancelled(capture_end.clone()))
             });
-            let mut preview_task = Some(tokio::spawn(until_cancelled(cancelled.clone())));
+            let mut preview_task = Some(tokio::spawn(until_cancelled(capture_end.clone())));
 
             abandon_session(&mut session, &cancel_tx, [&mut audio_task, &mut preview_task]).await;
 
             assert!(session.is_none(), "crashed={crashed}");
             assert!(audio_task.is_none() && preview_task.is_none());
-            assert!(*cancelled.borrow_and_update());
+            assert_eq!(*capture_end.borrow(), CaptureEnd::Discard, "no trailing audio is kept");
         }
     }
 }

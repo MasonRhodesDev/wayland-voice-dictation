@@ -35,6 +35,10 @@ enum Commands {
     #[command(about = "Toggle recording (start if stopped, confirm if recording)")]
     Toggle,
     #[command(
+        about = "Push-to-talk release: confirm a held start, cancel a tap shorter than min_hold_ms"
+    )]
+    Release,
+    #[command(
         about = "Rewrite the selected text from a spoken instruction (run again to apply)",
         long_about = "Command mode. Select text, run this, speak an instruction such as \"make this\n\
                       more formal\", then run it again. The daemon reads the primary selection,\n\
@@ -1131,6 +1135,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Toggle => {
             toggle_recording()?;
+        }
+        Commands::Release => {
+            send(ControlRequest::Release)?;
         }
         Commands::Command => {
             command_mode()?;
