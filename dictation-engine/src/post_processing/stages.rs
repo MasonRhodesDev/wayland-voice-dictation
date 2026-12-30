@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 
 use dictation_config::LlmCorrectionConfig;
+use dictation_types::GuiControl;
+use tokio::sync::broadcast;
 
 use super::{
     AcronymProcessor, CredentialCache, FuzzyVocabularyProcessor, GrammarProcessor,
@@ -156,6 +158,15 @@ pub struct StageContext {
     pub llm_format: Option<LlmFormatContext>,
 }
 
+impl StageContext {
+    pub fn showing_formatting_on(mut self, overlay: &broadcast::Sender<GuiControl>) -> Self {
+        if let Some(format) = &mut self.llm_format {
+            format.overlay = Some(overlay.clone());
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelinePass {
     Preview,
@@ -208,6 +219,7 @@ impl Pipeline {
                             format.config.clone(),
                             format.category,
                             ctx.user_dict.clone(),
+                            format.overlay.clone(),
                         ))),
                         Err(missing) => warn!("pipeline: llm_format needs {missing}; skipping"),
                     }
@@ -329,9 +341,27 @@ mod tests {
                     ..CommandModeConfig::default()
                 },
                 category: AppCategory::General,
+                overlay: None,
             }),
             ..StageContext::default()
         }
+    }
+
+    #[test]
+    fn only_a_context_with_an_overlay_shows_that_llm_format_runs() {
+        let server = chat_mock::serve_reply("Hello there.");
+        let (overlay, mut shown) = broadcast::channel(8);
+        let run = |ctx: &StageContext| {
+            Pipeline::from_stages(&[Stage::Punctuation, Stage::LlmFormat], ctx, PipelinePass::Final)
+                .process("hello there")
+                .unwrap()
+        };
+        run(&format_ctx(&server.url));
+        assert!(shown.try_recv().is_err());
+        run(&format_ctx(&server.url).showing_formatting_on(&overlay));
+        assert!(matches!(shown.try_recv(), Ok(GuiControl::SetFormatting)));
+        assert!(matches!(shown.try_recv(), Ok(GuiControl::SetTranscribing)));
+        assert!(shown.try_recv().is_err());
     }
 
     #[test]

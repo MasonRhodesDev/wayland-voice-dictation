@@ -211,6 +211,11 @@ fn spawn_channel_listener(
                                 state.fade = 1.0;
                                 state.typing_progress = 0.0;
                             }
+                            GuiControl::SetFormatting => {
+                                state.gui_state = GuiState::Formatting;
+                                state.fade = 1.0;
+                                state.typing_progress = 0.0;
+                            }
                             GuiControl::SetTyping { done, total } => {
                                 state.gui_state = GuiState::Typing;
                                 state.fade = 1.0;
@@ -272,7 +277,10 @@ fn spawn_channel_listener(
 }
 
 fn state_has_visible_animation(state: GuiState) -> bool {
-    matches!(state, GuiState::Transcribing | GuiState::Typing | GuiState::Closing)
+    matches!(
+        state,
+        GuiState::Transcribing | GuiState::Formatting | GuiState::Typing | GuiState::Closing
+    )
 }
 
 fn spawn_ui_clock(shared_state: Arc<RwLock<SharedState>>, clock: Arc<UiClock>) {
@@ -351,6 +359,7 @@ fn state_to_mode(state: GuiState) -> i32 {
         GuiState::PreListening => 1,
         GuiState::Listening => 1,
         GuiState::Transcribing => 2,
+        GuiState::Formatting => 2,
         GuiState::Typing => 2,
         GuiState::Closing => 3,
     }
@@ -368,6 +377,8 @@ const REQUIRED_UI_PROPERTIES: &[&str] = &[
     "pre-listening",
     "closing-progress",
 ];
+
+const FORMATTING_PROPERTY: &str = "formatting";
 
 const OVERLAY_COMPONENT: &str = "Dictation";
 
@@ -513,6 +524,8 @@ fn apply_state(
 
     set_ui_property(component, "spinner-angle", Value::Number(spinner_angle as f64));
     set_ui_property(component, "progress", Value::Number(state.typing_progress as f64));
+    let formatting = Value::Bool(state.gui_state == GuiState::Formatting);
+    let _ = component.set_property(FORMATTING_PROPERTY, formatting);
 
     if state.gui_state == GuiState::Listening || state.gui_state == GuiState::PreListening {
         let spectrum: [Value; 8] = std::array::from_fn(|band| {
@@ -568,7 +581,9 @@ mod idle_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let scheduler = IdleScheduler::new(Duration::from_millis(16));
-        for state in [GuiState::Transcribing, GuiState::Typing, GuiState::Closing] {
+        for state in
+            [GuiState::Transcribing, GuiState::Formatting, GuiState::Typing, GuiState::Closing]
+        {
             assert!(state_has_visible_animation(state));
             assert_eq!(
                 scheduler.decide(true, None),
@@ -613,6 +628,7 @@ mod idle_tests {
             GuiState::PreListening,
             GuiState::Listening,
             GuiState::Transcribing,
+            GuiState::Formatting,
             GuiState::Typing,
             GuiState::Closing,
         ] {
@@ -813,15 +829,23 @@ mod theme_render_tests {
         definition: &ComponentDefinition,
         desktop: DesktopAppearance,
     ) -> Vec<PremultipliedRgbaColor> {
-        let instance = definition.create().expect("create the overlay");
-        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
         let state = SharedState {
             gui_state: GuiState::Listening,
             spectrum_values: vec![1.0; 8],
             desktop_appearance: desktop,
             ..SharedState::default()
         };
-        apply_state(&instance, &state, true, true, 0.0);
+        render_state(window, definition, &state)
+    }
+
+    fn render_state(
+        window: &MinimalSoftwareWindow,
+        definition: &ComponentDefinition,
+        state: &SharedState,
+    ) -> Vec<PremultipliedRgbaColor> {
+        let instance = definition.create().expect("create the overlay");
+        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        apply_state(&instance, state, true, true, 0.0);
         instance.show().expect("show the overlay");
         let mut buffer = vec![PremultipliedRgbaColor::default(); (WIDTH * HEIGHT) as usize];
         window.request_redraw();
@@ -842,12 +866,50 @@ mod theme_render_tests {
         (red, green, blue)
     }
 
+    fn drawn_columns(buffer: &[PremultipliedRgbaColor]) -> Vec<usize> {
+        (0..WIDTH as usize)
+            .filter(|x| buffer.iter().skip(*x).step_by(WIDTH as usize).any(|p| p.alpha > 0))
+            .collect()
+    }
+
+    fn bright_pixels_right_of_the_spinner(buffer: &[PremultipliedRgbaColor]) -> usize {
+        let first = drawn_columns(buffer)[0] + 60;
+        buffer
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| i % WIDTH as usize >= first && p.red > 150)
+            .count()
+    }
+
+    fn assert_formatting_label(
+        window: &MinimalSoftwareWindow,
+        ui_file: &str,
+        definition: &ComponentDefinition,
+        has_label: bool,
+    ) {
+        let draw = |gui_state| {
+            render_state(window, definition, &SharedState { gui_state, ..SharedState::default() })
+        };
+        let transcribing = draw(GuiState::Transcribing);
+        let formatting = draw(GuiState::Formatting);
+        assert!(drawn_columns(&transcribing).len() <= 60, "{ui_file} spinner is too wide");
+        if has_label {
+            assert!(drawn_columns(&formatting).len() > 120, "{ui_file} has no room for the label");
+            assert!(
+                bright_pixels_right_of_the_spinner(&formatting) > 50,
+                "{ui_file} drew no label"
+            );
+        } else {
+            assert!(formatting == transcribing, "{ui_file} must keep its plain spinner");
+        }
+    }
+
     fn red_pixels(buffer: &[PremultipliedRgbaColor]) -> usize {
         buffer.iter().filter(|p| p.red > 150 && p.green < 40 && p.blue < 40).count()
     }
 
     #[test]
-    fn shipped_uis_draw_todays_dark_overlay_by_default_and_follow_scheme_and_accent() {
+    fn shipped_uis_draw_their_colors_and_only_the_built_in_one_labels_formatting() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(window.clone())))
             .expect("headless platform");
@@ -877,6 +939,9 @@ mod theme_render_tests {
             let accented = DesktopAppearance { scheme: None, accent: Some(RED) };
             let drawn = render(&window, &overlay.definition, accented);
             assert!(red_pixels(&drawn) > 100, "{ui_file} ignored the accent color");
+
+            let has_label = ui_file == BUILT_IN_UI_NAME;
+            assert_formatting_label(&window, ui_file, &overlay.definition, has_label);
         }
     }
 }

@@ -525,6 +525,8 @@ The daemon uses the reply only if it is a light edit, and types the text of the 
 
 If the server is unreachable, returns an error or takes longer than `timeout_ms`, the daemon also types the text of the other stages. Each fallback logs a warning with the reason, but not the text.
 
+While the daemon waits for the server, the overlay shows "Formatting..." next to the spinner. A custom `dictation.slint` shows its spinner without a label unless it declares the `formatting` property (see the `ui/examples/README.md` next to it).
+
 The default `timeout_ms` of 1500 is meant for a model that runs on a GPU, although it has not been measured on one yet. It is too short for a CPU: Qwen2.5 3B in llama.cpp on 4 CPU threads mostly needed 1.1 to 2.3 seconds, and 9 of 11 dictations timed out. On a CPU, use a smaller model or raise `timeout_ms`, for example to 5000.
 
 ### Command mode
