@@ -10,7 +10,7 @@ use glutin::{
     context::ContextAttributesBuilder,
     display::GetGlDisplay,
     prelude::*,
-    surface::{SurfaceAttributesBuilder, WindowSurface},
+    surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface},
 };
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -113,6 +113,13 @@ impl EGLContext {
         context: PossiblyCurrentContext,
     ) -> Self {
         Self { surface, context }
+    }
+
+    pub fn disable_swap_wait(&self) -> Result<()> {
+        self.ensure_current()?;
+        self.surface
+            .set_swap_interval(&self.context, SwapInterval::DontWait)
+            .map_err(|e| EGLError::SwapInterval { source: e.into() }.into())
     }
 
     fn ensure_current(&self) -> Result<()> {

@@ -15,7 +15,8 @@ use std::sync::Arc;
 pub use acronym::AcronymProcessor;
 pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
-pub use llm_correction::LlmCorrectionProcessor;
+pub(crate) use llm_correction::{converse as bedrock_converse, ConverseError, ConverseReply};
+pub use llm_correction::{CredentialCache, LlmCorrectionProcessor};
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;
@@ -74,7 +75,7 @@ impl Pipeline {
             grammar: enable_grammar,
         };
         let stages = stages::resolve_stages(LOCAL_MODEL_STAGES, None, switches);
-        let ctx = StageContext { user_dict, word_sub, llm: None };
+        let ctx = StageContext { user_dict, word_sub, ..StageContext::default() };
         Self::from_stages(&stages, &ctx, PipelinePass::Final)
     }
 

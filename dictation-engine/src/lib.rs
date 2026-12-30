@@ -8,7 +8,8 @@ use tracing::{debug, error, info, warn};
 
 mod app_profile;
 pub mod audio_backend;
-mod chunking;
+pub mod chunking;
+pub mod command_mode;
 pub mod control;
 pub mod control_ipc;
 pub mod ctc_direct_engine;
@@ -16,7 +17,9 @@ pub mod ctc_engine;
 pub mod ctc_features;
 pub mod debug_audio;
 pub mod engine;
+mod engine_load;
 pub mod hotword_trie;
+mod idle_wait;
 pub mod model_selector;
 pub mod openai_engine;
 pub mod openai_realtime_engine;
@@ -33,22 +36,32 @@ mod window_detect;
 pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
-use control::{ControlContext, DaemonCommand, DaemonState};
+use command_mode::{CapturedWindow, CommandFailure};
+use control::{
+    relay_unheld, CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState, HoldTimer,
+};
 use dictation_config::Config;
+use engine_load::EngineLoad;
+use idle_wait::{time_until_release, IdleEvent};
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
-    Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext, StageSwitches,
-    TextProcessor, WordSubstitutionProcessor,
+    CredentialCache, Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext,
+    StageSwitches, TextProcessor, WordSubstitutionProcessor,
 };
 use recent_utterances::RecentUtterances;
 use stream_engine::{StreamingEngine, TranscriptEvent};
 use user_dictionary::UserDictionary;
 
 struct RecordingSession {
+    command_selection: Option<String>,
     #[allow(dead_code)]
     start_time: Instant,
     engine: Arc<dyn StreamingEngine>,
+}
+
+fn confirms_session(session: Option<&RecordingSession>, confirm: DaemonCommand) -> bool {
+    confirm.confirms_recording(session.is_some_and(|session| session.command_selection.is_some()))
 }
 
 trait EngineConfig {
@@ -360,17 +373,21 @@ impl DeviceManager {
         Ok(())
     }
 
+    fn time_until_release(&self) -> Option<Duration> {
+        time_until_release(
+            self.backend.is_some(),
+            self.stopped_at.map(|stopped_at| stopped_at.elapsed()),
+            Duration::from_secs(self.config.idle_release_timeout_secs),
+        )
+    }
+
     fn check_idle_timeout(&mut self) -> bool {
-        if let Some(stopped_at) = self.stopped_at {
-            let idle_duration = stopped_at.elapsed();
-            let timeout = Duration::from_secs(self.config.idle_release_timeout_secs);
-            if idle_duration >= timeout {
-                self.release();
-                self.stopped_at = None;
-                return true;
-            }
+        let is_due = self.time_until_release() == Some(Duration::ZERO);
+        if is_due {
+            self.release();
+            self.stopped_at = None;
         }
-        false
+        is_due
     }
 
     fn release(&mut self) {
@@ -696,8 +713,12 @@ async fn daemon() -> Result<()> {
     device_manager.spawn_device_watcher();
 
     info!("Spawning integrated GUI...");
-    let overlay =
-        platform::spawn_overlay(gui_control_tx.clone(), spectrum_tx.clone(), gui_status_tx);
+    let overlay = platform::spawn_overlay(
+        gui_control_tx.clone(),
+        spectrum_tx.clone(),
+        gui_status_tx,
+        slint_gui::AppearancePreference::from_config(&config.appearance),
+    );
 
     let gui_init_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut gui_available = false;
@@ -788,12 +809,16 @@ async fn daemon() -> Result<()> {
         None
     };
     let mut engine_stopped_at: Option<Instant> = None;
+    let mut engine_load = EngineLoad::default();
 
     let (state_tx, state_rx) = tokio::sync::watch::channel(DaemonState::Idle);
-    let (command_tx, mut command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let (command_tx, command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let mut commands = CommandQueue::new(command_rx);
+    let hold = Arc::new(HoldTimer::new(Duration::from_millis(config.daemon.min_hold_ms)));
 
     let _control_server = platform::serve_control(ControlContext {
         commands: command_tx.clone(),
+        stops: tokio::sync::watch::channel(()).0,
         state: state_rx,
         health: Arc::clone(&health_state),
         missing_permissions: platform::missing_permissions,
@@ -801,6 +826,26 @@ async fn daemon() -> Result<()> {
             let spec = model_spec.clone();
             Arc::new(move || spec.unavailable_reason())
         },
+        command_mode: control::CommandModeHooks {
+            problem: {
+                let config = config.clone();
+                Arc::new(move || command_mode::problem(&config))
+            },
+            window_problem: Arc::new(|| {
+                Box::pin(async {
+                    match platform::FocusTarget::capture().await {
+                        Some(_) => None,
+                        None => {
+                            notify_in_background(command_mode::NO_WINDOW);
+                            Some(command_mode::NO_WINDOW.into())
+                        }
+                    }
+                })
+            }),
+            read_selection: Arc::new(|| Box::pin(platform::read_primary_selection())),
+            max_selection_chars: config.command_mode.max_selection_chars,
+        },
+        hold: Arc::clone(&hold),
     })
     .await?;
 
@@ -810,9 +855,13 @@ async fn daemon() -> Result<()> {
 
     device_manager.preload();
 
+    let in_command_session = Arc::new(AtomicBool::new(false));
+    let (tray_command_tx, tray_command_rx) = mpsc::channel::<DaemonCommand>(10);
+    let _tray_relay = relay_unheld(hold, tray_command_rx, command_tx.clone());
     let _tray_handle = platform::spawn_tray(
         state_tx.subscribe(),
-        command_tx.clone(),
+        Arc::clone(&in_command_session),
+        tray_command_tx,
         backend_type,
         audio_device_name.clone(),
     );
@@ -836,8 +885,9 @@ async fn daemon() -> Result<()> {
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
     let mut session_profile = app_styles.profile(None);
+    let aws_credentials = CredentialCache::default();
     let mut restart_requested = false;
-    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(CaptureEnd::Running);
 
     let _audio_health_timeout = Duration::from_secs(3);
 
@@ -848,20 +898,51 @@ async fn daemon() -> Result<()> {
                     debug!("Idle timeout expired, mic released");
                 }
 
-                if let Some(stopped_at) = engine_stopped_at {
-                    let timeout = Duration::from_secs(config.daemon.engine_idle_timeout_secs);
-                    if stopped_at.elapsed() >= timeout && preview_engine.is_some() {
-                        info!("Engine idle timeout expired, releasing ORT sessions to free memory");
-                        preview_engine = None;
-                        engine_stopped_at = None;
-                        health_state.engine_healthy.store(false, Ordering::Relaxed);
-                    }
+                let mut engine_release = time_until_release(
+                    preview_engine.is_some(),
+                    engine_stopped_at.map(|stopped_at| stopped_at.elapsed()),
+                    Duration::from_secs(config.daemon.engine_idle_timeout_secs),
+                );
+                if engine_release == Some(Duration::ZERO) {
+                    info!("Engine idle timeout expired, releasing ORT sessions to free memory");
+                    preview_engine = None;
+                    engine_stopped_at = None;
+                    engine_release = None;
+                    health_state.engine_healthy.store(false, Ordering::Relaxed);
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
-                    Ok(Some(cmd)) => match cmd {
-                        DaemonCommand::StartRecording => {
-                            info!("Received StartRecording command");
+                let next_release = [device_manager.time_until_release(), engine_release]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match idle_wait::next_event(&mut commands, &mut engine_load, next_release).await {
+                    IdleEvent::EngineLoaded(Ok(engine)) => {
+                        info!("Engine {} finished loading after a cancelled start", model_spec);
+                        preview_engine = Some(engine);
+                        engine_stopped_at = Some(Instant::now());
+                        health_state.engine_healthy.store(true, Ordering::Relaxed);
+                    }
+                    IdleEvent::EngineLoaded(Err(e)) => {
+                        error!("Engine {} failed to load: {:#}", model_spec, e);
+                    }
+                    IdleEvent::ReleaseDue => {}
+                    IdleEvent::Command(Some(cmd)) => match cmd {
+                        start @ (DaemonCommand::StartRecording
+                        | DaemonCommand::StartCommand { .. }) => {
+                            let (command_selection, start_reply) = match start {
+                                DaemonCommand::StartCommand { selection, reply } => {
+                                    (Some(selection.into_text()), Some(reply))
+                                }
+                                _ => (None, None),
+                            };
+                            info!(
+                                "Received {} command",
+                                if command_selection.is_some() {
+                                    "StartCommand"
+                                } else {
+                                    "StartRecording"
+                                }
+                            );
 
                             {
                                 let mut rx = audio_rx_shared.lock().await;
@@ -876,12 +957,52 @@ async fn daemon() -> Result<()> {
 
                             if let Err(e) = device_manager.start() {
                                 error!("Cannot start recording, audio capture failed: {:#}", e);
+                                if let Some(reply) = start_reply {
+                                    reply.send(Err(format!("audio capture failed: {e:#}")));
+                                }
                                 continue;
                             }
                             info!("Audio capture started (pre-loaded streams)");
+                            health_state.audio_healthy.store(true, Ordering::Relaxed);
+                            in_command_session.store(command_selection.is_some(), Ordering::SeqCst);
                             let _ = gui_control_tx.send(GuiControl::SetListening);
+                            if let Some(selection) = &command_selection {
+                                let _ = gui_control_tx.send(GuiControl::UpdateTranscription {
+                                    text: command_mode::selection_preview(selection),
+                                    is_final: false,
+                                });
+                            }
 
-                            focus_target = platform::FocusTarget::capture().await;
+                            let prepared = commands
+                                .begin_session(&state_tx, start_reply, async {
+                                    let target = platform::FocusTarget::capture().await;
+                                    let engine = match &preview_engine {
+                                        Some(engine) => Arc::clone(engine),
+                                        None => engine_load
+                                            .finish(|| {
+                                                load_engine(
+                                                    model_spec.clone(),
+                                                    sample_rate,
+                                                    config.engine_options(&user_dict),
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| {
+                                                e.context(format!(
+                                                    "engine {model_spec} failed to load"
+                                                ))
+                                            })?,
+                                    };
+                                    Ok((target, engine))
+                                })
+                                .await;
+                            let Some((target, engine)) = prepared else {
+                                let _ = device_manager.stop();
+                                let _ = device_manager.flush();
+                                let _ = gui_control_tx.send(GuiControl::SetHidden);
+                                continue;
+                            };
+                            focus_target = target;
                             let focus_class = focus_target.as_ref().map(|t| t.class());
                             session_profile = app_styles.profile(focus_class);
                             info!(
@@ -890,28 +1011,9 @@ async fn daemon() -> Result<()> {
                                 session_profile.category.name(),
                                 session_profile.style.name()
                             );
-
-                            if preview_engine.is_none() {
-                                match model_spec.create_streaming_engine(
-                                    sample_rate,
-                                    &config.engine_options(&user_dict),
-                                ) {
-                                    Ok(engine) => {
-                                        preview_engine = Some(engine);
-                                        health_state.engine_healthy.store(true, Ordering::Relaxed);
-                                        info!("Engine {} loaded and ready", model_spec);
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            "Cannot start recording, engine {} failed to load: {:#}",
-                                            model_spec, e
-                                        );
-                                        let _ = device_manager.stop();
-                                        let _ = gui_control_tx.send(GuiControl::SetHidden);
-                                        continue;
-                                    }
-                                }
-                            }
+                            preview_engine = Some(Arc::clone(&engine));
+                            health_state.engine_healthy.store(true, Ordering::Relaxed);
+                            engine_stopped_at = None;
 
                             media_pause =
                                 Some(tokio::task::spawn_blocking(platform::pause_media_if_playing));
@@ -923,19 +1025,17 @@ async fn daemon() -> Result<()> {
                                     .ok()
                             }));
 
-                            health_state.audio_healthy.store(true, Ordering::Relaxed);
-                            engine_stopped_at = None;
-
-                            let engine = preview_engine.as_ref().unwrap();
                             engine.reset();
-                            let session_engine = Arc::clone(engine);
+                            let session_engine = engine;
 
+                            let shows_transcript = command_selection.is_none();
                             session = Some(RecordingSession {
+                                command_selection,
                                 start_time: Instant::now(),
                                 engine: Arc::clone(&session_engine),
                             });
 
-                            let _ = cancel_tx.send(false);
+                            let _ = cancel_tx.send(CaptureEnd::Running);
 
                             let audio_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -953,6 +1053,7 @@ async fn daemon() -> Result<()> {
                             let mut session_vad =
                                 vad::SessionVad::begin(&vad, silence_threshold_db);
                             let mut audible_gate = vad::AudibleGate::new(silence_threshold_db);
+                            let incremental_finalize = config.daemon.incremental_finalize;
                             info!(
                                 "Session VAD: {} (audio is kept from the first buffer above {:.1} dB)",
                                 session_vad.name(),
@@ -974,9 +1075,18 @@ async fn daemon() -> Result<()> {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx.changed() => {
-                                            if *cancel_rx.borrow() && trailing_deadline.is_none() {
-                                                debug!("Audio task: cancellation received, starting trailing capture");
-                                                trailing_deadline = Some(tokio::time::Instant::now() + trailing_duration);
+                                            let end = *cancel_rx.borrow();
+                                            match end {
+                                                CaptureEnd::Running => {}
+                                                CaptureEnd::Discard => {
+                                                    debug!("Audio task: session discarded, skipping trailing capture");
+                                                    break;
+                                                }
+                                                CaptureEnd::Finish if trailing_deadline.is_none() => {
+                                                    debug!("Audio task: cancellation received, starting trailing capture");
+                                                    trailing_deadline = Some(tokio::time::Instant::now() + trailing_duration);
+                                                }
+                                                CaptureEnd::Finish => {}
                                             }
                                         }
                                         samples = async {
@@ -1000,9 +1110,11 @@ async fn daemon() -> Result<()> {
                                                         let _ = spectrum_tx_clone.send(chunk);
                                                     }
 
-                                                    session_vad.observe(&samples);
+                                                    let verdict = session_vad
+                                                        .observe(&samples)
+                                                        .filter(|_| incremental_finalize);
                                                     if let Some(audio) = audible_gate.admit(samples) {
-                                                        if let Err(e) = engine_clone.process_audio(&audio) {
+                                                        if let Err(e) = engine_clone.process_audio_with_vad(&audio, verdict) {
                                                             error!("Processing error: {}", e);
                                                         }
                                                     }
@@ -1026,7 +1138,7 @@ async fn daemon() -> Result<()> {
                             let preview_ctx = StageContext {
                                 user_dict: Some(Arc::clone(&user_dict)),
                                 word_sub: word_sub.clone(),
-                                llm: None,
+                                ..StageContext::default()
                             };
                             let mut cancel_rx_preview = cancel_tx.subscribe();
                             preview_task = Some(tokio::spawn(async move {
@@ -1046,7 +1158,7 @@ async fn daemon() -> Result<()> {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx_preview.changed() => {
-                                            if *cancel_rx_preview.borrow() {
+                                            if *cancel_rx_preview.borrow() != CaptureEnd::Running {
                                                 debug!("Preview task: cancellation received");
                                                 break;
                                             }
@@ -1054,7 +1166,7 @@ async fn daemon() -> Result<()> {
                                         ev = event_rx.recv() => {
                                             match ev {
                                                 Some(TranscriptEvent::Partial(text_raw)) => {
-                                                    debug!("preview: received partial ({} chars), forwarding UpdateTranscription", text_raw.len());
+                                                    debug!("preview: received partial ({} chars), forwarding UpdateTranscription", text_raw.chars().count());
                                                     let text_processed = match pipeline.process(&text_raw) {
                                                         Ok(processed) => processed,
                                                         Err(e) => {
@@ -1064,7 +1176,7 @@ async fn daemon() -> Result<()> {
                                                     };
 
                                                     if !pipeline.is_empty() && text_raw != text_processed {
-                                                        debug!("[Preview] Raw: '{}' -> Processed: '{}'", text_raw, text_processed);
+                                                        debug!("[Preview] {} raw chars -> {} processed chars", text_raw.chars().count(), text_processed.chars().count());
                                                     }
 
                                                     if text_processed != last_text {
@@ -1075,10 +1187,12 @@ async fn daemon() -> Result<()> {
                                                     let text_settled = last_text_change.elapsed().as_millis() >= TEXT_SETTLED_THRESHOLD_MS as u128;
                                                     let is_speaking = !text_processed.is_empty() && !text_settled;
 
-                                                    let _ = gui_control_tx_preview.send(GuiControl::UpdateTranscription {
-                                                        text: text_processed,
-                                                        is_final: false,
-                                                    });
+                                                    if shows_transcript {
+                                                        let _ = gui_control_tx_preview.send(GuiControl::UpdateTranscription {
+                                                            text: text_processed,
+                                                            is_final: false,
+                                                        });
+                                                    }
                                                     let _ = gui_control_tx_preview.send(GuiControl::UpdateVadState {
                                                         is_speaking,
                                                         text_settled,
@@ -1108,7 +1222,6 @@ async fn daemon() -> Result<()> {
                             }));
 
                             daemon_state = DaemonState::Recording;
-                            let _ = state_tx.send(daemon_state);
                             info!("Entered Recording state");
                         }
                         DaemonCommand::SwitchDevice(name) => {
@@ -1134,7 +1247,13 @@ async fn daemon() -> Result<()> {
                                 "Received Retry command (retranscribe={}, model={:?}, back={})",
                                 retranscribe, model, back
                             );
+                            in_command_session.store(false, Ordering::SeqCst);
                             let _ = state_tx.send(DaemonState::Processing);
+                            if retranscribe {
+                                if let Some(Ok(engine)) = engine_load.finish_running().await {
+                                    preview_engine = Some(engine);
+                                }
+                            }
                             let corrections = &mut corrections;
                             let result = retry_last(
                                 RetryRequest {
@@ -1152,6 +1271,7 @@ async fn daemon() -> Result<()> {
                                         user_dict: Some(Arc::clone(&user_dict)),
                                         word_sub: word_sub.clone(),
                                         llm: Some(config.llm_correction.clone()),
+                                        llm_credentials: aws_credentials.clone(),
                                     },
                                     gui_control_tx: &gui_control_tx,
                                 },
@@ -1184,6 +1304,9 @@ async fn daemon() -> Result<()> {
                                 }
                             }
                         }
+                        DaemonCommand::StopRecording => {
+                            debug!("Ignoring StopRecording in Idle state (nothing is recording)");
+                        }
                         DaemonCommand::Confirm => {
                             debug!("Ignoring Confirm in Idle state (no recording was queued)");
                         }
@@ -1191,11 +1314,10 @@ async fn daemon() -> Result<()> {
                             warn!("Ignoring unexpected command in Idle state");
                         }
                     },
-                    Ok(None) => {
+                    IdleEvent::Command(None) => {
                         error!("Control command channel closed");
                         break;
                     }
-                    Err(_) => {}
                 }
             }
 
@@ -1207,14 +1329,14 @@ async fn daemon() -> Result<()> {
                         *health_state.last_error.write().await =
                             Some("Audio task crashed during recording".to_string());
 
-                        audio_task = None;
-                        if let Some(task) = preview_task.take() {
-                            let _ = cancel_tx.send(true);
-                            let _ = task.await;
-                        }
+                        abandon_session(
+                            &mut session,
+                            &cancel_tx,
+                            [&mut audio_task, &mut preview_task],
+                        )
+                        .await;
                         let _ = device_manager.stop();
                         let _ = gui_control_tx.send(GuiControl::SetHidden);
-                        session = None;
                         _idle_inhibit = None;
                         daemon_state = DaemonState::Idle;
                         let _ = state_tx.send(daemon_state);
@@ -1223,12 +1345,14 @@ async fn daemon() -> Result<()> {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_millis(100), command_rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(100), commands.recv()).await {
                     Ok(Some(cmd)) => match cmd {
-                        DaemonCommand::Confirm => {
+                        confirm @ (DaemonCommand::Confirm | DaemonCommand::ConfirmCommand(_)) => {
                             info!("Received Confirm command");
-                            daemon_state = DaemonState::Processing;
-                            let _ = state_tx.send(daemon_state);
+                            if confirms_session(session.as_ref(), confirm) {
+                                daemon_state = DaemonState::Processing;
+                                let _ = state_tx.send(daemon_state);
+                            }
                         }
                         DaemonCommand::StopRecording => {
                             info!("Received StopRecording (cancel)");
@@ -1237,18 +1361,19 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.flush();
 
-                            let _ = cancel_tx.send(true);
-
-                            if let Some(task) = audio_task.take() {
-                                let _ = task.await;
-                            }
-                            if let Some(task) = preview_task.take() {
-                                let _ = task.await;
-                            }
+                            abandon_session(
+                                &mut session,
+                                &cancel_tx,
+                                [&mut audio_task, &mut preview_task],
+                            )
+                            .await;
 
                             let _ = gui_control_tx.send(GuiControl::SetHidden);
+                            resume_paused_media(
+                                media_pause.take(),
+                                config.daemon.media_resume_delay_ms,
+                            );
 
-                            session = None;
                             _idle_inhibit = None;
                             daemon_state = DaemonState::Idle;
                             let _ = state_tx.send(daemon_state);
@@ -1259,7 +1384,7 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
-                            let _ = cancel_tx.send(true);
+                            let _ = cancel_tx.send(CaptureEnd::Discard);
 
                             if let Some(task) = audio_task.take() {
                                 let _ = task.await;
@@ -1277,7 +1402,7 @@ async fn daemon() -> Result<()> {
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
-                            let _ = cancel_tx.send(true);
+                            let _ = cancel_tx.send(CaptureEnd::Discard);
 
                             if let Some(task) = audio_task.take() {
                                 let _ = task.await;
@@ -1307,17 +1432,7 @@ async fn daemon() -> Result<()> {
             DaemonState::Processing => {
                 info!("Entering Processing state");
 
-                if let Some(pause) = media_pause.take() {
-                    let delay = config.daemon.media_resume_delay_ms;
-                    tokio::spawn(async move {
-                        if let Ok(Some(paused)) = pause.await {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let _ =
-                                tokio::task::spawn_blocking(move || platform::resume_media(paused))
-                                    .await;
-                        }
-                    });
-                }
+                resume_paused_media(media_pause.take(), config.daemon.media_resume_delay_ms);
 
                 let _ = gui_control_tx.send(GuiControl::SetTranscribing);
 
@@ -1327,7 +1442,7 @@ async fn daemon() -> Result<()> {
 
                 let _ = device_manager.flush();
 
-                let _ = cancel_tx.send(true);
+                let _ = cancel_tx.send(CaptureEnd::Finish);
 
                 if let Some(task) = audio_task.take() {
                     let _ = task.await;
@@ -1346,7 +1461,39 @@ async fn daemon() -> Result<()> {
                 let audio_buffer_len = captured.len();
                 info!("Audio buffer contains {} samples", audio_buffer_len);
 
-                if audio_buffer_len > 0 {
+                let command_selection =
+                    session.as_mut().and_then(|session| session.command_selection.take());
+                if let (true, Some(selection)) = (audio_buffer_len > 0, command_selection) {
+                    let mut final_rx = session_engine.subscribe();
+                    session_engine.finish();
+                    let applied = run_command_session(
+                        &mut commands,
+                        recv_final_transcript(&mut final_rx),
+                        |instruction, stop| {
+                            apply_command(
+                                &config,
+                                &aws_credentials,
+                                selection,
+                                instruction,
+                                focus_target.as_ref(),
+                                stop,
+                                |piece| async move {
+                                    platform::type_text_with_progress(&piece, 0, |_, _| {}).await
+                                },
+                                &gui_control_tx,
+                            )
+                        },
+                    )
+                    .await;
+                    session_engine.reset();
+                    match applied {
+                        Ok(()) => {}
+                        Err(e @ CommandFailure::Cancelled { .. }) => warn!("{}", e),
+                        Err(e) => error!("{}", e),
+                    }
+                    let _ = gui_control_tx.send(GuiControl::SetClosing);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                } else if audio_buffer_len > 0 {
                     let mut final_rx = session_engine.subscribe();
                     session_engine.finish();
                     let preview_text = recv_final_transcript(&mut final_rx).await;
@@ -1359,6 +1506,7 @@ async fn daemon() -> Result<()> {
                         user_dict: Some(Arc::clone(&user_dict)),
                         word_sub: word_sub.clone(),
                         llm: Some(config.llm_correction.clone()),
+                        llm_credentials: aws_credentials.clone(),
                     };
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
@@ -1447,6 +1595,42 @@ async fn daemon() -> Result<()> {
         std::process::exit(64);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureEnd {
+    Running,
+    Finish,
+    Discard,
+}
+
+fn resume_paused_media(
+    pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>>,
+    delay_ms: u64,
+) {
+    let Some(pause) = pause else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Ok(Some(paused)) = pause.await {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let _ = tokio::task::spawn_blocking(move || platform::resume_media(paused)).await;
+        }
+    });
+}
+
+async fn abandon_session(
+    session: &mut Option<RecordingSession>,
+    cancel_tx: &tokio::sync::watch::Sender<CaptureEnd>,
+    tasks: [&mut Option<tokio::task::JoinHandle<()>>; 2],
+) {
+    *session = None;
+    let _ = cancel_tx.send(CaptureEnd::Discard);
+    for task in tasks {
+        if let Some(task) = task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 struct RetryRequest<'a> {
@@ -1553,7 +1737,7 @@ async fn load_engine(
     sample_rate: u32,
     options: EngineOptions,
 ) -> Result<Arc<dyn StreamingEngine>> {
-    info!("Loading {} for retry...", spec);
+    info!("Loading {}...", spec);
     tokio::task::spawn_blocking(move || spec.create_streaming_engine(sample_rate, &options))
         .await
         .map_err(|e| anyhow::anyhow!("engine load task failed: {e}"))?
@@ -1633,10 +1817,93 @@ async fn type_final_text(
     Ok(typed)
 }
 
+fn notify_in_background(message: &'static str) {
+    tokio::spawn(async move {
+        if let Err(e) = platform::notify_user(message).await {
+            warn!("Could not show a desktop notification: {:#}", e);
+        }
+    });
+}
+
+async fn run_command_session<Applying>(
+    commands: &mut CommandQueue,
+    instruction: impl std::future::Future<Output = String>,
+    apply: impl FnOnce(String, control::StopSignal) -> Applying,
+) -> Result<(), CommandFailure>
+where
+    Applying: std::future::Future<Output = Result<(), CommandFailure>>,
+{
+    match commands.run_until_stopped(Confirms::Refuse, instruction).await {
+        Some(instruction) => commands.run_with_stop(|stop| apply(instruction, stop)).await,
+        None => Err(CommandFailure::CANCELLED_BEFORE_TYPING),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_command<Typing>(
+    config: &Config,
+    credentials: &CredentialCache,
+    selection: String,
+    instruction: String,
+    focus_target: Option<&impl CapturedWindow>,
+    stop: control::StopSignal,
+    type_text: impl FnMut(String) -> Typing,
+    gui_control_tx: &broadcast::Sender<GuiControl>,
+) -> Result<(), CommandFailure>
+where
+    Typing: std::future::Future<Output = Result<()>>,
+{
+    if stop.is_requested() {
+        return Err(CommandFailure::CANCELLED_BEFORE_TYPING);
+    }
+    let Some(window) = focus_target else {
+        notify_in_background(command_mode::NO_WINDOW);
+        return Err(anyhow::anyhow!(command_mode::NO_WINDOW).into());
+    };
+    let instruction = instruction.trim().to_string();
+    if instruction.is_empty() {
+        return Err(anyhow::anyhow!("no instruction was heard").into());
+    }
+    let backend = command_mode::Backend::resolve(config).map_err(anyhow::Error::msg)?;
+    info!(
+        "Command mode: sending {} selected characters and a {} character instruction to {}",
+        selection.chars().count(),
+        instruction.chars().count(),
+        backend.describe()
+    );
+    let timeout = Duration::from_millis(config.command_mode.timeout_ms.max(1000));
+    let started = Instant::now();
+    let rewritten = tokio::select! {
+        biased;
+        () = stop.requested() => return Err(CommandFailure::CANCELLED_BEFORE_TYPING),
+        rewritten = command_mode::rewrite_within(
+            timeout,
+            backend,
+            credentials.clone(),
+            selection,
+            instruction,
+        ) => rewritten?,
+    };
+    info!(
+        "Command mode: rewrite of {} characters arrived in {} ms",
+        rewritten.chars().count(),
+        started.elapsed().as_millis()
+    );
+
+    let app_styles = app_profile::AppStyles::from_config(&config.app_styles);
+    command_mode::deliver(&rewritten, window, &app_styles, &stop, type_text, |done, total| {
+        let _ = gui_control_tx.send(GuiControl::SetTyping { done, total });
+    })
+    .await?;
+    info!("Command mode: replaced the selection");
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct FileTranscription {
     pub model: String,
     pub stages: String,
+    pub vad: String,
     pub raw: String,
     pub processed: String,
     pub partials: usize,
@@ -1678,6 +1945,16 @@ pub async fn transcribe_file(
         None => config.session_stages(&spec, engine.as_ref()),
     };
 
+    let mut session_vad = if paced && config.daemon.incremental_finalize {
+        let settings = config.vad_settings(16_000);
+        let silence_threshold_db = settings.silence_threshold_db;
+        let detector = tokio::task::spawn_blocking(move || vad::create_vad(&settings)).await?;
+        let shared: vad::SharedVad = Arc::new(std::sync::Mutex::new(detector));
+        Some(vad::SessionVad::begin(&shared, silence_threshold_db))
+    } else {
+        None
+    };
+
     let started = Instant::now();
     let mut partials = 0usize;
     let mut first_partial_ms = None;
@@ -1685,7 +1962,8 @@ pub async fn transcribe_file(
         engine.reset();
         let mut rx = engine.subscribe();
         for chunk in samples.chunks(1_600) {
-            engine.process_audio(chunk)?;
+            let verdict = session_vad.as_mut().and_then(|v| v.observe(chunk));
+            engine.process_audio_with_vad(chunk, verdict)?;
             let tick = tokio::time::sleep(Duration::from_millis(100));
             tokio::pin!(tick);
             loop {
@@ -1715,12 +1993,14 @@ pub async fn transcribe_file(
         user_dict: Some(Arc::clone(&user_dict)),
         word_sub,
         llm: Some(config.llm_correction.clone()),
+        llm_credentials: CredentialCache::default(),
     };
     let processed = Pipeline::from_stages(&stages, &ctx, PipelinePass::Final).process(&raw)?;
 
     Ok(FileTranscription {
         model: spec.to_string(),
         stages: describe_stages(&stages),
+        vad: session_vad.as_ref().map_or("off", |v| v.name()).to_string(),
         raw,
         processed,
         partials,
@@ -1799,6 +2079,158 @@ mod config_tests {
         let opts = openai_engine::options(&cfg.openai, &[]);
         assert_eq!(opts.keywords, vec!["WorkOS", "JWKS"]);
         assert_eq!(opts.languages, vec!["en"]);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use stream_engine::tests::ScriptedEngine;
+
+    #[tokio::test]
+    async fn a_stopped_or_crashed_session_leaves_no_selection_behind() {
+        for crashed in [false, true] {
+            let (cancel_tx, capture_end) = tokio::sync::watch::channel(CaptureEnd::Running);
+            let mut session = Some(RecordingSession {
+                command_selection: Some("selected text".into()),
+                start_time: Instant::now(),
+                engine: Arc::new(ScriptedEngine::answering("")),
+            });
+            let until_cancelled = |mut end: tokio::sync::watch::Receiver<CaptureEnd>| async move {
+                let _ = end.wait_for(|end| *end != CaptureEnd::Running).await;
+            };
+            let mut audio_task = Some(if crashed {
+                tokio::spawn(async { panic!("the audio task crashed") })
+            } else {
+                tokio::spawn(until_cancelled(capture_end.clone()))
+            });
+            let mut preview_task = Some(tokio::spawn(until_cancelled(capture_end.clone())));
+
+            abandon_session(&mut session, &cancel_tx, [&mut audio_task, &mut preview_task]).await;
+
+            assert!(session.is_none(), "crashed={crashed}");
+            assert!(audio_task.is_none() && preview_task.is_none());
+            assert_eq!(*capture_end.borrow(), CaptureEnd::Discard, "no trailing audio is kept");
+        }
+    }
+}
+
+#[cfg(test)]
+mod command_session_tests {
+    use super::*;
+    use dictation_config::CommandModeConfig;
+    use std::future::Future;
+    use stream_engine::tests::ScriptedEngine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct ActiveWindow;
+
+    impl CapturedWindow for ActiveWindow {
+        fn class(&self) -> &str {
+            "foot"
+        }
+
+        async fn refocus(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn is_active(&self) -> bool {
+            true
+        }
+    }
+
+    async fn within_seconds<Work: Future>(work: Work) -> Work::Output {
+        tokio::time::timeout(Duration::from_secs(5), work).await.expect("the work did not end")
+    }
+
+    fn queue() -> (mpsc::Sender<DaemonCommand>, CommandQueue) {
+        let (tx, rx) = mpsc::channel(4);
+        (tx, CommandQueue::new(rx))
+    }
+
+    #[test]
+    fn only_a_command_session_accepts_a_command_confirm() {
+        for (selection, confirmed) in [(Some("selected text"), true), (None, false)] {
+            let session = RecordingSession {
+                command_selection: selection.map(str::to_string),
+                start_time: Instant::now(),
+                engine: Arc::new(ScriptedEngine::answering("")),
+            };
+            let (reply, mut answer) = control::CommandReply::new();
+            let confirm = DaemonCommand::ConfirmCommand(reply);
+            assert_eq!(confirms_session(Some(&session), confirm), confirmed);
+            assert_eq!(answer.try_recv().unwrap().is_ok(), confirmed);
+            assert!(confirms_session(Some(&session), DaemonCommand::Confirm));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_transcription_ends_the_session_without_applying_it() {
+        let (tx, mut commands) = queue();
+        let session = run_command_session(&mut commands, std::future::pending(), |_, _| async {
+            panic!("a cancelled command was applied")
+        });
+        let stop = tx.send(DaemonCommand::StopRecording);
+        let (ended, sent) = within_seconds(async { tokio::join!(session, stop) }).await;
+        sent.unwrap();
+        assert!(matches!(ended, Err(CommandFailure::Cancelled { typed_chars: 0, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_rewrite_returns_at_once_and_the_late_reply_is_not_typed() {
+        let llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            command_mode: CommandModeConfig {
+                backend: "openai_compatible".into(),
+                endpoint: format!("http://{}/v1", llm.local_addr().unwrap()),
+                model: "local-model".into(),
+                ..CommandModeConfig::default()
+            },
+            ..Config::default()
+        };
+        let (gui, _shown) = broadcast::channel(16);
+        let credentials = CredentialCache::default();
+        let (tx, mut commands) = queue();
+        let mut typed = Vec::new();
+
+        let session = run_command_session(
+            &mut commands,
+            async { "make it formal".to_string() },
+            |instruction, stop| {
+                apply_command(
+                    &config,
+                    &credentials,
+                    "hey guys".into(),
+                    instruction,
+                    Some(&ActiveWindow),
+                    stop,
+                    |piece| {
+                        typed.push(piece);
+                        async { Ok(()) }
+                    },
+                    &gui,
+                )
+            },
+        );
+        let stop_once_asked = async {
+            let (mut request, _) = llm.accept().await.unwrap();
+            assert_ne!(request.read(&mut [0; 1024]).await.unwrap(), 0);
+            tx.send(DaemonCommand::StopRecording).await.unwrap();
+            request
+        };
+        let (ended, mut request) =
+            within_seconds(async { tokio::join!(session, stop_once_asked) }).await;
+        assert!(matches!(ended, Err(CommandFailure::Cancelled { typed_chars: 0, .. })));
+
+        let reply = r#"{"choices":[{"message":{"content":"Dear team"}}]}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = request.write_all(answer.as_bytes()).await;
+        let _ = within_seconds(request.read_to_end(&mut Vec::new())).await;
+        assert!(typed.is_empty(), "{typed:?}");
     }
 }
 
