@@ -139,6 +139,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn media_that_plays_again_is_paused_by_the_next_session() {
+        static PLAYER: Player = Player::playing();
+        let mut media =
+            SessionMedia::new(|| PLAYER.pause(), |player| player.resume(), RESUME_DELAY);
+        media.session_started();
+        media.session_ended();
+        much_later().await;
+        assert!(PLAYER.is_playing());
+
+        media.session_started();
+        much_later().await;
+        assert!(!PLAYER.is_playing());
+
+        media.session_ended();
+        much_later().await;
+        assert!(PLAYER.is_playing());
+        assert_eq!(PLAYER.resumes(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn media_that_was_not_playing_stays_silent() {
         static PLAYER: Player =
             Player { playing: AtomicBool::new(false), resumes: AtomicUsize::new(0) };
