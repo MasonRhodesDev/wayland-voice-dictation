@@ -43,7 +43,9 @@ const STUTTER_WINDOW: usize = 3;
 
 const NEGATION_STUTTER_WINDOW: usize = 1;
 
-const FREE_PUNCTUATION: &[char] = &['.', ',', '?', '!', ';', ':'];
+const SENTENCE_PUNCTUATION: &[char] = &['.', ',', '?', '!', ';', ':'];
+
+const CAN_PRECEDE_PUNCTUATION: &[char] = &['%', ')', ']', '}', '"', '\u{201d}', '+', '#'];
 
 #[derive(Clone)]
 pub struct LlmFormatContext {
@@ -184,9 +186,8 @@ enum Rejection {
     Empty,
     PromptTags,
     TooLong,
-    LayoutChanged,
-    NoWordsLeft,
     AddedOrReordered,
+    DroppedSymbol,
     DroppedWords(usize),
     DroppedNegation,
     TermAltered,
@@ -198,11 +199,12 @@ impl fmt::Display for Rejection {
             Rejection::Empty => f.write_str("empty"),
             Rejection::PromptTags => f.write_str("contains prompt tags"),
             Rejection::TooLong => f.write_str("much longer than the input"),
-            Rejection::LayoutChanged => f.write_str(
-                "changed line breaks, tabs, quotes, markup or the punctuation inside a word",
-            ),
-            Rejection::NoWordsLeft => f.write_str("no words left"),
-            Rejection::AddedOrReordered => f.write_str("added or reordered words"),
+            Rejection::AddedOrReordered => {
+                f.write_str("added, changed or reordered a word, symbol or line break")
+            }
+            Rejection::DroppedSymbol => {
+                f.write_str("dropped a line break, a symbol or a word that contains one")
+            }
             Rejection::DroppedWords(n) => write!(f, "dropped {n} words"),
             Rejection::DroppedNegation => f.write_str("dropped a negation"),
             Rejection::TermAltered => f.write_str("dictionary term altered"),
@@ -227,17 +229,14 @@ fn accept_format(
     if out > inp + inp / 5 + 10 {
         return Err(Rejection::TooLong);
     }
-    if layout_marks(input) != layout_marks(reply) {
-        return Err(Rejection::LayoutChanged);
-    }
     let (in_words, out_words) = (words(input), words(reply));
-    if out_words.is_empty() && !in_words.is_empty() {
-        return Err(Rejection::NoWordsLeft);
-    }
     let kept = kept_positions(&in_words, &out_words).ok_or(Rejection::AddedOrReordered)?;
     let charged = charged_drops(&in_words, &kept, allowance.soft_fillers);
     if charged.iter().any(|&i| is_negation(&in_words[i])) {
         return Err(Rejection::DroppedNegation);
+    }
+    if charged.iter().any(|&i| has_symbol(&in_words[i])) {
+        return Err(Rejection::DroppedSymbol);
     }
     if charged.len() > allowance.max_dropped_words {
         return Err(Rejection::DroppedWords(charged.len()));
@@ -252,33 +251,32 @@ fn is_apostrophe(c: char) -> bool {
     c == '\'' || c == '\u{2019}'
 }
 
-fn layout_marks(text: &str) -> Vec<char> {
-    let chars: Vec<char> = text.chars().collect();
-    let in_word = |i: usize| {
-        i > 0
-            && chars[i - 1].is_alphanumeric()
-            && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
-    };
-    let mut marks: Vec<char> = chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, &c)| {
-            !(c.is_alphanumeric()
-                || c == ' '
-                || (FREE_PUNCTUATION.contains(&c) && !in_word(i))
-                || (is_apostrophe(c) && in_word(i)))
+fn words(text: &str) -> Vec<String> {
+    text.split(' ')
+        .flat_map(|chunk| chunk.split_inclusive(char::is_whitespace))
+        .flat_map(|piece| {
+            let line_break = piece.char_indices().next_back().filter(|(_, c)| c.is_whitespace());
+            let (word, line_break) = piece.split_at(line_break.map_or(piece.len(), |(i, _)| i));
+            [without_sentence_punctuation(word), line_break]
         })
-        .map(|(_, &c)| c)
-        .collect();
-    marks.sort_unstable();
-    marks
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !(c.is_alphanumeric() || is_apostrophe(c)))
-        .map(|w| w.trim_matches(is_apostrophe).to_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect()
+fn without_sentence_punctuation(word: &str) -> &str {
+    let core = word.trim_end_matches(SENTENCE_PUNCTUATION);
+    let ends_a_word =
+        |c: char| c.is_alphanumeric() || is_apostrophe(c) || CAN_PRECEDE_PUNCTUATION.contains(&c);
+    if core.ends_with(ends_a_word) {
+        core
+    } else {
+        word
+    }
+}
+
+fn has_symbol(word: &str) -> bool {
+    !word.chars().all(|c| c.is_alphanumeric() || is_apostrophe(c))
 }
 
 fn kept_positions(input: &[String], reply: &[String]) -> Option<Vec<bool>> {
@@ -299,8 +297,10 @@ fn charged_drops(input: &[String], kept: &[bool], soft_fillers: bool) -> Vec<usi
         }
         let word = input[i].as_str();
         let window = if is_negation(word) { NEGATION_STUTTER_WINDOW } else { STUTTER_WINDOW };
-        let restated = (i + 1..(i + 1 + window).min(input.len()))
-            .any(|j| input[j] == word && (kept[j] || free[j]));
+        let is_spoken = word.contains(char::is_alphanumeric);
+        let restated = is_spoken
+            && (i + 1..(i + 1 + window).min(input.len()))
+                .any(|j| input[j] == word && (kept[j] || free[j]));
         free[i] = FILLERS.contains(&word)
             || restated
             || (soft_fillers && (SOFT_FILLERS.contains(&word) || in_soft_pair(input, i)));
@@ -504,22 +504,80 @@ mod tests {
         )
         .is_ok());
         assert!(ok("line one\nline two", "Line one.\nLine two.").is_ok());
-        assert_eq!(ok("line one\nline two", "Line one. Line two."), Err(Rejection::LayoutChanged));
-        assert_eq!(ok("the users' files", "The users files."), Err(Rejection::LayoutChanged));
+        assert_eq!(ok("line one\nline two", "Line one. Line two."), Err(Rejection::DroppedSymbol));
+        assert_eq!(ok("a\nb\nc", "A b\nc"), Err(Rejection::DroppedSymbol));
+        assert_eq!(ok("the users' files", "The users files."), Err(Rejection::AddedOrReordered));
     }
 
     #[test]
-    fn punctuation_inside_a_number_or_name_is_kept() {
-        let ok = |i: &str, r: &str| accept_format(i, r, &[], allowance(1));
+    fn numbers_names_paths_and_symbols_are_kept_whole() {
         for (input, reply) in [
             ("version 1.5 is out", "Version 1, 5 is out."),
             ("open example.com now", "Open example. Com now."),
             ("meet at 10:30 today", "Meet at 10.30 today."),
             ("yes we can", "Yes,we can."),
+            ("set it to -5 not 3", "Set it to 5, not -3."),
+            ("pay $5 not 50", "Pay 5, not $50."),
+            ("a 50% chance and 5 left", "A 50 chance and 5% left."),
+            ("version 1.5 is out at 10:30", "Version 1:5 is out at 10.30."),
+            ("it is 1,000 or 2.5", "It is 1.000 or 2,5."),
+            ("1.5 or 2 5", "1 5 or 2.5"),
+            ("example.com and test org", "example com and test.org"),
+            ("see main.rs and lib rs", "See main rs and lib.rs."),
+            ("see a/b or c d", "See a b or c/d."),
+            ("a well known cloud-build", "A well-known cloud build."),
+            ("the cloud-build repo", "The cloud - build repo."),
+            ("set it to -5 now", "Set it to - 5 now."),
+            ("mail a@b.com today", "Mail a @b.com today."),
+            ("open https://example.com/a now", "Open https://example.com /a now."),
+            ("line one\nline two three", "Line one line two\nthree."),
+            ("open https://example.com/a now", "Open https //example.com/a now."),
+            ("run ./run.sh now", "Run /run.sh now."),
+            ("open ~/.config now", "Open ~/config now."),
+            ("use std::env here", "Use std env here."),
+            ("open .env now", "Open env now."),
+            ("go to ../.. now", "Go to ../ now."),
+            ("list ~/. now", "List ~/ now."),
+            ("git add . now", "Git add now."),
+            ("yes - no", "Yes no."),
+            ("set it to -5 now", "Set it to now."),
         ] {
-            assert_eq!(ok(input, reply), Err(Rejection::LayoutChanged), "{reply}");
+            for max_dropped_words in [0, 1] {
+                let got = accept_format(input, reply, &[], allowance(max_dropped_words));
+                assert!(
+                    matches!(got, Err(Rejection::AddedOrReordered | Rejection::DroppedSymbol)),
+                    "{input:?} -> {reply:?}: {got:?}"
+                );
+            }
         }
-        assert!(ok("um version 1.5 is out at 10:30", "Version 1.5 is out at 10:30.").is_ok());
+    }
+
+    #[test]
+    fn light_edits_around_numbers_names_and_symbols_are_accepted() {
+        for (input, reply) in [
+            ("um version 1.5 is out at 10:30", "Version 1.5 is out at 10:30."),
+            ("uh set it to -5 not $3", "Set it to -5, not $3."),
+            ("um run ./run.sh in ~/.config", "Run ./run.sh in ~/.config."),
+            ("um open https://example.com/a", "Open https://example.com/a."),
+            ("it is um 50% done", "It is 50% done."),
+            ("um i like C++ and C#", "I like C++ and C#."),
+            ("so,, um the the plan (draft) is fine", "So, the plan (draft) is fine."),
+        ] {
+            let got = accept_format(input, reply, &[], allowance(0));
+            assert_eq!(got.as_deref(), Ok(reply), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_moved_sign_or_mark_falls_back() {
+        for (input, reply) in [
+            ("set it to -5 not 3", "Set it to 5, not -3."),
+            ("version 1.5 is out at 10:30", "Version 1:5 is out at 10.30."),
+        ] {
+            let server = serve_reply(reply);
+            let p = processor(&server.url, AppCategory::General, &[]);
+            assert_eq!(p.process(input).unwrap(), input);
+        }
     }
 
     #[test]
