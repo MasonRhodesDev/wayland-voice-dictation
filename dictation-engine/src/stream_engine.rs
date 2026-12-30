@@ -738,13 +738,17 @@ pub(crate) mod tests {
     }
 
     async fn final_text(rx: &mut EventStream) -> String {
-        loop {
-            match timeout(RECV_TIMEOUT, rx.recv()).await.expect("final timed out") {
-                Some(TranscriptEvent::Final(text)) => return text,
-                Some(_) => continue,
-                None => panic!("event stream closed before the final"),
+        timeout(RECV_TIMEOUT, async {
+            loop {
+                match rx.recv().await {
+                    Some(TranscriptEvent::Final(text)) => return text,
+                    Some(_) => continue,
+                    None => panic!("event stream closed before the final"),
+                }
             }
-        }
+        })
+        .await
+        .expect("final timed out")
     }
 
     async fn partial_text(rx: &mut EventStream) -> String {
