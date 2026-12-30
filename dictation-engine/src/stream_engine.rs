@@ -130,16 +130,11 @@ impl Segmenter {
     fn observe(&mut self, len: usize, is_speech: Option<bool>) {
         self.observed += len;
         let end = self.observed;
-        let Some(speech_end) = self.last_speech_end else {
-            if is_speech == Some(true) {
-                self.last_speech_end = Some(end);
-            }
-            return;
-        };
         if is_speech != Some(false) {
             self.last_speech_end = Some(end);
             return;
         }
+        let Some(speech_end) = self.last_speech_end else { return };
         let pause = if speech_end - self.open_start >= self.samples(LONG_SEGMENT_MS) {
             self.samples(LONG_SEGMENT_PAUSE_MS)
         } else {
@@ -445,6 +440,7 @@ fn run_worker(model: &dyn LocalModel, session: &Mutex<Session>, ctrl_rx: Receive
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engine::lock_model;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::{timeout, Duration as TDuration};
 
@@ -751,6 +747,13 @@ pub(crate) mod tests {
         }
     }
 
+    async fn partial_text(rx: &mut EventStream) -> String {
+        match timeout(RECV_TIMEOUT, rx.recv()).await.expect("partial timed out") {
+            Some(TranscriptEvent::Partial(text)) => text,
+            other => panic!("expected a partial, got {other:?}"),
+        }
+    }
+
     async fn dictate(
         model: Arc<TokenModel>,
         script: &[(i16, usize)],
@@ -887,19 +890,154 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn silent_tail_after_a_pause_is_not_transcribed() {
+    async fn a_quiet_last_word_the_vad_missed_is_in_the_final() {
+        let driver = LocalEngineDriver::new(Arc::new(TokenModel::default()), RATE);
+        let mut rx = driver.subscribe();
+
+        driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        driver.process_audio_with_vad(&[7i16; SEC / 5], Some(false)).unwrap();
+        driver.finish();
+
+        assert_eq!(final_text(&mut rx).await, "w1 w7");
+    }
+
+    #[tokio::test]
+    async fn previews_do_not_transcribe_the_silence_after_a_pause() {
         let model = Arc::new(TokenModel::default());
         let driver = LocalEngineDriver::new(model.clone(), RATE);
         let mut rx = driver.subscribe();
 
         driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
         driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        while !model.lens.lock().unwrap().contains(&37_600) {
+            assert_eq!(partial_text(&mut rx).await, "w1");
+        }
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        assert_eq!(partial_text(&mut rx).await, "w1");
+        tokio::time::sleep(PARTIAL_TICK * 2).await;
+
+        let lens = model.lens.lock().unwrap();
+        assert!(lens.iter().all(|len| [32_000, 37_600].contains(len)), "calls: {lens:?}");
+    }
+
+    #[tokio::test]
+    async fn speech_after_a_cut_is_previewed_when_verdicts_stop() {
+        let driver = LocalEngineDriver::new(Arc::new(TokenModel::default()), RATE);
+        let mut rx = driver.subscribe();
+
+        driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        driver.process_audio_with_vad(&[2i16; SEC], None).unwrap();
+
+        while partial_text(&mut rx).await != "w1 w2" {}
+    }
+
+    #[tokio::test]
+    async fn a_failing_tail_falls_back_to_the_whole_buffer() {
+        let model = Arc::new(TokenModel { fail_below: 30_000, ..TokenModel::default() });
+        let driver = LocalEngineDriver::new(model.clone(), RATE);
+        let mut rx = driver.subscribe();
+
+        driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        driver.process_audio_with_vad(&[2i16; SEC / 2], Some(true)).unwrap();
         driver.finish();
 
-        assert_eq!(final_text(&mut rx).await, "w1");
-        let lens = model.lens.lock().unwrap();
-        assert_eq!(lens.iter().filter(|&&n| n == 37_600).count(), 1, "calls: {lens:?}");
-        assert!(!lens.contains(&13_600), "silent tail skipped: {lens:?}");
+        assert_eq!(final_text(&mut rx).await, "w1 w2");
+        assert_eq!(model.lens.lock().unwrap().last(), Some(&56_000));
+    }
+
+    struct PanicOnShortAudio {
+        weights: Mutex<TokenModel>,
+    }
+
+    impl LocalModel for PanicOnShortAudio {
+        fn transcribe(&self, samples: &[i16]) -> Result<String> {
+            let weights = lock_model(&self.weights);
+            assert!(samples.len() >= 30_000, "scripted panic");
+            weights.transcribe(samples)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_panics_while_locked_still_transcribes_the_whole_buffer() {
+        let model = PanicOnShortAudio { weights: Mutex::new(TokenModel::default()) };
+        let driver = LocalEngineDriver::new(Arc::new(model), RATE);
+        let mut rx = driver.subscribe();
+
+        driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        driver.process_audio_with_vad(&[2i16; SEC / 2], Some(true)).unwrap();
+        driver.finish();
+
+        assert_eq!(final_text(&mut rx).await, "w1 w2");
+    }
+
+    struct GatedTokenModel {
+        started: Sender<()>,
+        release: Receiver<()>,
+        tokens: TokenModel,
+    }
+
+    impl GatedTokenModel {
+        fn driver() -> (LocalEngineDriver, Receiver<()>, Sender<()>) {
+            let (started, has_started) = unbounded();
+            let (release, released) = unbounded();
+            let model =
+                GatedTokenModel { started, release: released, tokens: TokenModel::default() };
+            (LocalEngineDriver::new(Arc::new(model), RATE), has_started, release)
+        }
+    }
+
+    impl LocalModel for GatedTokenModel {
+        fn transcribe(&self, samples: &[i16]) -> Result<String> {
+            self.started.send(())?;
+            self.release.recv()?;
+            self.tokens.transcribe(samples)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_closes_during_a_slow_freeze_is_never_missing_from_a_preview() {
+        let (driver, has_started, release) = GatedTokenModel::driver();
+        let mut rx = driver.subscribe();
+
+        driver.process_audio_with_vad(&[1i16; 2 * SEC], Some(true)).unwrap();
+        has_started.recv_timeout(RECV_TIMEOUT).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(partial_text(&mut rx).await, "w1");
+
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        has_started.recv_timeout(RECV_TIMEOUT).unwrap();
+        driver.process_audio_with_vad(&[2i16; 2 * SEC], Some(true)).unwrap();
+        driver.process_audio_with_vad(&[0i16; SEC], Some(false)).unwrap();
+        driver.process_audio_with_vad(&[3i16; SEC], Some(true)).unwrap();
+        for _ in 0..10 {
+            release.send(()).unwrap();
+        }
+
+        assert_eq!(partial_text(&mut rx).await, "w1");
+        assert_eq!(partial_text(&mut rx).await, "w1 w2 w3");
+    }
+
+    #[tokio::test]
+    async fn a_preview_from_before_a_reset_does_not_reach_the_next_session() {
+        let (driver, has_started, release) = GatedTokenModel::driver();
+        let _abandoned = driver.subscribe();
+        driver.process_audio(&[1i16; SEC]).unwrap();
+        has_started.recv_timeout(RECV_TIMEOUT).unwrap();
+
+        driver.reset();
+        let mut rx = driver.subscribe();
+        driver.process_audio(&[2i16; 100]).unwrap();
+        driver.finish();
+        for _ in 0..10 {
+            release.send(()).unwrap();
+        }
+
+        let event = timeout(RECV_TIMEOUT, rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, TranscriptEvent::Final(ref t) if t == "w2"), "got {event:?}");
     }
 
     #[tokio::test]

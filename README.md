@@ -327,6 +327,7 @@ enable_grammar = true
 
 vad_enabled = true                      # detect speech with the Silero model; false uses the silence threshold
 vad_threshold = 0.5                     # speech probability above which Silero counts audio as speech
+incremental_finalize = false            # transcribe each part at a pause while you talk, so confirming waits only for the last part; needs Silero and a local model
 silence_threshold_db = -60.0            # a recording that never gets louder than this types nothing
 trailing_buffer_ms = 750                # keep recording this long after you confirm
 min_hold_ms = 250                       # a push to talk release sooner than this cancels; 0 turns it off

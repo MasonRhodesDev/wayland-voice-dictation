@@ -109,7 +109,7 @@
           "label": "Incremental Finalization",
           "description": "With a local model and the Silero VAD, transcribe each part of the recording once you pause for half a second, while you keep talking. Confirming then only has the words since your last pause left to transcribe. Off transcribes the whole recording after you confirm.",
           "type": "boolean",
-          "default": true,
+          "default": false,
           "ui_widget": "toggle"
         },
         {

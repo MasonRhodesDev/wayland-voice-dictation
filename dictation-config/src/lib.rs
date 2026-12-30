@@ -59,7 +59,7 @@ impl Default for DaemonConfig {
             silence_threshold_db: -60.0,
             vad_enabled: true,
             vad_threshold: 0.5,
-            incremental_finalize: true,
+            incremental_finalize: false,
             trailing_buffer_ms: 750,
             min_hold_ms: 250,
             audio_backend: "auto".to_string(),
