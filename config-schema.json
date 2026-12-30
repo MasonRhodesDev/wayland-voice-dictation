@@ -472,7 +472,7 @@
         {
           "id": "overrides",
           "label": "App Overrides",
-          "description": "Comma-separated app=category pairs that win over the built-in app list, e.g. 'obsidian=editor, com.apple.Notes=chat'. A TOML table such as { obsidian = \"editor\" } also works, and any other type is ignored with a warning. The app is a Linux window class (see 'hyprctl activewindow') or a macOS bundle id, matched case-insensitively. Categories: terminal, editor, chat, browser, email, general.",
+          "description": "Comma-separated app=category pairs that win over the built-in app list, e.g. 'obsidian=editor, com.apple.Notes=chat'. Write it as one string: this editor saves a string, so changing any setting replaces a TOML table here with an empty string. The app is a Linux window class (see 'hyprctl activewindow') or a macOS bundle id, matched case-insensitively. Categories: terminal, editor, chat, browser, email, general.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"

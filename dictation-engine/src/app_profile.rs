@@ -206,7 +206,7 @@ fn override_entries(raw: &AppOverrides) -> Vec<String> {
         }
         AppOverrides::Invalid(value) => {
             warn!(
-                "app_styles: overrides ignored, expected a string such as \"obsidian=editor\" or a table such as {{ obsidian = \"editor\" }} but found {} {}",
+                "app_styles: overrides ignored, expected a string such as \"obsidian=editor\" but found {} {}",
                 value.type_str(),
                 value
             );
