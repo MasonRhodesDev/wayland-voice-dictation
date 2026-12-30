@@ -94,11 +94,15 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 - New LLM formatting, off by default: a chat model you choose removes
   "um", false starts and repeated words, and fixes punctuation and casing.
   Set enabled = true under [llm_format], and endpoint and model under
-  [command_mode]. The daemon then sends the text of each dictation to that
-  endpoint, except in terminals and code editors by default. When the
-  model is slow, unreachable or changes more than a light edit, the text
-  is typed without that cleanup. Raise timeout_ms, for example to 5000,
-  for a model on a CPU.
+  [command_mode]. When the model is slow, unreachable or changes more than
+  a light edit, the text is typed without that cleanup. For a model on a
+  CPU, raise timeout_ms under [llm_format], for example to 5000.
+- With LLM formatting on, the daemon sends the text of each dictation to
+  that endpoint, except in terminals and code editors by default.
+  retry --retranscribe in a code editor, or editor = "formal", sends it
+  too. Set skip_categories = "terminal, editor" under [llm_format] to
+  prevent that. On Linux the daemon knows the focused app only on
+  Hyprland, so on other compositors it sends the text from every app.
 - retry --retranscribe types into the window that had focus when you ran
   it, also when you switch windows while it transcribes.
 - The daemon logs a warning with the reason when incremental_finalize is
