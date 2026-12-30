@@ -2,6 +2,7 @@ mod clipboard_owner;
 mod ime;
 mod paste;
 
+use crate::command_mode::CapturedWindow;
 use crate::platform::typing::refuse_in_unit_tests;
 use crate::platform::WriteRequest;
 use anyhow::Result;
@@ -115,9 +116,19 @@ trait Attempt {
     async fn attempt(&mut self, writer: WriterKind) -> Result<(), WriteError>;
 }
 
-async fn run_chain<A: Attempt>(chain: &[WriterKind], attempt: &mut A) -> Result<WriteReport> {
+async fn run_chain<A: Attempt>(
+    chain: &[WriterKind],
+    window: Option<&impl CapturedWindow>,
+    attempt: &mut A,
+) -> Result<WriteReport> {
     let mut fell_through = Vec::new();
     for &writer in chain {
+        if let (false, Some(window)) = (fell_through.is_empty(), window) {
+            anyhow::ensure!(
+                window.bring_back().await,
+                "another window became active before the text writer '{writer}' could run"
+            );
+        }
         match attempt.attempt(writer).await {
             Ok(()) => return Ok(WriteReport { writer, fell_through }),
             Err(WriteError::Unavailable(reason)) => {
@@ -207,6 +218,9 @@ pub(crate) async fn write_text(
     }
     refuse_in_unit_tests()?;
     finish_clipboard_restore().await;
+    if let Some(target) = req.target {
+        target.refocus().await.ok();
+    }
     let total_words = req.text.split_whitespace().count();
     on_progress(0, total_words);
 
@@ -217,7 +231,7 @@ pub(crate) async fn write_text(
         req.ime_in_terminals,
     );
     let mut live = LiveWriters { req, on_progress, total_words };
-    let report = run_chain(&chain, &mut live).await?;
+    let report = run_chain(&chain, req.target, &mut live).await?;
     if let Err(e) = save_last_write(&LastWrite::new(&report, window_class, req.text)) {
         warn!("Failed to record the last text writer: {:#}", e);
     }
@@ -246,7 +260,7 @@ impl LastWrite {
 
     fn describe(&self) -> Vec<String> {
         let mut lines = vec![format!(
-            "Last dictation: {} ({} chars into {}, {})",
+            "Last text: {} ({} chars into {}, {})",
             self.writer,
             self.chars,
             self.window_class.as_deref().unwrap_or("an unknown window"),
@@ -317,8 +331,8 @@ pub fn text_writer_report() -> Vec<String> {
     }
     match last_write_path().and_then(|p| read_last_write_from(&p)) {
         Ok(Some(last)) => lines.extend(last.describe()),
-        Ok(None) => lines.push("Last dictation: none recorded since login".into()),
-        Err(e) => lines.push(format!("Last dictation: unreadable ({e:#})")),
+        Ok(None) => lines.push("Last text: none recorded since login".into()),
+        Err(e) => lines.push(format!("Last text: unreadable ({e:#})")),
     }
     lines
 }
@@ -350,6 +364,7 @@ pub(super) mod nested {
 
 #[cfg(test)]
 mod tests {
+    use super::paste::fake_window::Window;
     use super::*;
     use std::collections::HashMap;
 
@@ -390,7 +405,7 @@ mod tests {
             (WriterKind::Paste, ok),
             (WriterKind::Wtype, ok),
         ]);
-        let r = run_chain(&FULL_CHAIN, &mut s).await.unwrap();
+        let r = run_chain(&FULL_CHAIN, Some(&Window::Active), &mut s).await.unwrap();
         assert_eq!(r.writer, WriterKind::Ime);
         assert!(r.fell_through.is_empty());
         assert_eq!(s.calls, vec![WriterKind::Ime]);
@@ -404,7 +419,7 @@ mod tests {
             (WriterKind::Paste, ok),
             (WriterKind::Wtype, ok),
         ]);
-        let r = run_chain(&FULL_CHAIN, &mut s).await.unwrap();
+        let r = run_chain(&FULL_CHAIN, Some(&Window::Active), &mut s).await.unwrap();
         assert_eq!(r.writer, WriterKind::Paste);
         assert_eq!(s.calls, vec![WriterKind::Ime, WriterKind::Paste]);
         assert_eq!(r.describe(), "paste (fell through: ime: nope)");
@@ -417,7 +432,7 @@ mod tests {
             (WriterKind::Paste, unavailable),
             (WriterKind::Wtype, ok),
         ]);
-        let r = run_chain(&FULL_CHAIN, &mut s).await.unwrap();
+        let r = run_chain(&FULL_CHAIN, Some(&Window::Active), &mut s).await.unwrap();
         assert_eq!(r.writer, WriterKind::Wtype);
         assert_eq!(r.describe(), "wtype (fell through: ime: nope; paste: nope)");
     }
@@ -429,7 +444,7 @@ mod tests {
             (WriterKind::Paste, ok),
             (WriterKind::Wtype, ok),
         ]);
-        let err = run_chain(&FULL_CHAIN, &mut s).await.unwrap_err();
+        let err = run_chain(&FULL_CHAIN, Some(&Window::Active), &mut s).await.unwrap_err();
         assert!(format!("{err:#}").contains("text writer 'ime' failed"));
         assert_eq!(s.calls, vec![WriterKind::Ime]);
     }
@@ -441,7 +456,7 @@ mod tests {
             (WriterKind::Paste, unavailable),
             (WriterKind::Wtype, unavailable),
         ]);
-        let err = run_chain(&FULL_CHAIN, &mut s).await.unwrap_err();
+        let err = run_chain(&FULL_CHAIN, Some(&Window::Active), &mut s).await.unwrap_err();
         assert!(err.to_string().contains("ime: nope; paste: nope; wtype: nope"));
         assert_eq!(s.calls.len(), 3);
     }
@@ -497,6 +512,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_lost_during_a_fall_through_stops_the_chain() {
+        let mut s = Scripted::new(&[(WriterKind::Ime, unavailable), (WriterKind::Wtype, ok)]);
+        let chain = [WriterKind::Ime, WriterKind::Wtype];
+        let error = run_chain(&chain, Some(&Window::Lost), &mut s).await.unwrap_err();
+        assert!(error.to_string().contains("another window became active"), "{error:#}");
+        assert_eq!(s.calls, vec![WriterKind::Ime]);
+    }
+
+    #[tokio::test]
     async fn an_empty_text_runs_no_writer() {
         let mut progress = Vec::new();
         let request = request("");
@@ -545,7 +569,7 @@ mod tests {
         assert_eq!(v["fell_through"][0]["writer"], "ime");
 
         let lines = record.describe();
-        assert!(lines[0].starts_with("Last dictation: paste (12 chars into firefox"));
+        assert!(lines[0].starts_with("Last text: paste (12 chars into firefox"));
         assert_eq!(lines[1], "  fell through ime: another input method owns the slot");
     }
 }

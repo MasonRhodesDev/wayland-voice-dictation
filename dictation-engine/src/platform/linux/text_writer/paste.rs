@@ -118,6 +118,12 @@ enum Selection {
     Unknown,
 }
 
+async fn put_back_unless_replaced<C: Clipboard>(c: &mut C, text: &str, snapshot: Option<Snapshot>) {
+    if snapshot.is_some() && selection(c, text).await != Selection::Replaced {
+        put_back_quietly(c, snapshot).await;
+    }
+}
+
 async fn selection<C: Clipboard>(c: &mut C, text: &str) -> Selection {
     let read_error = match c.read(TEXT_MIME).await {
         Ok(bytes) if bytes == text.as_bytes() => return Selection::Ours,
@@ -191,21 +197,21 @@ pub(super) async fn paste<C: Clipboard>(
     }
 
     if !wait_for_selection(c, text).await {
-        put_back_quietly(c, snapshot).await;
+        put_back_unless_replaced(c, text, snapshot).await;
         return Err(WriteError::Unavailable(
             "clipboard never reported the dictation text after wl-copy".into(),
         ));
     }
 
     if !window.bring_back().await {
-        put_back_quietly(c, snapshot).await;
+        put_back_unless_replaced(c, text, snapshot).await;
         return Err(WriteError::Failed(anyhow::anyhow!(
             "another window became active before the paste"
         )));
     }
 
     if let Err(e) = c.send_paste(terminal).await {
-        put_back_quietly(c, snapshot).await;
+        put_back_unless_replaced(c, text, snapshot).await;
         return Err(unavailable("paste keystroke failed", e));
     }
 
@@ -225,18 +231,17 @@ async fn wl_copy(mime: Option<&str>, data: &[u8]) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .context("cannot run wl-copy")?;
     let mut stdin = child.stdin.take().context("wl-copy stdin")?;
-    stdin.write_all(data).await?;
-    drop(stdin);
-    let status = match tokio::time::timeout(READ_TIMEOUT, child.wait()).await {
-        Ok(status) => status?,
-        Err(_) => {
-            let _ = child.kill().await;
-            anyhow::bail!("wl-copy timed out (killed)");
-        }
+    let copied = async {
+        stdin.write_all(data).await?;
+        drop(stdin);
+        child.wait().await
     };
+    let status =
+        tokio::time::timeout(READ_TIMEOUT, copied).await.context("wl-copy timed out")??;
     anyhow::ensure!(status.success(), "wl-copy exited with {status}");
     Ok(())
 }
@@ -291,13 +296,16 @@ impl Clipboard for SystemClipboard {
     }
 
     async fn clear(&mut self) -> Result<()> {
-        let status = tokio::process::Command::new("wl-copy")
+        let clear = tokio::process::Command::new("wl-copy")
             .arg("--clear")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .await?;
+            .kill_on_drop(true)
+            .status();
+        let status = tokio::time::timeout(READ_TIMEOUT, clear)
+            .await
+            .context("wl-copy --clear timed out")??;
         anyhow::ensure!(status.success(), "wl-copy --clear failed");
         Ok(())
     }
@@ -337,12 +345,11 @@ impl Clipboard for SystemClipboard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod fake_window {
     use super::*;
-    use std::cell::Cell;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Window {
+    pub(in super::super) enum Window {
         Active,
         Lost,
     }
@@ -358,6 +365,13 @@ mod tests {
             *self == Window::Active
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake_window::Window;
+    use super::*;
+    use std::cell::Cell;
 
     #[derive(Default)]
     struct FakeClipboard {
@@ -425,13 +439,13 @@ mod tests {
         }
         async fn send_paste(&mut self, terminal: bool) -> Result<()> {
             self.log.push(format!("paste terminal={terminal}"));
+            if let Some(stolen) = self.steal_after_paste.take() {
+                self.contents = stolen;
+            }
             if self.fail_paste {
                 anyhow::bail!("wtype missing");
             }
             self.pasted = true;
-            if let Some(stolen) = self.steal_after_paste.take() {
-                self.contents = stolen;
-            }
             Ok(())
         }
         async fn sleep(&mut self, _d: Duration) {}
@@ -513,6 +527,21 @@ mod tests {
             ..Default::default()
         };
         paste_then_restore(&mut c, "dictated", false, true).await.unwrap();
+        assert_eq!(c.contents, stolen);
+        assert_eq!(c.restored, None);
+    }
+
+    #[tokio::test]
+    async fn a_copy_the_user_makes_before_a_failed_keystroke_is_kept() {
+        let stolen = snap(&[(TEXT_MIME, "user copied this")]);
+        let mut c = FakeClipboard {
+            contents: snap(&[(TEXT_MIME, "old")]),
+            steal_after_paste: Some(stolen.clone()),
+            fail_paste: true,
+            ..Default::default()
+        };
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
+        assert!(matches!(err, WriteError::Unavailable(_)), "{err:?}");
         assert_eq!(c.contents, stolen);
         assert_eq!(c.restored, None);
     }

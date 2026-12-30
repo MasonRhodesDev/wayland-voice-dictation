@@ -354,8 +354,10 @@ The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[llm_forma
 On Linux the daemon has three ways to put the final text into the focused window. It tries them in this order and uses the first one that is available:
 
 1. **Input method** (`zwp_input_method_v2`): commits the whole text in one step and does not use the clipboard. It needs a window that supports Wayland text input, such as a GTK app, or Chromium or Electron started with `--enable-wayland-ime`. It is skipped when another input method (fcitx5, ibus) is active, when the compositor lacks the protocol, when the text is longer than 3500 bytes, or when the window accepts no input-method text within 300 ms.
-2. **Clipboard paste**: copies the text and presses Ctrl+V, or Ctrl+Shift+V in terminals. It needs `wl-clipboard`. Just before the key press it checks that the window you dictated into is still active and tries to refocus it if not. If that fails, nothing is pasted, a notification tells you so, and [`retry`](#retry) types the text later.
+2. **Clipboard paste**: copies the text and presses Ctrl+V, or Ctrl+Shift+V in terminals. It needs `wl-clipboard`. The daemon cannot tell whether the window accepted the paste. If no text appears, press your [`retry`](#retry) key.
 3. **`wtype`**: types the text.
+
+Trying a writer takes time, so the daemon checks again that the window you dictated into is active before it moves on to the next writer and before it presses the paste shortcut. If another window is active and it cannot refocus yours, it writes nothing, logs an error and shows a notification, and `retry` types the text later.
 
 These keys go in the `[daemon]` section:
 
@@ -366,11 +368,11 @@ ime_in_terminals = false                # let terminals use the first two writer
 paste_restore_delay_ms = 500            # wait before the old clipboard is put back, 50 to 5000
 ```
 
-**Clipboard.** With `keep_result_in_clipboard = true` every result replaces what was on the clipboard, so you can paste it by hand. Set it to `false` to keep your own clipboard: the input method and `wtype` do not use it, and the paste writer puts back everything that was on it after `paste_restore_delay_ms`. Something you copy during that delay is kept. If the clipboard cannot be read completely within 1.5 seconds, or holds more than 64 MiB, the paste writer is skipped. Without the `wlr-data-control` protocol only one type, preferably plain text, is put back. The daemon itself serves the clipboard it put back, so that clipboard is lost if the daemon stops before you copy something else.
+**Clipboard.** With `keep_result_in_clipboard = true` every result replaces what was on the clipboard, so you can paste it by hand. Set it to `false` to keep your own clipboard: the input method and `wtype` do not use it, and the paste writer puts back everything that was on it after `paste_restore_delay_ms`. Something you copy during that delay is kept, as long as the daemon can read the clipboard. If the clipboard cannot be read completely within 1.5 seconds, or holds more than 64 MiB, the paste writer is skipped. Without the `wlr-data-control` protocol only one type, preferably plain text, is put back. The daemon itself serves the clipboard it put back, so your old clipboard is lost if the daemon stops before you copy something else, or during the delay.
 
-**Terminals.** Terminals get `wtype` only, unless `ime_in_terminals = true`. The window class comes from `hyprctl`, so on other compositors every window is unknown. Unknown windows also get `wtype` only, or the input method and then `wtype` with `ime_in_terminals = true`. They never get the paste writer, because the right paste shortcut is not known.
+**Terminals.** Terminals get `wtype` only, unless `ime_in_terminals = true`. The daemon knows the terminals listed under [Per-app behaviour](#per-app-behaviour). If yours is missing, add it to `overrides` there as a `terminal`, because Ctrl+V does not paste in most terminals. The window class comes from `hyprctl`, so on other compositors every window is unknown. Unknown windows also get `wtype` only, or the input method and then `wtype` with `ime_in_terminals = true`. They never get the paste writer, because the right paste shortcut is not known.
 
-`voice-dictation diagnose` shows which writers are available and which one the last dictation used. [Command mode](#command-mode) always uses `wtype`, because it checks the window before each piece of text. macOS always uses keyboard events.
+`voice-dictation diagnose` shows which writers are available and which one wrote the last text that was written. [Command mode](#command-mode) always uses `wtype`, because it checks the window before each piece of text. macOS always uses keyboard events.
 
 ### Models
 
@@ -554,7 +556,7 @@ When recording starts, the daemon notes the focused app. On Linux that is the wi
 
 The categories are terminal, editor, chat, browser, email and general. Terminals match these names exactly, and every other built-in app matches case-insensitively:
 
-- Terminal, Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`
+- Terminal, Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`, `XTerm`, `URxvt`, `org.kde.konsole`, `konsole`, `org.gnome.Terminal`, `gnome-terminal-server`, `org.gnome.Console`, `org.gnome.Ptyxis`, `xfce4-terminal`, `com.gexperts.Tilix`, `terminator`
 - Terminal, macOS bundle ids: `com.apple.Terminal`, `com.googlecode.iterm2`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.mitchellh.ghostty`
 - Editor: VS Code, VSCodium, Cursor, Zed, Neovide, Sublime Text and Xcode
 - Chat: Discord, Slack, Signal, Telegram, Element and Messages
@@ -588,7 +590,7 @@ When you confirm, the daemon:
 
 1. Runs the stages the style allows on the final text, then the style's final step. The live preview uses the same stage list.
 2. Sanitises the text. Every category strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them, whatever their style.
-3. On Linux, copies the text with `wl-copy` as a backup.
+3. On Linux, copies the text with `wl-copy` as a backup, unless `keep_result_in_clipboard = false`.
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux uses the first [text writer](#text-writers) that works. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 

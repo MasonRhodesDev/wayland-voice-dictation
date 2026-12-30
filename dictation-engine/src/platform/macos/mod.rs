@@ -54,6 +54,9 @@ pub(crate) async fn write_text(
     req: &WriteRequest<'_>,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<String> {
+    if let Some(target) = req.target {
+        target.refocus().await.ok();
+    }
     type_text_with_progress(req.text, req.word_delay_ms, on_progress).await?;
     Ok("keyboard events".to_string())
 }

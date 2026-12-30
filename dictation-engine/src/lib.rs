@@ -1664,7 +1664,7 @@ async fn daemon() -> Result<()> {
                     .await
                     {
                         error!(
-                            "Could not type the dictation, so focus the right window and run `voice-dictation retry`: {:#}",
+                            "The dictation may be missing. If it is, focus the right window and run `voice-dictation retry`: {:#}",
                             e
                         );
                         notify_in_background(DICTATION_NOT_WRITTEN);
@@ -1871,10 +1871,6 @@ async fn type_final_text(
         debug!("Copied to clipboard ({} chars)", typed.len());
     }
 
-    if let Some(target) = target {
-        target.refocus().await.ok();
-    }
-
     let word_count = typed.split_whitespace().count() as u64;
     let expected_typing_secs = (word_count * profile.word_delay_ms) / 1000;
     if expected_typing_secs > 15 {
@@ -1920,7 +1916,7 @@ async fn type_final_text(
     Ok(typed)
 }
 
-const DICTATION_NOT_WRITTEN: &str = "The dictation was not written. Focus the right window and press your voice-dictation retry key.";
+const DICTATION_NOT_WRITTEN: &str = "The dictation may be missing. If it is, focus the right window and press your voice-dictation retry key.";
 
 fn is_terminal(category: window_detect::AppCategory, window_class: Option<&str>) -> bool {
     let terminal = window_detect::AppCategory::Terminal;
