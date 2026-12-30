@@ -8,6 +8,7 @@ use tracing::{debug, error, info, warn};
 
 mod app_profile;
 pub mod audio_backend;
+pub mod chat_server;
 pub mod chunking;
 pub mod command_mode;
 pub mod control;
@@ -47,8 +48,8 @@ use idle_wait::{time_until_release, IdleEvent};
 use model_selector::{EngineOptions, ModelSpec, Provider};
 use post_processing::stages::{describe as describe_stages, resolve_stages};
 use post_processing::{
-    CredentialCache, Pipeline, PipelinePass, SanitizationProcessor, Stage, StageContext,
-    StageSwitches, TextProcessor, WordSubstitutionProcessor,
+    CredentialCache, LlmFormatContext, Pipeline, PipelinePass, SanitizationProcessor, Stage,
+    StageContext, StageSwitches, TextProcessor, WordSubstitutionProcessor,
 };
 use recent_utterances::RecentUtterances;
 use session_media::SessionMedia;
@@ -70,6 +71,13 @@ trait EngineConfig {
     fn pipeline_for(&self, provider: Provider) -> Option<&str>;
     fn stage_switches(&self) -> StageSwitches;
     fn session_stages(&self, spec: &ModelSpec, engine: &dyn StreamingEngine) -> Vec<Stage>;
+    fn final_stage_context(
+        &self,
+        user_dict: &Arc<UserDictionary>,
+        word_sub: Option<WordSubstitutionProcessor>,
+        llm_credentials: CredentialCache,
+        category: window_detect::AppCategory,
+    ) -> StageContext;
     fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions;
     fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings;
     fn begin_session_vad(&self, detector: &vad::SharedVad) -> vad::SessionVad;
@@ -97,6 +105,27 @@ impl EngineConfig for Config {
             word_substitution: self.daemon.enable_word_substitution,
             fuzzy_vocab: self.daemon.enable_fuzzy_vocab,
             grammar: self.daemon.enable_grammar,
+            llm_format: self.llm_format.enabled,
+        }
+    }
+
+    fn final_stage_context(
+        &self,
+        user_dict: &Arc<UserDictionary>,
+        word_sub: Option<WordSubstitutionProcessor>,
+        llm_credentials: CredentialCache,
+        category: window_detect::AppCategory,
+    ) -> StageContext {
+        StageContext {
+            user_dict: Some(Arc::clone(user_dict)),
+            word_sub,
+            llm: Some(self.llm_correction.clone()),
+            llm_credentials,
+            llm_format: Some(LlmFormatContext {
+                config: self.llm_format.clone(),
+                server: self.command_mode.clone(),
+                category,
+            }),
         }
     }
 
@@ -637,6 +666,34 @@ pub fn run() -> Result<()> {
     platform::run_daemon(daemon)
 }
 
+fn report_llm_format(config: &Config) {
+    match chat_server::ChatServer::resolve(&config.command_mode) {
+        Ok(server) => info!(
+            "llm_format is on (model {}, {} ms timeout, skipping '{}')",
+            server.model,
+            config.llm_format.timeout_ms(),
+            config.llm_format.skip_categories
+        ),
+        Err(missing) => warn!("llm_format is enabled but will not run, because it needs {missing}"),
+    }
+    for name in post_processing::unknown_skip_categories(&config.llm_format) {
+        warn!(
+            "[llm_format] skip_categories names '{}', which is not one of {}",
+            name,
+            window_detect::AppCategory::ALL.map(|category| category.name()).join(", ")
+        );
+    }
+}
+
+async fn run_final_pipeline(pipeline: Pipeline, transcript: &str) -> String {
+    let text = transcript.to_string();
+    let processed = tokio::task::spawn_blocking(move || pipeline.process(&text)).await;
+    processed.map_err(anyhow::Error::from).and_then(|result| result).unwrap_or_else(|e| {
+        warn!("Post-processing failed, so the raw transcript is used: {e:#}");
+        transcript.to_string()
+    })
+}
+
 async fn daemon() -> Result<()> {
     info!("Starting Parakeet dictation engine");
 
@@ -655,6 +712,9 @@ async fn daemon() -> Result<()> {
         "Config loaded: audio_device={}, sample_rate={}",
         config.daemon.audio_device, sample_rate
     );
+    if config.llm_format.enabled {
+        report_llm_format(&config);
+    }
 
     let user_dict = Arc::new(UserDictionary::new().unwrap_or_else(|e| {
         warn!("Failed to initialize user dictionary: {}, spell checking will use defaults only", e);
@@ -1303,6 +1363,8 @@ async fn daemon() -> Result<()> {
                                 }
                             }
                             let corrections = &mut corrections;
+                            let target = platform::FocusTarget::capture().await;
+                            let profile = app_styles.profile(target.as_ref().map(|t| t.class()));
                             let result = retry_last(
                                 RetryRequest {
                                     retranscribe,
@@ -1315,21 +1377,22 @@ async fn daemon() -> Result<()> {
                                     model_spec: &model_spec,
                                     daemon_engine: &mut preview_engine,
                                     unavailable: ModelSpec::unavailable_reason,
-                                    stage_ctx: StageContext {
-                                        user_dict: Some(Arc::clone(&user_dict)),
-                                        word_sub: word_sub.clone(),
-                                        llm: Some(config.llm_correction.clone()),
-                                        llm_credentials: aws_credentials.clone(),
-                                    },
+                                    stage_ctx: config.final_stage_context(
+                                        &user_dict,
+                                        word_sub.clone(),
+                                        aws_credentials.clone(),
+                                        profile.category,
+                                    ),
                                     gui_control_tx: &gui_control_tx,
                                 },
                                 |spec, rate| {
                                     load_engine(spec, rate, config.engine_options(&user_dict))
                                 },
                                 |text| {
-                                    type_into_focused_window(
+                                    type_retried_text(
                                         text,
-                                        &app_styles,
+                                        target.as_ref(),
+                                        &profile,
                                         &gui_control_tx,
                                         corrections,
                                     )
@@ -1550,23 +1613,17 @@ async fn daemon() -> Result<()> {
                     let final_stages = session_profile
                         .style
                         .restrict(&config.session_stages(&model_spec, session_engine.as_ref()));
-                    let final_ctx = StageContext {
-                        user_dict: Some(Arc::clone(&user_dict)),
-                        word_sub: word_sub.clone(),
-                        llm: Some(config.llm_correction.clone()),
-                        llm_credentials: aws_credentials.clone(),
-                    };
+                    let final_ctx = config.final_stage_context(
+                        &user_dict,
+                        word_sub.clone(),
+                        aws_credentials.clone(),
+                        session_profile.category,
+                    );
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
-                    let processed_result = session_profile.style.finish(
-                        &pipeline.process(&preview_text).unwrap_or_else(|e| {
-                            warn!(
-                                "Post-processing failed, so the raw transcript is typed: {:#}",
-                                e
-                            );
-                            preview_text.clone()
-                        }),
-                    );
+                    let processed_result = session_profile
+                        .style
+                        .finish(&run_final_pipeline(pipeline, &preview_text).await);
 
                     if preview_text != processed_result {
                         info!("[Final] Processed: '{}'", processed_result);
@@ -1752,12 +1809,8 @@ where
 
     let raw = stream_engine::transcribe_samples(engine.as_ref(), audio).await?;
     let stages = ctx.config.session_stages(&spec, engine.as_ref());
-    let processed = Pipeline::from_stages(&stages, &ctx.stage_ctx, PipelinePass::Final)
-        .process(&raw)
-        .unwrap_or_else(|e| {
-            warn!("Retry: post-processing failed, so the raw transcript is used: {:#}", e);
-            raw.clone()
-        });
+    let pipeline = Pipeline::from_stages(&stages, &ctx.stage_ctx, PipelinePass::Final);
+    let processed = run_final_pipeline(pipeline, &raw).await;
     info!("Retry: re-transcribed with {}: '{}'", spec, processed);
     if !processed.trim().is_empty() {
         ctx.recent.replace_text(req.back, processed.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1776,16 +1829,14 @@ async fn load_engine(
         .map_err(|e| anyhow::anyhow!("engine load task failed: {e}"))?
 }
 
-async fn type_into_focused_window(
+async fn type_retried_text(
     text: String,
-    app_styles: &app_profile::AppStyles,
+    target: Option<&platform::FocusTarget>,
+    profile: &app_profile::AppProfile,
     gui_control_tx: &broadcast::Sender<GuiControl>,
     corrections: &mut platform::CorrectionLearning,
 ) -> Result<String> {
-    let target = platform::FocusTarget::capture().await;
-    let profile = app_styles.profile(target.as_ref().map(|t| t.class()));
-    let typed =
-        type_final_text(&text, target.as_ref(), &profile, gui_control_tx, corrections).await?;
+    let typed = type_final_text(&text, target, profile, gui_control_tx, corrections).await?;
     let _ = gui_control_tx.send(GuiControl::SetClosing);
     tokio::time::sleep(Duration::from_millis(350)).await;
     let _ = gui_control_tx.send(GuiControl::SetHidden);
@@ -2021,12 +2072,12 @@ pub async fn transcribe_file(
         (raw, started.elapsed().as_millis())
     };
 
-    let ctx = StageContext {
-        user_dict: Some(Arc::clone(&user_dict)),
+    let ctx = config.final_stage_context(
+        &user_dict,
         word_sub,
-        llm: Some(config.llm_correction.clone()),
-        llm_credentials: CredentialCache::default(),
-    };
+        CredentialCache::default(),
+        window_detect::AppCategory::General,
+    );
     let processed = Pipeline::from_stages(&stages, &ctx, PipelinePass::Final).process(&raw)?;
 
     Ok(FileTranscription {
@@ -2045,6 +2096,33 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_stage_leaves_the_raw_transcript() {
+        struct Failing;
+        impl TextProcessor for Failing {
+            fn process(&self, _text: &str) -> Result<String> {
+                anyhow::bail!("stage failed")
+            }
+        }
+        let mut pipeline = Pipeline::new();
+        pipeline.add_processor(Box::new(Failing));
+        assert_eq!(run_final_pipeline(pipeline, "keep me").await, "keep me");
+    }
+
+    #[test]
+    fn enabling_llm_format_adds_it_to_every_engine_not_set_to_none() {
+        let stages_for = |text: &str, provider| {
+            let cfg = Config::parse(text).unwrap();
+            resolve_stages(&[], cfg.pipeline_for(provider), cfg.stage_switches())
+        };
+        let on = "[llm_format]\nenabled = true\n";
+        let none = format!("{on}[pipeline]\nparakeet = \"none\"\n");
+        assert_eq!(stages_for(on, Provider::OpenAi), vec![Stage::LlmFormat]);
+        assert_eq!(stages_for(&none, Provider::OpenAi), vec![Stage::LlmFormat]);
+        assert!(stages_for(&none, Provider::Parakeet).is_empty());
+        assert!(stages_for("", Provider::OpenAi).is_empty());
+    }
 
     const RATE: u32 = 16_000;
 

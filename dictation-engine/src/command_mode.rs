@@ -1,6 +1,5 @@
 use std::fmt;
 use std::future::Future;
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -11,6 +10,7 @@ use dictation_config::{
 use tracing::warn;
 
 use crate::app_profile::AppStyles;
+use crate::chat_server::{check_finished, transport_reason, without_reasoning, ChatServer};
 use crate::control::StopSignal;
 use crate::platform::{self, FocusTarget};
 use crate::post_processing::{
@@ -38,23 +38,8 @@ const MULTI_LINE_SAFE_CLASSES: [&str; 4] =
     ["libreoffice-writer", "mousepad", "org.gnome.TextEditor", "org.xfce.mousepad"];
 
 #[derive(Clone, PartialEq)]
-pub struct ApiKey(String);
-
-impl From<String> for ApiKey {
-    fn from(key: String) -> Self {
-        Self(key)
-    }
-}
-
-impl fmt::Debug for ApiKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-#[derive(Clone, PartialEq)]
 pub enum Backend {
-    OpenAiCompatible { endpoint: String, model: String, api_key: Option<ApiKey> },
+    OpenAiCompatible(ChatServer),
     Bedrock(LlmCorrectionConfig),
 }
 
@@ -79,37 +64,9 @@ impl Backend {
                 "command mode is off. Set [command_mode] backend to \
                  {COMMAND_BACKEND_OPENAI_COMPATIBLE} or {COMMAND_BACKEND_BEDROCK} in config.toml"
             )),
-            COMMAND_BACKEND_OPENAI_COMPATIBLE => {
-                let endpoint = command.endpoint.trim();
-                let model = command.model.trim();
-                if endpoint.is_empty() {
-                    return Err("command mode needs [command_mode] endpoint, the chat \
-                                completions URL of the LLM server"
-                        .into());
-                }
-                if model.is_empty() {
-                    return Err("command mode needs [command_mode] model".into());
-                }
-                let key_var = command.api_key_env.trim();
-                let api_key = if key_var.is_empty() {
-                    None
-                } else {
-                    match env(key_var).filter(|key| !key.is_empty()) {
-                        Some(key) => Some(ApiKey(key)),
-                        None => {
-                            return Err(format!(
-                                "command mode reads its API key from {key_var}, which is not set \
-                                 for the daemon"
-                            ))
-                        }
-                    }
-                };
-                Ok(Backend::OpenAiCompatible {
-                    endpoint: endpoint.to_string(),
-                    model: model.to_string(),
-                    api_key,
-                })
-            }
+            COMMAND_BACKEND_OPENAI_COMPATIBLE => ChatServer::resolve_with(command, env)
+                .map(Backend::OpenAiCompatible)
+                .map_err(|missing| format!("command mode needs {missing}")),
             COMMAND_BACKEND_BEDROCK => {
                 if !config.llm_correction.is_configured() {
                     return Err("command mode backend bedrock uses [llm_correction] model, \
@@ -127,8 +84,8 @@ impl Backend {
 
     pub fn describe(&self) -> String {
         match self {
-            Backend::OpenAiCompatible { model, .. } => {
-                format!("{COMMAND_BACKEND_OPENAI_COMPATIBLE} (model {model})")
+            Backend::OpenAiCompatible(server) => {
+                format!("{COMMAND_BACKEND_OPENAI_COMPATIBLE} (model {})", server.model)
             }
             Backend::Bedrock(config) => {
                 format!("{COMMAND_BACKEND_BEDROCK} {} (model {})", config.region, config.model)
@@ -228,9 +185,7 @@ fn rewrite(
 ) -> Result<String> {
     let user = user_message(selection, instruction);
     let reply = match backend {
-        Backend::OpenAiCompatible { endpoint, model, api_key } => {
-            chat_completion(endpoint, model, api_key.as_ref(), &user, timeout)?
-        }
+        Backend::OpenAiCompatible(server) => server.complete(SYSTEM_PROMPT, &user, timeout)?,
         Backend::Bedrock(config) => {
             let started = Instant::now();
             let reply = send_with_cap(bedrock_token_cap(selection), is_abandoned, |cap| {
@@ -253,18 +208,6 @@ fn rewrite(
     accept_rewrite(&reply)
 }
 
-fn transport_reason(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        "the LLM request timed out"
-    } else if error.is_builder() {
-        "the LLM request could not be built. Check the endpoint URL and the API key"
-    } else if error.is_connect() {
-        "the LLM endpoint could not be reached"
-    } else {
-        "the LLM request failed"
-    }
-}
-
 fn converse_reason(error: &ConverseError) -> String {
     match error {
         ConverseError::Credentials(_) => {
@@ -277,77 +220,8 @@ fn converse_reason(error: &ConverseError) -> String {
     }
 }
 
-fn check_finished(reason: Option<&str>) -> Result<()> {
-    match reason {
-        Some("length" | "max_tokens" | "model_context_window_exceeded") => {
-            bail!("the LLM reply was cut off at the token limit")
-        }
-        Some("content_filter" | "content_filtered" | "guardrail_intervened") => {
-            bail!("the LLM reply was cut off by a content filter")
-        }
-        _ => Ok(()),
-    }
-}
-
-fn is_loopback(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
-    let Some(host) = url.host_str() else { return false };
-    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
-}
-
-fn chat_completion(
-    endpoint: &str,
-    model: &str,
-    api_key: Option<&ApiKey>,
-    user: &str,
-    timeout: Duration,
-) -> Result<String> {
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
-            { "role": "user", "content": user },
-        ],
-        "temperature": 0,
-        "stream": false,
-    });
-    let transport = |error: reqwest::Error| anyhow!(transport_reason(&error));
-    let mut client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    if is_loopback(endpoint) {
-        client = client.no_proxy();
-    }
-    let client = client.build().map_err(transport)?;
-    let mut request =
-        client.post(endpoint).header("content-type", "application/json").body(body.to_string());
-    if let Some(ApiKey(key)) = api_key {
-        request = request.bearer_auth(key);
-    }
-    let response = request.send().map_err(transport)?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("the LLM answered HTTP {}", status.as_u16());
-    }
-    let text = response.text().map_err(transport)?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| anyhow!("the LLM reply is not JSON"))?;
-    let choice = &parsed["choices"][0];
-    check_finished(choice["finish_reason"].as_str())?;
-    choice["message"]["content"]
-        .as_str()
-        .map(str::to_string)
-        .context("the chat completions reply has no choices[0].message.content")
-}
-
 fn accept_rewrite(reply: &str) -> Result<String> {
-    let mut text = reply.trim();
-    if let Some(rest) = text.strip_prefix("<think>") {
-        text = rest.split_once("</think>").map(|(_, after)| after.trim()).unwrap_or("");
-    }
+    let text = without_reasoning(reply);
     if text.is_empty() {
         bail!("the LLM returned no text");
     }
@@ -562,11 +436,11 @@ mod tests {
     }
 
     fn local(endpoint: &str, api_key: Option<&str>) -> Backend {
-        Backend::OpenAiCompatible {
+        Backend::OpenAiCompatible(ChatServer {
             endpoint: endpoint.to_string(),
             model: "local-model".to_string(),
-            api_key: api_key.map(|key| ApiKey(key.to_string())),
-        }
+            api_key: api_key.map(|key| key.to_string().into()),
+        })
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -593,32 +467,6 @@ mod tests {
         let debug = format!("{backend:?}");
         assert!(!debug.contains("private-key") && !debug.contains("private-host"), "{debug}");
         assert_eq!(backend.describe(), "openai_compatible (model local-model)");
-    }
-
-    #[test]
-    fn only_loopback_endpoints_count_as_loopback() {
-        for endpoint in [
-            "http://localhost:11434/v1",
-            "http://LOCALHOST./v1",
-            "http://llm.localhost/v1",
-            "http://127.0.0.1:8080/v1",
-            "http://127.8.8.8/v1",
-            "https://[::1]:8080/v1",
-            "http://[::ffff:127.0.0.1]/v1",
-        ] {
-            assert!(is_loopback(endpoint), "{endpoint}");
-        }
-        for endpoint in [
-            "http://192.0.2.1/v1",
-            "http://[2001:db8::1]/v1",
-            "https://example.com/localhost",
-            "http://localhost.example.com/v1",
-            "http://127.0.0.1.example.com/v1",
-            "http://localhost@example.com/v1",
-            "not a url",
-        ] {
-            assert!(!is_loopback(endpoint), "{endpoint}");
-        }
     }
 
     #[test]
@@ -763,11 +611,11 @@ mod tests {
         assert!(Backend::resolve_with(&keyed, |_| None).unwrap_err().contains("LLM_KEY"));
         assert_eq!(
             Backend::resolve_with(&keyed, |name| (name == "LLM_KEY").then(|| "k".to_string())),
-            Ok(Backend::OpenAiCompatible {
+            Ok(Backend::OpenAiCompatible(ChatServer {
                 endpoint: "http://localhost:1/v1".into(),
                 model: "m".into(),
-                api_key: Some(ApiKey("k".into())),
-            })
+                api_key: Some("k".to_string().into()),
+            }))
         );
     }
 

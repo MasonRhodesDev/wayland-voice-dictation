@@ -4,12 +4,12 @@ Voice dictation for Linux Wayland desktops and macOS. Press a key to start recor
 
 ## Features
 
-- **Local by default.** The default engine and every default text stage run on your machine. The OpenAI engines and the LLM correction stage are opt-in (see [Privacy](#privacy)).
+- **Local by default.** The default engine and every default text stage run on your machine. The OpenAI engines and the LLM stages are opt-in (see [Privacy](#privacy)).
 - **NVIDIA Parakeet TDT 0.6b v3** through ONNX Runtime, with a live preview while you speak. Parakeet CTC models are also supported.
 - **Opt-in OpenAI engines.** `openai:<model>` sends audio to OpenAI with your `OPENAI_API_KEY`. The realtime model streams a live preview.
-- **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and an optional LLM correction pass.
+- **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and two optional LLM passes: correction through Amazon Bedrock, and formatting through a chat server you choose, such as a model on your own machine.
 - **Command mode.** Select text, speak an instruction such as "make this more formal", and an LLM of your choice rewrites the selection. It is off by default and works only on Hyprland (see [Command mode](#command-mode)).
-- **Per-app behaviour.** The focused app picks a category and a writing style. Chat apps drop the final period of a single sentence, editors skip the `punctuation` and `grammar` stages, and terminals get their text escaped so the shell does not expand it. The original window is refocused before typing.
+- **Per-app behaviour.** The focused app picks a category and a writing style. Chat apps drop the final period of a single sentence, editors skip the `punctuation`, `grammar` and `llm_format` stages, and terminals get their text escaped so the shell does not expand it. The original window is refocused before typing.
 - **Correction learning.** After typing, the daemon watches for edits you make to the text. A fix you repeat becomes a word substitution.
 - **Overlay and tray.** A transparent overlay shows the recording state and the live text. A tray or menu bar icon offers device selection and daemon controls.
 - **Stays up.** If dictation cannot start because of a missing permission, model or API key, the daemon keeps running and tells you why when you try to record.
@@ -27,6 +27,7 @@ flowchart TD
         asr -.->|"opt-in"| openai["OpenAI engine: audio sent to OpenAI"]
         asr --> post["Stages: acronyms, punctuation, word substitution, fuzzy vocab, Harper grammar"]
         post -.->|"opt-in"| llm["LLM correction: final text sent to Amazon Bedrock"]
+        post -.->|"opt-in"| fmt["LLM formatting: final text sent to your chat server"]
         post --> san["Per-app sanitisation"]
         san --> inject["Refocus the window, type the text"]
         inject --> learn["Correction learning"]
@@ -38,7 +39,7 @@ flowchart TD
     svc["systemd user unit or LaunchAgent"] -->|"starts and restarts"| engine
 
     classDef optional stroke-dasharray: 5 5
-    class openai,llm optional
+    class openai,llm,fmt optional
 ```
 
 ## Privacy
@@ -46,7 +47,8 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
-- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, the daemon neither reads the selection nor sends anything.
+- **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
+- **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
 - **Model downloads:** `voice-dictation download-model` fetches the Parakeet model from Hugging Face. When the daemon starts and the Silero speech detection model is missing, it downloads that model from GitHub and checks its checksum. Set `vad_enabled = false` under `[daemon]` to prevent this download.
 
 ## Requirements
@@ -345,7 +347,7 @@ enable_accessibility_bridge = true
 correction_backend_wezterm = true
 ```
 
-The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[command_mode]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
+The other sections are `[pipeline]`, `[openai]`, `[llm_correction]`, `[llm_format]`, `[command_mode]` and `[appearance]`, described below. `config-schema.json` in this repository describes every key.
 
 ### Models
 
@@ -403,10 +405,11 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.voicedictation.daemo
 | `fuzzy_vocab` | Snaps near misses onto words in your user dictionary |
 | `grammar` | Applies Harper grammar fixes. It never respells a word, so real words missing from its dictionary are kept. |
 | `llm_correction` | Rewrites the final text with an LLM (opt-in, see below) |
+| `llm_format` | Removes fillers and fixes punctuation with an LLM (opt-in, see below) |
 
 Each engine declares the stages it needs. Parakeet declares the first five. The OpenAI engines declare none, because their output is already punctuated and they get your vocabulary as keyword hints.
 
-`[pipeline]` overrides the declaration for each engine family. `default` keeps the declaration, `none` runs no stages, and a comma-separated list runs those stages. The `enable_*` switches in `[daemon]` still turn a stage off for every engine.
+`[pipeline]` overrides the declaration for each engine family. `default` keeps the declaration, `none` runs no stages (not even `llm_format`), and a comma-separated list runs those stages. The `enable_*` switches in `[daemon]` still turn a stage off for every engine.
 
 ```toml
 [pipeline]
@@ -414,7 +417,7 @@ parakeet = "acronyms,punctuation,word_substitution,fuzzy_vocab"
 openai = "default"
 ```
 
-`grammar` and `llm_correction` run on the final text only, never on the live preview. After the stages, the text is sanitised for the target app (see [Per-app behaviour](#per-app-behaviour)).
+`grammar`, `llm_correction` and `llm_format` run on the final text only, never on the live preview. After the stages, the text is sanitised for the target app (see [Per-app behaviour](#per-app-behaviour)).
 
 To compare engines or stage lists on one recording, convert it to 16 kHz mono and run:
 
@@ -435,6 +438,37 @@ timeout_ms = 3000
 ```
 
 An empty `model` turns the stage off. On a timeout, an expired credential, or a reply that is not an edit of the input, the stage keeps the original text and logs a warning.
+
+### LLM formatting
+
+The `llm_format` stage runs after the other stages. It asks a chat server, such as Ollama or the llama.cpp server on your own machine, to remove hesitations ("um"), false starts and repeated words, and to fix punctuation and casing. It is off by default:
+
+```toml
+[llm_format]
+enabled = true                          # default false; true adds the stage for every engine
+timeout_ms = 1500                       # type the unformatted text after this long (200 to 10000)
+max_dropped_words = 1                   # words a reply may delete besides hesitations and repeats (0 to 10)
+soft_fillers = false                    # true also removes "like", "so", "okay", "you know" and "I mean"
+skip_categories = "terminal"            # app categories that never go through the model
+
+[command_mode]
+endpoint = "http://localhost:11434/v1/chat/completions"
+model = "my-model"
+```
+
+It shares `endpoint`, `model` and `api_key_env` with [command mode](#command-mode) and ignores `backend` there, so it works with command mode `off`. If `endpoint` or `model` is empty, or the variable named by `api_key_env` is not set, the daemon logs a warning and skips the stage.
+
+`enabled` is the only switch. While it is false, listing `llm_format` in `[pipeline]` does nothing. While it is true, the stage runs for every engine except one whose `[pipeline]` entry is `none`. It skips the categories in `skip_categories` and every category with the `literal` style, which by default is editors (see [Per-app behaviour](#per-app-behaviour)).
+
+The daemon uses the reply only if it is a light edit, and types the text of the other stages otherwise. A light edit:
+
+- keeps the words in order and adds none
+- deletes only hesitations, words repeated within the next three words, and at most `max_dropped_words` others
+- never deletes a negation such as "not" or "never", unless the next word repeats it
+- adds, moves and removes no line break, tab, quote or symbol, and keeps everything between two spaces whole except casing and the sentence punctuation after it, so `-5`, `$5`, `10:30`, `example.com` and `./run.sh` stay as they are
+- keeps each user-dictionary word as written
+
+If the server is unreachable, returns an error or takes longer than `timeout_ms`, the daemon also types the text of the other stages. Each fallback logs a warning with the reason, but not the text.
 
 ### Command mode
 
@@ -512,7 +546,7 @@ Each category has a writing style. A style only removes stages or trims the resu
 |---|---|---|
 | `formal` | Runs every configured stage | terminal, browser, email, general |
 | `casual` | Runs every configured stage, then drops the final period when the text is a single sentence | chat |
-| `literal` | Skips the `punctuation` and `grammar` stages. Every other configured stage runs | editor |
+| `literal` | Skips the `punctuation`, `grammar` and `llm_format` stages. Every other configured stage runs | editor |
 
 `literal` does not lowercase anything or remove punctuation. Text the engine already cased and punctuated passes through unchanged. The default engine, `parakeet:default`, emits capitals, the pronoun I, commas and a final period by itself, so in an editor `literal` removes only the Harper grammar pass, and "sounds good, i will be there" still arrives as `Sounds good, I will be there.` The OpenAI engines run no stages, so `literal` changes nothing for them, while `casual` still drops the final period.
 
@@ -535,7 +569,7 @@ When you confirm, the daemon:
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
-`retry` sanitises and types for the window focused when it runs. It types the stored text, which already had the original app's style applied. With `--retranscribe` it runs every configured stage and applies no style.
+`retry` sanitises and types for the window focused when it runs. It types the stored text, which already had the original app's style applied. With `--retranscribe` it runs every configured stage and applies no style, but `llm_format` still skips the categories in `skip_categories`.
 
 On Linux compositors other than Hyprland, the focused app is unknown, so every recording gets the general category and style, and step 4 is skipped. [Command mode](#command-mode) refuses to run there.
 

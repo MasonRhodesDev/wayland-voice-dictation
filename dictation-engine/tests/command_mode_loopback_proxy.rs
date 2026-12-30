@@ -2,8 +2,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
+use dictation_config::{CommandModeConfig, LlmFormatConfig};
+use dictation_engine::chat_server::ChatServer;
 use dictation_engine::command_mode::{rewrite_within, Backend};
-use dictation_engine::post_processing::CredentialCache;
+use dictation_engine::post_processing::{
+    CredentialCache, LlmFormatContext, Pipeline, PipelinePass, Stage, StageContext,
+};
 
 fn serve(content: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -54,11 +58,11 @@ async fn only_loopback_endpoints_bypass_the_proxy() {
         (format!("http://localhost:{port}/v1"), "direct"),
         ("http://llm.invalid/v1".to_string(), "through the proxy"),
     ] {
-        let backend = Backend::OpenAiCompatible {
+        let backend = Backend::OpenAiCompatible(ChatServer {
             endpoint: url.clone(),
             model: "m".into(),
             api_key: Some("test-key".to_string().into()),
-        };
+        });
         let rewritten = rewrite_within(
             Duration::from_secs(5),
             backend,
@@ -68,5 +72,29 @@ async fn only_loopback_endpoints_bypass_the_proxy() {
         )
         .await;
         assert_eq!(rewritten.unwrap(), reply, "{url}");
+
+        let context = StageContext {
+            llm_format: Some(LlmFormatContext {
+                config: LlmFormatConfig {
+                    enabled: true,
+                    timeout_ms: 5000,
+                    ..LlmFormatConfig::default()
+                },
+                server: CommandModeConfig {
+                    endpoint: url.clone(),
+                    model: "m".into(),
+                    ..CommandModeConfig::default()
+                },
+                category: Default::default(),
+            }),
+            ..StageContext::default()
+        };
+        let formatted = tokio::task::spawn_blocking(move || {
+            Pipeline::from_stages(&[Stage::LlmFormat], &context, PipelinePass::Final)
+                .process(&format!("um {reply}"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(formatted.unwrap(), reply, "{url}");
     }
 }

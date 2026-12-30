@@ -26,7 +26,9 @@ impl WritingStyle {
 
     pub fn allows(self, stage: Stage) -> bool {
         match self {
-            WritingStyle::Literal => !matches!(stage, Stage::Punctuation | Stage::Grammar),
+            WritingStyle::Literal => {
+                !matches!(stage, Stage::Punctuation | Stage::Grammar | Stage::LlmFormat)
+            }
             WritingStyle::Formal | WritingStyle::Casual => true,
         }
     }
@@ -118,6 +120,7 @@ mod tests {
         let kept = WritingStyle::Literal.restrict(LOCAL_MODEL_STAGES);
         assert_eq!(kept, vec![Stage::Acronyms, Stage::WordSubstitution, Stage::FuzzyVocab]);
         assert!(WritingStyle::Literal.allows(Stage::LlmCorrection));
+        assert!(!WritingStyle::Literal.allows(Stage::LlmFormat));
     }
 
     #[test]

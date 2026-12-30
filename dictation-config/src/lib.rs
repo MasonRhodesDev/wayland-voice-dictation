@@ -12,6 +12,7 @@ pub struct Config {
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
     pub command_mode: CommandModeConfig,
+    pub llm_format: LlmFormatConfig,
     pub appearance: AppearanceConfig,
     pub app_styles: AppStylesConfig,
 }
@@ -168,6 +169,43 @@ impl Default for CommandModeConfig {
             timeout_ms: 20000,
             max_selection_chars: 4000,
         }
+    }
+}
+
+pub const LLM_FORMAT_TIMEOUT_MS_RANGE: (u64, u64) = (200, 10_000);
+pub const LLM_FORMAT_MAX_DROPPED_WORDS_RANGE: (u32, u32) = (0, 10);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmFormatConfig {
+    pub enabled: bool,
+    pub timeout_ms: u64,
+    pub max_dropped_words: u32,
+    pub soft_fillers: bool,
+    pub skip_categories: String,
+}
+
+impl Default for LlmFormatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_ms: 1500,
+            max_dropped_words: 1,
+            soft_fillers: false,
+            skip_categories: "terminal".to_string(),
+        }
+    }
+}
+
+impl LlmFormatConfig {
+    pub fn timeout_ms(&self) -> u64 {
+        let (min, max) = LLM_FORMAT_TIMEOUT_MS_RANGE;
+        self.timeout_ms.clamp(min, max)
+    }
+
+    pub fn max_dropped_words(&self) -> usize {
+        let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
+        self.max_dropped_words.clamp(min, max) as usize
     }
 }
 
@@ -338,6 +376,45 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.command_mode.backend, COMMAND_BACKEND_OFF);
         assert_eq!(cfg.command_mode.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn llm_format_is_off_by_default() {
+        assert!(!Config::default().llm_format.enabled);
+        assert!(!Config::default().llm_format.soft_fillers);
+        let cfg = Config::parse("[command_mode]\nendpoint = \"http://localhost:1/v1\"\n").unwrap();
+        assert!(!cfg.llm_format.enabled);
+    }
+
+    #[test]
+    fn llm_format_numbers_are_clamped_to_the_schema_range() {
+        let low = Config::parse("[llm_format]\ntimeout_ms = 0\n").unwrap().llm_format;
+        let high = Config::parse("[llm_format]\ntimeout_ms = 999999\nmax_dropped_words = 1000\n")
+            .unwrap()
+            .llm_format;
+        assert_eq!((low.timeout_ms(), low.max_dropped_words()), (200, 1));
+        assert_eq!((high.timeout_ms(), high.max_dropped_words()), (10_000, 10));
+    }
+
+    #[test]
+    fn llm_format_schema_matches_the_code() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
+        let sections = schema["sections"].as_array().unwrap();
+        let section = sections.iter().find(|section| section["id"] == "llm_format").unwrap();
+        let fields = section["fields"].as_array().unwrap();
+        let code = serde_json::to_value(LlmFormatConfig::default()).unwrap();
+        for field in fields {
+            let key = field["id"].as_str().unwrap();
+            assert_eq!(field["default"], code[key], "{key}");
+        }
+        let range = |key: &str| {
+            let field = fields.iter().find(|field| field["id"] == key).unwrap();
+            (field["min"].as_u64().unwrap(), field["max"].as_u64().unwrap())
+        };
+        assert_eq!(range("timeout_ms"), LLM_FORMAT_TIMEOUT_MS_RANGE);
+        let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
+        assert_eq!(range("max_dropped_words"), (min.into(), max.into()));
     }
 
     #[test]
