@@ -113,23 +113,19 @@ mod tests {
         Some(ContextTarget { class: "code".into(), title: title.into(), ..Default::default() })
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_file_name_alone_drops_the_period_in_code() {
         let reader = EditorReader::new(true, false);
-        let Some(reading) = reader.start(AppCategory::Editor, editor("main.rs - parser")) else {
-            assert!(!platform::FocusTarget::REPORTS_TITLE);
-            return;
-        };
+        let reading = reader.start(AppCategory::Editor, editor("main.rs - parser")).unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), "Rename the parser function");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_editor_that_shows_nothing_leaves_the_text() {
         let reader = EditorReader::new(true, true);
-        let Some(reading) = reader.start(AppCategory::Editor, editor("Welcome")) else {
-            assert!(!platform::FocusTarget::REPORTS_TITLE);
-            return;
-        };
+        let reading = reader.start(AppCategory::Editor, editor("Welcome")).unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), SPOKEN);
     }
 
