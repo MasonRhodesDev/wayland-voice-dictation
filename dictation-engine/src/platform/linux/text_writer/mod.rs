@@ -2,6 +2,7 @@ mod clipboard_owner;
 mod ime;
 mod paste;
 
+use crate::platform::typing::refuse_in_unit_tests;
 use crate::platform::WriteRequest;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -58,8 +59,8 @@ enum WindowKind {
 }
 
 impl WindowKind {
-    fn of(req: &WriteRequest<'_>) -> Self {
-        match (req.window_class, req.terminal) {
+    fn of(window_class: Option<&str>, terminal: bool) -> Self {
+        match (window_class, terminal) {
             (None, _) => WindowKind::Unknown,
             (Some(_), true) => WindowKind::Terminal,
             (Some(_), false) => WindowKind::Other,
@@ -149,8 +150,13 @@ impl<P: FnMut(usize, usize)> Attempt for LiveWriters<'_, P> {
                     .map_err(|e| WriteError::Failed(anyhow::anyhow!("IME task panicked: {e}")))??;
             }
             WriterKind::Paste => {
+                let window = self
+                    .req
+                    .target
+                    .ok_or_else(|| WriteError::Unavailable("the window is unknown".into()))?;
                 let pending = paste::paste(
                     &mut paste::SystemClipboard,
+                    window,
                     self.req.text,
                     self.req.terminal,
                     !self.req.keep_in_clipboard,
@@ -192,21 +198,27 @@ async fn finish_clipboard_restore() {
     }
 }
 
-pub async fn write_text(
+pub(crate) async fn write_text(
     req: &WriteRequest<'_>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<String> {
     if req.text.is_empty() {
         return Ok("nothing (empty text)".to_string());
     }
+    refuse_in_unit_tests()?;
     finish_clipboard_restore().await;
     let total_words = req.text.split_whitespace().count();
     on_progress(0, total_words);
 
-    let chain = chain_for_target(req.preferred_writer, WindowKind::of(req), req.ime_in_terminals);
+    let window_class = req.target.map(|target| target.class());
+    let chain = chain_for_target(
+        req.preferred_writer,
+        WindowKind::of(window_class, req.terminal),
+        req.ime_in_terminals,
+    );
     let mut live = LiveWriters { req, on_progress, total_words };
     let report = run_chain(&chain, &mut live).await?;
-    if let Err(e) = save_last_write(&LastWrite::new(&report, req)) {
+    if let Err(e) = save_last_write(&LastWrite::new(&report, window_class, req.text)) {
         warn!("Failed to record the last text writer: {:#}", e);
     }
     Ok(report.describe())
@@ -222,12 +234,12 @@ struct LastWrite {
 }
 
 impl LastWrite {
-    fn new(report: &WriteReport, req: &WriteRequest<'_>) -> Self {
+    fn new(report: &WriteReport, window_class: Option<&str>, text: &str) -> Self {
         Self {
             writer: report.writer,
             fell_through: report.fell_through.clone(),
-            window_class: req.window_class.map(str::to_string),
-            chars: req.text.chars().count(),
+            window_class: window_class.map(str::to_string),
+            chars: text.chars().count(),
             at: chrono::Utc::now(),
         }
     }
@@ -471,39 +483,42 @@ mod tests {
         assert_eq!(chain_for_target("paste", Unknown, true), [WriterKind::Wtype]);
     }
 
-    #[tokio::test]
-    async fn an_empty_text_runs_no_writer() {
-        let req = WriteRequest {
-            text: "",
-            window_class: Some("firefox"),
+    fn request(text: &str) -> WriteRequest<'_> {
+        WriteRequest {
+            text,
+            target: None,
             terminal: false,
             word_delay_ms: 0,
             preferred_writer: "ime",
-            ime_in_terminals: false,
+            ime_in_terminals: true,
             keep_in_clipboard: false,
             paste_restore_delay: Duration::ZERO,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_text_runs_no_writer() {
         let mut progress = Vec::new();
-        let writer = write_text(&req, |done, total| progress.push((done, total))).await.unwrap();
-        assert_eq!(writer, "nothing (empty text)");
+        let request = request("");
+        let writer = write_text(&request, |done, total| progress.push((done, total))).await;
+        assert_eq!(writer.unwrap(), "nothing (empty text)");
+        assert!(progress.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_real_writers_refuse_to_run_in_a_unit_test() {
+        let mut progress = Vec::new();
+        let request = request("written by a test");
+        let written = write_text(&request, |done, total| progress.push((done, total))).await;
+        assert!(written.unwrap_err().to_string().contains("unit tests must not type"));
         assert!(progress.is_empty());
     }
 
     #[test]
     fn the_window_kind_comes_from_the_captured_class() {
-        let req = |window_class, terminal| WriteRequest {
-            text: "x",
-            window_class,
-            terminal,
-            word_delay_ms: 0,
-            preferred_writer: "ime",
-            ime_in_terminals: false,
-            keep_in_clipboard: false,
-            paste_restore_delay: Duration::ZERO,
-        };
-        assert_eq!(WindowKind::of(&req(None, false)), WindowKind::Unknown);
-        assert_eq!(WindowKind::of(&req(Some("kitty"), true)), WindowKind::Terminal);
-        assert_eq!(WindowKind::of(&req(Some("firefox"), false)), WindowKind::Other);
+        assert_eq!(WindowKind::of(None, false), WindowKind::Unknown);
+        assert_eq!(WindowKind::of(Some("kitty"), true), WindowKind::Terminal);
+        assert_eq!(WindowKind::of(Some("firefox"), false), WindowKind::Other);
     }
 
     #[test]

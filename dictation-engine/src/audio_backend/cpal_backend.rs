@@ -147,7 +147,6 @@ impl CpalBackend {
         let samples_dropped = Arc::new(AtomicU64::new(0));
 
         let stream_id = device.name().unwrap_or_else(|_| "unknown".to_string());
-        let threshold = config.silence_threshold;
 
         let error_stream_id = stream_id.clone();
         let errored_streams_clone = Arc::clone(&errored_streams);
@@ -157,12 +156,6 @@ impl CpalBackend {
             .build_input_stream(
                 &stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let rms: f32 =
-                        (data.iter().map(|&s| s * s).sum::<f32>() / data.len() as f32).sqrt();
-                    if rms < threshold {
-                        return;
-                    }
-
                     let samples = conversion.apply(data);
                     if samples.is_empty() {
                         return;
@@ -304,6 +297,12 @@ mod tests {
             conversion.apply(&[0.0, 0.5, -0.5, 1.0, -1.0]),
             vec![0, 16383, -16383, 32767, -32767]
         );
+    }
+
+    #[test]
+    fn a_silent_buffer_keeps_its_length() {
+        let mut conversion = Conversion::new(1, 16_000, 16_000);
+        assert_eq!(conversion.apply(&[0.0; 480]), vec![0i16; 480]);
     }
 
     #[test]

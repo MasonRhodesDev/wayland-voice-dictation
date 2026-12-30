@@ -34,8 +34,48 @@ enum Commands {
     Confirm,
     #[command(about = "Toggle recording (start if stopped, confirm if recording)")]
     Toggle,
+    #[command(
+        about = "Push-to-talk release: confirm a held start, cancel a tap shorter than min_hold_ms"
+    )]
+    Release,
+    #[command(
+        about = "Rewrite the selected text from a spoken instruction (run again to apply)",
+        long_about = "Command mode. Select text, run this, speak an instruction such as \"make this\n\
+                      more formal\", then run it again. The daemon reads the primary selection,\n\
+                      transcribes the instruction, sends both with a fixed system prompt to the\n\
+                      LLM backend named in [command_mode] of config.toml, and types the reply over\n\
+                      the selection. It stays off until [command_mode] backend is set, and nothing\n\
+                      is read or sent unless you run this command."
+    )]
+    Command,
     #[command(about = "Show current status")]
     Status,
+    #[command(
+        about = "Type the last dictation again into the focused window",
+        long_about = "Type the last dictation's final text again into the window that has focus\n\
+                      now. Bind it to a compositor key, because run from a terminal it types into\n\
+                      that terminal. --back N picks an older dictation. With --retranscribe, first\n\
+                      run that dictation's audio through the engine again, or through another\n\
+                      engine with --model. The daemon keeps the audio of the last\n\
+                      `recent_utterances` dictations (default 5) in memory only; 0 keeps none."
+    )]
+    Retry {
+        #[arg(long, help = "Transcribe the kept audio again instead of reusing the last text")]
+        retranscribe: bool,
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u32).range(1..),
+            help = "Which dictation to retry: 1 is the last one, 2 the one before it"
+        )]
+        back: u32,
+        #[arg(
+            long,
+            requires = "retranscribe",
+            help = "Model spec for the new transcription, e.g. parakeet:default or openai:gpt-live-transcribe"
+        )]
+        model: Option<String>,
+    },
     #[command(about = "Open configuration TUI")]
     Config,
     #[command(about = "List available models")]
@@ -56,7 +96,9 @@ enum Commands {
         about = "Transcribe a WAV through an engine and its post-processing stages",
         long_about = "Run a 16 kHz mono WAV through the configured engine (or --model) and the\n\
                       same resolved post-processing stages the daemon uses, then print the raw\n\
-                      and processed text with timings. Use it to compare engines on one clip."
+                      and processed text with timings. Use it to compare engines on one clip.\n\n\
+                      With --paced and incremental_finalize = true it also runs the speech\n\
+                      detection of the daemon, which downloads the Silero model if it is missing."
     )]
     TranscribeFile {
         #[arg(help = "Path to a 16 kHz mono 16-bit WAV")]
@@ -273,15 +315,20 @@ fn stop_recording() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = get_state()?;
-    if state == DaemonState::Idle {
-        println!("Not recording");
-        return Ok(());
-    }
-
-    send(ControlRequest::StopRecording)?;
-    println!("Recording canceled");
+    println!("{}", stop_from(state, send)?);
 
     Ok(())
+}
+
+fn stop_from<E>(
+    state: DaemonState,
+    send: impl FnOnce(ControlRequest) -> Result<(), E>,
+) -> Result<&'static str, E> {
+    send(ControlRequest::StopRecording)?;
+    Ok(match state {
+        DaemonState::Idle => "Not recording",
+        DaemonState::Recording | DaemonState::Processing => "Recording canceled",
+    })
 }
 
 fn confirm_recording() -> Result<(), Box<dyn std::error::Error>> {
@@ -309,6 +356,35 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
         ControlReply::Toggled { .. } => println!("Confirming transcription"),
         ControlReply::Error(message) => return Err(message.into()),
         other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
+    }
+    Ok(())
+}
+
+fn retry(
+    retranscribe: bool,
+    model: Option<String>,
+    back: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    require_daemon()?;
+    if retranscribe {
+        println!("Transcribing that dictation again...");
+    }
+    match request(ControlRequest::Retry { retranscribe, model, back })? {
+        ControlReply::Retried { text } => println!("Typed: {}", text),
+        ControlReply::Error(message) => return Err(message.into()),
+        other => return Err(format!("Unexpected retry reply: {:?}", other).into()),
+    }
+    Ok(())
+}
+
+fn command_mode() -> Result<(), Box<dyn std::error::Error>> {
+    match request(ControlRequest::Command)? {
+        ControlReply::Toggled { from: DaemonState::Idle } => {
+            println!("Recording the instruction. Run `voice-dictation command` again to apply it.")
+        }
+        ControlReply::Toggled { .. } => println!("Rewriting the selection"),
+        ControlReply::Error(message) => return Err(message.into()),
+        other => return Err(format!("Unexpected command reply: {:?}", other).into()),
     }
     Ok(())
 }
@@ -360,7 +436,7 @@ fn validate_and_prompt_models(_config_path: &PathBuf) -> Result<(), Box<dyn std:
 
 const CONFIG_SCHEMA: &str = include_str!("../config-schema.json");
 
-const UI_STYLE1_EXAMPLE: &str = include_str!("../slint-gui/ui/examples/style1-default.slint");
+const UI_STYLE1_EXAMPLE: &str = include_str!("../slint-gui/ui/dictation.slint");
 const UI_STYLE2_EXAMPLE: &str = include_str!("../slint-gui/ui/examples/style2-minimal.slint");
 const UI_EXAMPLES_README: &str = include_str!("../slint-gui/ui/examples/README.md");
 
@@ -925,6 +1001,8 @@ fn diagnose() -> Result<(), Box<dyn std::error::Error>> {
                 || t.starts_with("preview_model")
                 || t.starts_with("final_model")
                 || t.starts_with("audio_device")
+                || t.starts_with("vad_")
+                || t.starts_with("silence_threshold_db")
             {
                 println!("  {}", t);
                 shown_any = true;
@@ -948,6 +1026,9 @@ fn diagnose() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Encoder:   {}", if encoder_exists { "found" } else { "MISSING" });
     println!("  Decoder:   {}", if decoder_exists { "found" } else { "MISSING" });
     println!("  Vocab:     {}", if vocab_exists { "found" } else { "MISSING" });
+
+    println!("\nVoice activity detection:");
+    print!("{}", dictation_engine::vad_report());
 
     let debug_enabled = std::env::var("VOICE_DICTATION_DEBUG_AUDIO")
         .map(|v| v == "1" || v.to_lowercase() == "true")
@@ -1065,8 +1146,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Toggle => {
             toggle_recording()?;
         }
+        Commands::Release => {
+            send(ControlRequest::Release)?;
+        }
+        Commands::Command => {
+            command_mode()?;
+        }
         Commands::Status => {
             show_status();
+        }
+        Commands::Retry { retranscribe, back, model } => {
+            platform::check_runtime_dependencies(true, false)?;
+            retry(retranscribe, model, back)?;
         }
         Commands::Config => {
             open_config()?;
@@ -1096,6 +1187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))?;
             println!("model:      {}", r.model);
             println!("stages:     {}", r.stages);
+            println!("vad:        {}", r.vad);
             println!("audio:      {:.1} s", r.audio_secs);
             match r.first_partial_ms {
                 Some(ms) => println!("partials:   {} (first after {} ms)", r.partials, ms),
@@ -1188,4 +1280,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundled_schema_loads_in_the_config_tui() {
+        let schema = schema_tui::SchemaParser::from_string(CONFIG_SCHEMA).expect("schema parses");
+        let daemon_fields: Vec<&str> = schema
+            .sections
+            .iter()
+            .filter(|section| section.id == "daemon")
+            .flat_map(|section| section.fields.iter().map(|field| field.id.as_str()))
+            .collect();
+        for id in ["vad_enabled", "vad_threshold", "incremental_finalize", "silence_threshold_db"] {
+            assert!(daemon_fields.contains(&id), "schema is missing daemon.{id}");
+        }
+    }
+
+    #[test]
+    fn stop_reaches_the_daemon_in_every_state() {
+        for (state, message) in [
+            (DaemonState::Idle, "Not recording"),
+            (DaemonState::Recording, "Recording canceled"),
+            (DaemonState::Processing, "Recording canceled"),
+        ] {
+            let mut sent = None;
+            let shown = stop_from(state, |request| {
+                sent = Some(request);
+                Ok::<_, String>(())
+            });
+            assert_eq!(shown, Ok(message));
+            assert_eq!(sent, Some(ControlRequest::StopRecording));
+        }
+    }
+
+    #[test]
+    fn retry_takes_a_model_only_with_retranscribe() {
+        assert!(Cli::try_parse_from(["voice-dictation", "retry", "--model", "openai:x"]).is_err());
+        let cli = Cli::try_parse_from([
+            "voice-dictation",
+            "retry",
+            "--retranscribe",
+            "--model",
+            "openai:x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Retry { retranscribe: true, model: Some(ref m), back: 1 } if m == "openai:x"
+        ));
+        let plain = Cli::try_parse_from(["voice-dictation", "retry"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Commands::Retry { retranscribe: false, model: None, back: 1 }
+        ));
+    }
+
+    #[test]
+    fn retry_back_starts_at_one() {
+        let older = Cli::try_parse_from(["voice-dictation", "retry", "--back", "3"]).unwrap();
+        assert!(matches!(older.command, Commands::Retry { back: 3, .. }));
+        assert!(Cli::try_parse_from(["voice-dictation", "retry", "--back", "0"]).is_err());
+    }
 }

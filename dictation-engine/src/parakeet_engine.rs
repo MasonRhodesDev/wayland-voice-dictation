@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
 
 use crate::chunking::{transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult};
-use crate::engine::TranscriptionEngine;
+use crate::engine::{lock_model, TranscriptionEngine};
 
 const MIN_AUDIO_SAMPLES: usize = 2400;
 const RETRANSCRIBE_THRESHOLD: usize = 4800;
@@ -52,10 +52,7 @@ impl ParakeetEngine {
         }
 
         let f32_samples = Self::samples_to_f32(samples);
-        let mut parakeet = self
-            .parakeet
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Parakeet model lock poisoned: {}", e))?;
+        let mut parakeet = lock_model(&self.parakeet);
         let result = parakeet.transcribe_samples(f32_samples, self.sample_rate, 1, None)?;
 
         Ok(result.text)
@@ -67,10 +64,7 @@ impl ParakeetEngine {
         }
 
         let f32_samples = Self::samples_to_f32(samples);
-        let mut parakeet = self
-            .parakeet
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Parakeet model lock poisoned: {}", e))?;
+        let mut parakeet = lock_model(&self.parakeet);
         let result = parakeet.transcribe_samples(
             f32_samples,
             self.sample_rate,

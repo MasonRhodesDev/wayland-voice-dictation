@@ -1,5 +1,6 @@
 use super::clipboard_owner::{self, Snapshot};
 use super::WriteError;
+use crate::command_mode::CapturedWindow;
 use anyhow::{Context, Result};
 use std::process::Stdio;
 use std::time::Duration;
@@ -165,6 +166,7 @@ impl PendingRestore {
 
 pub(super) async fn paste<C: Clipboard>(
     c: &mut C,
+    window: &impl CapturedWindow,
     text: &str,
     terminal: bool,
     restore: bool,
@@ -193,6 +195,13 @@ pub(super) async fn paste<C: Clipboard>(
         return Err(WriteError::Unavailable(
             "clipboard never reported the dictation text after wl-copy".into(),
         ));
+    }
+
+    if !window.bring_back().await {
+        put_back_quietly(c, snapshot).await;
+        return Err(WriteError::Failed(anyhow::anyhow!(
+            "another window became active before the paste"
+        )));
     }
 
     if let Err(e) = c.send_paste(terminal).await {
@@ -332,6 +341,24 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Window {
+        Active,
+        Lost,
+    }
+
+    impl CapturedWindow for Window {
+        fn class(&self) -> &str {
+            "firefox"
+        }
+        async fn refocus(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn is_active(&self) -> bool {
+            *self == Window::Active
+        }
+    }
+
     #[derive(Default)]
     struct FakeClipboard {
         contents: Snapshot,
@@ -422,7 +449,7 @@ mod tests {
         terminal: bool,
         restore: bool,
     ) -> Result<(), WriteError> {
-        if let Some(pending) = paste(c, text, terminal, restore, DELAY).await? {
+        if let Some(pending) = paste(c, &Window::Active, text, terminal, restore, DELAY).await? {
             pending.run(c).await;
         }
         Ok(())
@@ -450,10 +477,21 @@ mod tests {
     async fn the_paste_returns_after_the_keystroke_and_leaves_the_restore_to_the_caller() {
         let original = snap(&[(TEXT_MIME, "old")]);
         let mut c = FakeClipboard { contents: original.clone(), ..Default::default() };
-        let pending = paste(&mut c, "dictated", false, true, DELAY).await.unwrap().unwrap();
+        let pending =
+            paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap().unwrap();
         assert_eq!(c.log.last().unwrap(), "paste terminal=false");
         assert_eq!(c.contents, snap(&[(TEXT_MIME, "dictated")]));
         pending.run(&mut c).await;
+        assert_eq!(c.contents, original);
+    }
+
+    #[tokio::test]
+    async fn a_lost_window_gets_no_keystroke_and_stops_the_chain_with_the_clipboard_put_back() {
+        let original = snap(&[(TEXT_MIME, "old"), ("text/html", "<b>old</b>")]);
+        let mut c = FakeClipboard { contents: original.clone(), ..Default::default() };
+        let err = paste(&mut c, &Window::Lost, "dictated", false, true, DELAY).await.unwrap_err();
+        assert!(matches!(err, WriteError::Failed(_)), "{err:?}");
+        assert!(!c.log.iter().any(|entry| entry.starts_with("paste")), "{:?}", c.log);
         assert_eq!(c.contents, original);
     }
 
@@ -523,7 +561,8 @@ mod tests {
     #[tokio::test]
     async fn keeping_the_result_skips_the_snapshot_and_the_restore() {
         let mut c = FakeClipboard { contents: snap(&[(TEXT_MIME, "old")]), ..Default::default() };
-        let pending = paste(&mut c, "dictated", false, false, DELAY).await.unwrap();
+        let pending =
+            paste(&mut c, &Window::Active, "dictated", false, false, DELAY).await.unwrap();
         assert!(pending.is_none());
         assert_eq!(c.contents, snap(&[(TEXT_MIME, "dictated")]));
         assert!(!c.log.contains(&"list".to_string()));
@@ -538,7 +577,7 @@ mod tests {
             unreadable: Some("image/png"),
             ..Default::default()
         };
-        let err = paste(&mut c, "dictated", false, true, DELAY).await.unwrap_err();
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
         assert!(matches!(err, WriteError::Unavailable(ref m) if m.contains("image/png")));
         assert_eq!(c.log, vec!["list"]);
         assert_eq!(c.contents, original);
@@ -574,7 +613,7 @@ mod tests {
         let original = snap(&[(TEXT_MIME, "old")]);
         let mut c =
             FakeClipboard { contents: original.clone(), fail_paste: true, ..Default::default() };
-        let err = paste(&mut c, "dictated", false, true, DELAY).await.unwrap_err();
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
         assert!(matches!(err, WriteError::Unavailable(ref m) if m.contains("paste keystroke")));
         assert_eq!(c.contents, original);
     }
@@ -587,7 +626,7 @@ mod tests {
             fail_set_after_taking: true,
             ..Default::default()
         };
-        let err = paste(&mut c, "dictated", false, true, DELAY).await.unwrap_err();
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
         assert!(matches!(err, WriteError::Unavailable(ref m) if m.contains("wl-copy failed")));
         assert!(!c.log.iter().any(|l| l.starts_with("paste")));
         assert_eq!(c.contents, original);
@@ -601,7 +640,7 @@ mod tests {
             set_is_ignored: true,
             ..Default::default()
         };
-        let err = paste(&mut c, "dictated", false, true, DELAY).await.unwrap_err();
+        let err = paste(&mut c, &Window::Active, "dictated", false, true, DELAY).await.unwrap_err();
         assert!(matches!(err, WriteError::Unavailable(_)));
         assert!(!c.log.iter().any(|l| l.starts_with("paste")));
         assert_eq!(c.contents, original);
@@ -684,7 +723,9 @@ mod tests {
     }
 
     async fn paste_now(c: &mut NoKeystroke, text: &str, terminal: bool) {
-        let pending = paste(c, text, terminal, true, Duration::from_millis(200)).await.unwrap();
+        let pending = paste(c, &Window::Active, text, terminal, true, Duration::from_millis(200))
+            .await
+            .unwrap();
         pending.unwrap().run(c).await;
     }
 

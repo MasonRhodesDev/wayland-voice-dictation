@@ -1,10 +1,14 @@
 mod acronym;
+#[cfg(test)]
+mod chat_mock;
 mod fuzzy_vocab;
 mod grammar;
 mod llm_correction;
+mod llm_format;
 mod punctuation;
 mod sanitize;
 pub mod stages;
+mod style;
 mod word_substitution;
 
 use crate::user_dictionary::UserDictionary;
@@ -14,11 +18,14 @@ use std::sync::Arc;
 pub use acronym::AcronymProcessor;
 pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
-pub use llm_correction::LlmCorrectionProcessor;
+pub(crate) use llm_correction::{converse as bedrock_converse, ConverseError, ConverseReply};
+pub use llm_correction::{CredentialCache, LlmCorrectionProcessor};
+pub use llm_format::{unknown_skip_categories, LlmFormatContext, LlmFormatProcessor};
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;
 pub use stages::{PipelinePass, Stage, StageContext, StageSwitches, LOCAL_MODEL_STAGES};
+pub use style::WritingStyle;
 pub use word_substitution::WordSubstitutionProcessor;
 
 pub trait TextProcessor: Send + Sync {
@@ -70,9 +77,10 @@ impl Pipeline {
             word_substitution: enable_word_substitution,
             fuzzy_vocab: enable_fuzzy_vocab,
             grammar: enable_grammar,
+            llm_format: false,
         };
         let stages = stages::resolve_stages(LOCAL_MODEL_STAGES, None, switches);
-        let ctx = StageContext { user_dict, word_sub, llm: None };
+        let ctx = StageContext { user_dict, word_sub, ..StageContext::default() };
         Self::from_stages(&stages, &ctx, PipelinePass::Final)
     }
 
