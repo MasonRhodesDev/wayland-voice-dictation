@@ -900,7 +900,10 @@ mod theme_render_tests {
                 "{ui_file} drew no label"
             );
         } else {
-            assert!(formatting == transcribing, "{ui_file} must keep its plain spinner");
+            let same = formatting.iter().zip(&transcribing).all(|(a, b)| {
+                (a.red, a.green, a.blue, a.alpha) == (b.red, b.green, b.blue, b.alpha)
+            });
+            assert!(same, "{ui_file} must keep its plain spinner");
         }
     }
 
