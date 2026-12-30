@@ -101,7 +101,7 @@ pub async fn peer_pid(path: &Path) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::control::tests::{answer_retry, context};
-    use crate::control::{DaemonCommand, DaemonState, HoldTimer};
+    use crate::control::{DaemonCommand, DaemonState, HoldTimer, PressTicket};
 
     #[tokio::test]
     async fn requests_round_trip_over_the_socket() {
@@ -149,7 +149,7 @@ mod tests {
 
         assert_eq!(request(&path, ControlRequest::StartRecording).await.unwrap(), ControlReply::Ok);
         assert_eq!(request(&path, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
-        assert_eq!(commands.recv().await, Some(DaemonCommand::StartRecording));
+        assert_eq!(commands.recv().await, Some(DaemonCommand::StartHeld(PressTicket::default())));
         assert_eq!(commands.recv().await, Some(DaemonCommand::StopRecording));
     }
 

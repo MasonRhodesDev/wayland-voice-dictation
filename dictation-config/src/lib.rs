@@ -362,4 +362,19 @@ mod tests {
             "missing from schema: {missing_from_schema:?}, unknown to config: {unknown_to_config:?}"
         );
     }
+
+    #[test]
+    fn schema_and_config_agree_on_the_minimum_hold() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
+        let defaults: Vec<_> = schema["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|section| section["fields"].as_array().unwrap())
+            .filter(|field| field["id"] == "min_hold_ms")
+            .map(|field| field["default"].as_u64())
+            .collect();
+        assert_eq!(defaults, [Some(Config::default().daemon.min_hold_ms)]);
+    }
 }
