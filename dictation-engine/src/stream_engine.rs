@@ -325,6 +325,7 @@ impl Progress {
         self.frozen.truncate(closed.len());
         let closed = &closed[self.frozen.len()..];
         let is_preview_due = audio.len() >= MIN_AUDIO_SAMPLES
+            && audio.len() > *previewed_len
             && (!closed.is_empty() || audio.len() > previewed_len + RETRANSCRIBE_THRESHOLD);
         if !finishing && !is_preview_due {
             return None;
@@ -924,13 +925,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn silence_after_the_last_pause_adds_no_word_to_the_final() {
-        let driver = LocalEngineDriver::new(Arc::new(TokenModel::default()), RATE);
+        let model = Arc::new(TokenModel::default());
+        let driver = LocalEngineDriver::new(model.clone(), RATE);
         let mut rx = driver.subscribe();
 
         speak(&driver, &[(1, 2000), (0, 1000), (2, 1000), (0, 1500)], true);
         driver.finish();
 
         assert_eq!(final_text(&mut rx).await, "w1 w2");
+        let calls = model.lens.lock().unwrap().len();
+        tokio::time::sleep(PARTIAL_TICK * 3).await;
+        assert_eq!(model.lens.lock().unwrap().len(), calls, "work after the final");
     }
 
     #[tokio::test]
