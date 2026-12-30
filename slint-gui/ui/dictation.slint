@@ -11,6 +11,8 @@ export component Dictation inherits Window {
 
     in property <float> progress: 0.0;
 
+    in property <bool> formatting: false;
+
     in property <float> closing-progress: 0.0;
 
     in property <string> color-scheme: "dark";
@@ -73,7 +75,7 @@ export component Dictation inherits Window {
     }
 
     if mode == 2: Rectangle {
-        width: 60px;
+        width: formatting ? 190px : 60px;
         height: 60px;
         background: surface.with_alpha(0.9 * fade);
         border-radius: 30px;
@@ -92,6 +94,18 @@ export component Dictation inherits Window {
                 border-radius: 3px;
                 background: accent.with_alpha(fade * (0.3 + 0.7 * (i / 7)));
             }
+        }
+
+        if formatting: Text {
+            x: 60px;
+            y: 0;
+            width: 118px;
+            height: parent.height;
+            text: "Formatting...";
+            color: foreground.with_alpha(fade);
+            font-size: 16px;
+            vertical-alignment: center;
+            overflow: elide;
         }
 
         if progress > 0.0: Rectangle {

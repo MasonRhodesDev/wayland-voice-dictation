@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use dictation_config::{CommandModeConfig, LlmFormatConfig};
+use dictation_types::GuiControl;
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use super::TextProcessor;
@@ -87,6 +89,22 @@ pub struct LlmFormatContext {
     pub config: LlmFormatConfig,
     pub server: CommandModeConfig,
     pub category: AppCategory,
+    pub overlay: Option<broadcast::Sender<GuiControl>>,
+}
+
+struct FormattingShown<'a>(&'a broadcast::Sender<GuiControl>);
+
+impl<'a> FormattingShown<'a> {
+    fn on(overlay: &'a broadcast::Sender<GuiControl>) -> Self {
+        let _ = overlay.send(GuiControl::SetFormatting);
+        Self(overlay)
+    }
+}
+
+impl Drop for FormattingShown<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(GuiControl::SetTranscribing);
+    }
 }
 
 pub struct LlmFormatProcessor {
@@ -94,6 +112,7 @@ pub struct LlmFormatProcessor {
     config: LlmFormatConfig,
     category: AppCategory,
     user_dict: Option<Arc<UserDictionary>>,
+    overlay: Option<broadcast::Sender<GuiControl>>,
 }
 
 impl LlmFormatProcessor {
@@ -102,8 +121,9 @@ impl LlmFormatProcessor {
         config: LlmFormatConfig,
         category: AppCategory,
         user_dict: Option<Arc<UserDictionary>>,
+        overlay: Option<broadcast::Sender<GuiControl>>,
     ) -> Self {
-        Self { server, config, category, user_dict }
+        Self { server, config, category, user_dict, overlay }
     }
 
     fn dictionary_terms(&self) -> Vec<String> {
@@ -143,6 +163,7 @@ impl LlmFormatProcessor {
                 let _ = tx.send(server.complete(&system, &user, timeout));
             })
             .context("spawning the llm-format thread")?;
+        let _shown = self.overlay.as_ref().map(FormattingShown::on);
         match rx.recv_timeout(timeout) {
             Ok(reply) => reply,
             Err(_) => bail!("timed out after {} ms", timeout.as_millis()),
@@ -311,7 +332,9 @@ fn without_sentence_punctuation(word: &str) -> &str {
 }
 
 fn must_stay(word: &str) -> bool {
-    NUMBER_WORDS.contains(&word) || !word.chars().all(|c| c.is_alphabetic() || is_apostrophe(c))
+    NUMBER_WORDS.contains(&word)
+        || word.chars().all(is_apostrophe)
+        || !word.chars().all(|c| c.is_alphabetic() || is_apostrophe(c))
 }
 
 fn kept_positions(input: &[String], reply: &[String]) -> Option<Vec<bool>> {
@@ -419,6 +442,7 @@ mod tests {
             LlmFormatConfig { enabled: true, timeout_ms: 2000, ..Default::default() },
             category,
             Some(dict(words)),
+            None,
         )
     }
 
@@ -461,6 +485,36 @@ mod tests {
         let started = Instant::now();
         assert_eq!(p.process("hello there").unwrap(), "hello there");
         assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    fn overlay_signals(url: &str, category: AppCategory, text: &str) -> Vec<GuiControl> {
+        let (overlay, mut shown) = broadcast::channel(8);
+        let mut p = processor(url, category, &[]);
+        p.config.timeout_ms = 300;
+        p.overlay = Some(overlay);
+        p.process(text).unwrap();
+        std::iter::from_fn(|| shown.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn the_overlay_shows_formatting_only_while_the_model_is_asked() {
+        let slow = Duration::from_millis(1000);
+        for server in [
+            serve_reply("Hello there."),
+            serve_reply("Something else entirely."),
+            serve(500, "{}".into(), Duration::ZERO),
+            serve(200, "{}".into(), slow),
+        ] {
+            let signals = overlay_signals(&server.url, AppCategory::General, "hello there");
+            assert!(
+                matches!(signals[..], [GuiControl::SetFormatting, GuiControl::SetTranscribing]),
+                "{signals:?}"
+            );
+        }
+        let server = serve_reply("Hello there.");
+        assert!(overlay_signals(&server.url, AppCategory::Terminal, "hello there").is_empty());
+        assert!(overlay_signals(&server.url, AppCategory::General, "  ").is_empty());
+        assert_eq!(server.request_count(), 0);
     }
 
     #[test]
@@ -606,6 +660,7 @@ mod tests {
             ("pay bob 5 not alice 5", "Pay Bob, not Alice 5."),
             ("I owe you 100 dollars", "I owe you dollars."),
             ("five five five one two one two", "Five one two."),
+            ("say ' hi ' now", "Say hi ' now."),
         ] {
             for max_dropped_words in [0, 1] {
                 assert_eq!(
