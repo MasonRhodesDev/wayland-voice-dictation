@@ -518,7 +518,7 @@ The daemon uses the reply only if it is a light edit, and types the text of the 
 
 - keeps the words in order and adds none
 - deletes only hesitations, words repeated within the next three words, and at most `max_dropped_words` others
-- never deletes a number (`555` or "five"), a symbol or a word that contains one, even when it is repeated
+- never deletes a word that contains a digit or a symbol, or an English number word from "zero" to "twenty", a ten such as "thirty", "hundred", "thousand", "million" or "billion", even when it is repeated. Other number words, such as "third" or "half", count as ordinary words
 - never deletes a negation such as "not" or "never", unless the next word repeats it
 - adds, moves and removes no line break, tab, quote or symbol, and keeps everything between two spaces whole except casing and the sentence punctuation after it, so `-5`, `$5`, `10:30`, `example.com` and `./run.sh` stay as they are
 - keeps each user-dictionary word as written

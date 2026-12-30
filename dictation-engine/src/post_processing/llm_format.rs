@@ -332,7 +332,9 @@ fn without_sentence_punctuation(word: &str) -> &str {
 }
 
 fn must_stay(word: &str) -> bool {
-    NUMBER_WORDS.contains(&word) || !word.chars().all(|c| c.is_alphabetic() || is_apostrophe(c))
+    NUMBER_WORDS.contains(&word)
+        || word.chars().all(is_apostrophe)
+        || !word.chars().all(|c| c.is_alphabetic() || is_apostrophe(c))
 }
 
 fn kept_positions(input: &[String], reply: &[String]) -> Option<Vec<bool>> {
@@ -658,6 +660,7 @@ mod tests {
             ("pay bob 5 not alice 5", "Pay Bob, not Alice 5."),
             ("I owe you 100 dollars", "I owe you dollars."),
             ("five five five one two one two", "Five one two."),
+            ("say ' hi ' now", "Say hi ' now."),
         ] {
             for max_dropped_words in [0, 1] {
                 assert_eq!(
