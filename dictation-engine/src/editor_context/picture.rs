@@ -43,15 +43,17 @@ impl WindowPicture {
     }
 
     pub fn file(&self) -> Option<FileKind> {
-        let mut seen: BTreeMap<String, (usize, FileKind)> = BTreeMap::new();
-        let words = self.lines.iter().filter(|line| self.is_frame(line)).flat_map(|l| &l.words);
-        for (name, kind) in words.filter_map(|word| file_kind::file_name(word)) {
-            seen.entry(name).or_insert((0, kind)).0 += 1;
+        let mut rows_naming: BTreeMap<String, (usize, FileKind)> = BTreeMap::new();
+        for line in self.lines.iter().filter(|line| self.is_frame(line)) {
+            let names: BTreeMap<String, FileKind> =
+                line.words.iter().filter_map(|word| file_kind::file_name(word)).collect();
+            for (name, kind) in names {
+                rows_naming.entry(name).or_insert((0, kind)).0 += 1;
+            }
         }
-        let kinds: Vec<(usize, FileKind)> = seen.into_values().collect();
-        let (most, kind) = *kinds.iter().max_by_key(|(count, _)| *count)?;
-        let undisputed = kinds.iter().all(|(count, other)| *other == kind || *count < most);
-        undisputed.then_some(kind)
+        let mut in_tab_and_path = rows_naming.into_values().filter(|(rows, _)| *rows >= 2);
+        let (_, kind) = in_tab_and_path.next()?;
+        in_tab_and_path.next().is_none().then_some(kind)
     }
 
     pub fn placement(&self) -> Option<Placement> {
@@ -132,19 +134,35 @@ mod tests {
     }
 
     #[test]
-    fn the_file_comes_from_the_tab_and_not_from_the_text() {
-        let window = picture(&[(TAB, "main.rs x"), (BODY, "see notes.md and plan.md")]);
-        assert_eq!(window.file(), Some(FileKind::Code));
-        assert_eq!(picture(&[(BODY, "see main.rs")]).file(), None);
-        assert_eq!(picture(&[]).file(), None);
+    fn the_file_named_in_its_tab_and_its_path_is_the_open_one() {
+        let open = [(TAB, "main.rs notes.md"), (TAB + 30, "src > main.rs")];
+        assert_eq!(picture(&open).file(), Some(FileKind::Code));
+        let open = [(TAB, "main.rs notes.md"), (TAB + 30, "docs > notes.md")];
+        assert_eq!(picture(&open).file(), Some(FileKind::Prose));
     }
 
     #[test]
-    fn among_several_tabs_the_most_named_file_wins() {
-        let open = picture(&[(TAB, "main.rs notes.md"), (TAB + 30, "src > main.rs")]);
-        assert_eq!(open.file(), Some(FileKind::Code));
-        assert_eq!(picture(&[(TAB, "main.rs notes.md")]).file(), None);
-        assert_eq!(picture(&[(TAB, "main.rs lib.rs")]).file(), Some(FileKind::Code));
+    fn other_tabs_never_stand_in_for_an_open_file_of_unknown_kind() {
+        for tabs in [
+            "main.rs",
+            "main.rs Untitled-1",
+            "main.rs lib.rs Untitled-1",
+            "main.rs lib.rs LICENSE",
+            "mod.rs mod.rs Settings",
+        ] {
+            assert_eq!(picture(&[(TAB, tabs)]).file(), None, "{tabs}");
+            let with_path = [(TAB, tabs), (TAB + 30, "docs > LICENSE")];
+            assert_eq!(picture(&with_path).file(), None, "{tabs}");
+        }
+    }
+
+    #[test]
+    fn names_in_the_text_or_two_repeated_names_decide_nothing() {
+        let text = [(TAB, "main.rs"), (BODY, "see main.rs"), (BODY + 30, "and main.rs")];
+        assert_eq!(picture(&text).file(), None);
+        let split = [(TAB, "main.rs notes.md"), (TAB + 30, "main.rs notes.md")];
+        assert_eq!(picture(&split).file(), None);
+        assert_eq!(picture(&[]).file(), None);
     }
 
     #[test]

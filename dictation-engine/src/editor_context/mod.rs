@@ -11,7 +11,7 @@ use tracing::debug;
 use crate::context::{ContextTarget, FocusedField};
 use crate::platform;
 use crate::window_detect::AppCategory;
-use file_kind::FileKind;
+use file_kind::{FileKind, TitleFile};
 use picture::WindowPicture;
 use placement::Placement;
 
@@ -69,11 +69,15 @@ impl EditorReader {
 
 async fn read(field: &FocusedField, target: &ContextTarget, picture: bool) -> EditorContext {
     let before_cursor = tokio::time::timeout(CURSOR_TIMEOUT, field.before_caret(target.pid));
+    let title = file_kind::from_title(&target.class, &target.title);
     let known = EditorContext {
-        file: file_kind::from_title(&target.class, &target.title),
+        file: match title {
+            TitleFile::Open(kind) => kind,
+            TitleFile::NotShown => None,
+        },
         placement: before_cursor.await.ok().flatten().as_deref().map(Placement::after),
     };
-    if known.file.is_some() || !picture {
+    if title != TitleFile::NotShown || !picture {
         return known;
     }
     match platform::read_window_picture(target.area.as_deref()).await {
@@ -117,15 +121,19 @@ mod tests {
     #[tokio::test]
     async fn the_file_name_alone_drops_the_period_in_code() {
         let reader = EditorReader::new(true, false);
-        let reading = reader.start(AppCategory::Editor, editor("main.rs - parser")).unwrap();
+        let reading = reader
+            .start(AppCategory::Editor, editor("main.rs - parser - Visual Studio Code"))
+            .unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), "Rename the parser function");
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn an_editor_that_shows_nothing_leaves_the_text() {
+    async fn an_open_file_of_unknown_kind_leaves_the_text() {
         let reader = EditorReader::new(true, true);
-        let reading = reader.start(AppCategory::Editor, editor("Welcome")).unwrap();
+        let reading = reader
+            .start(AppCategory::Editor, editor("LICENSE - next.js - Visual Studio Code"))
+            .unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), SPOKEN);
     }
 
@@ -151,7 +159,8 @@ mod tests {
     #[test]
     fn the_picture_fills_only_what_is_missing() {
         let tsv = "1\t1\t0\t0\t0\t0\t0\t0\t1600\t1000\t-1\t\n\
-                   5\t1\t1\t1\t1\t1\t10\t20\t40\t15\t90\tmain.rs\n";
+                   5\t1\t1\t1\t1\t1\t10\t20\t40\t15\t90\tmain.rs\n\
+                   5\t1\t1\t1\t2\t1\t10\t50\t40\t15\t90\tmain.rs\n";
         let unnamed = EditorContext { file: None, placement: Some(Placement::MidSentence) };
         assert_eq!(unnamed.or_from_picture(tsv).format(SPOKEN), "rename the parser function");
         let named = EditorContext { file: Some(FileKind::Prose), placement: None };

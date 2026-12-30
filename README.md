@@ -47,7 +47,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in context biasing:** with `enable_context_biasing = true`, the daemon reads unusual words from the window you dictate into and uses them on your machine only. They are not sent to OpenAI or to an LLM as hints. A word you dictate can take its on-screen spelling, and that text goes wherever your dictated text goes (see [Context biasing](#context-biasing)).
-- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title names no known file and `grim` and `tesseract` are installed, it also takes a picture of that window and reads it with `tesseract`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
+- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open and `grim` and `tesseract` are installed, it also takes a picture of that window and reads it with `tesseract`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
@@ -66,7 +66,7 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
-- `grim` and `tesseract` with its English data, to read the file name from a picture of a [code editor](#code-editors) window when its title does not name one
+- `grim` and `tesseract` with its English data, to read the file name from a picture of a [code editor](#code-editors) window when its title does not show it
 - `wl-clipboard` to paste text into windows that take no input-method text, and, if you turn that on, to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
 - Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
@@ -642,14 +642,14 @@ In an app of the editor category, the daemon fits the final text to the open fil
 | Code file, new line or start of a comment | `Rename the parser function` |
 | Code file, in the middle of a line, after `// TODO: first ` | `rename the parser function` |
 | Code file, cursor position not known | `Rename the parser function` |
-| No known file | `Rename the parser function.` |
+| Any other file, such as `LICENSE`, or no known file | `Rename the parser function.` |
 
 Text with more than one sentence keeps its periods. Only a plain capitalised first word becomes lowercase, so `I`, `API` and `HashMap` stay. A name you say first in the middle of a line, such as "Anna", becomes lowercase too.
 
-The daemon uses the first source that names the file:
+The daemon uses the first source that shows which file is open:
 
-1. The window title. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
-2. A picture of the window, if `grim` and `tesseract` are installed. This is best effort. It reads the file name from the tabs or the status bar, and the cursor position from the status bar and the line numbers.
+1. The window title, read at the place where VS Code, VSCodium, Cursor, Zed, Sublime Text and Neovide put the file. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
+2. A picture of the window, if `grim` and `tesseract` are installed. This is best effort. It accepts a file name only if the name stands in two rows at the edge of the window, such as the tab and the path below it. It reads the cursor position from the status bar and the line numbers.
 
 It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, the text stays as it is.
 

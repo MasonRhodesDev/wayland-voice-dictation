@@ -620,7 +620,7 @@
         {
           "id": "editor_window_picture",
           "label": "Editor Window Picture",
-          "description": "When the title of a code editor names no known file, take a picture of its window and read the file name from it. Needs grim and tesseract. The picture stays in memory on this machine and is never saved. Works only while Editor Context is on.",
+          "description": "When the title of a code editor does not show which file is open, take a picture of its window and read the file name from it. Needs grim and tesseract. The picture stays in memory on this machine and is never saved. Works only while Editor Context is on.",
           "type": "boolean",
           "default": true,
           "ui_widget": "toggle"
