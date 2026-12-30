@@ -594,4 +594,83 @@ mod tests {
         let got = extract(&["recieve_data"], 10);
         assert!(got.is_empty(), "{got:?}");
     }
+
+    struct FakeRandom(u64);
+
+    impl FakeRandom {
+        fn next(&mut self) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize
+        }
+
+        fn base64(&mut self, len: usize) -> String {
+            const ALPHABET: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            (0..len).map(|_| char::from(ALPHABET[self.next() % ALPHABET.len()])).collect()
+        }
+
+        fn base64_lines(&mut self, lines: usize, width: usize, last: usize) -> String {
+            let mut rows: Vec<String> = (0..lines).map(|_| self.base64(width)).collect();
+            rows.push(format!("{}==", self.base64(last)));
+            rows.join("\n")
+        }
+    }
+
+    fn screens_that_share(samples: usize, screen: impl Fn(&mut FakeRandom) -> String) -> usize {
+        let mut random = FakeRandom(7);
+        (0..samples)
+            .filter(|_| {
+                let words = ContextWords::new(extract(&[&screen(&mut random)], 100));
+                !words.shareable_glossary().is_empty()
+            })
+            .count()
+    }
+
+    #[test]
+    fn pieces_of_encoded_secrets_are_never_shared() {
+        type Screen = fn(&mut FakeRandom) -> String;
+        let screens: &[(&str, usize, Screen)] = &[
+            ("bare 40", 1000, |r| r.base64(40)),
+            ("bare 44", 1000, |r| format!("{}=", r.base64(43))),
+            ("bare 24", 1000, |r| format!("{}==", r.base64(22))),
+            ("assignment", 1000, |r| format!("SECRET_KEY={}", r.base64(40))),
+            ("double quotes", 1000, |r| format!("SECRET_KEY=\"{}\"", r.base64(40))),
+            ("json", 1000, |r| format!("{{\"secret\": \"{}\"}}", r.base64(40))),
+            ("wrapped by the terminal", 1000, |r| {
+                format!("SECRET_KEY={}\n{}", r.base64(6), r.base64(34))
+            }),
+            ("key file", 100, |r| r.base64_lines(25, 64, 18)),
+            ("indented key file", 100, |r| r.base64_lines(25, 64, 18).replace('\n', "\n    ")),
+            ("key file cut by the text window", 100, |r| {
+                format!("{}\n{}", r.base64(9), r.base64_lines(10, 64, 18))
+            }),
+        ];
+        let leaks: Vec<(&str, usize)> = screens
+            .iter()
+            .map(|(name, samples, screen)| (*name, screens_that_share(*samples, screen)))
+            .filter(|(_, leaked)| *leaked > 0)
+            .collect();
+        assert!(leaks.is_empty(), "{leaks:?}");
+    }
+
+    #[test]
+    fn long_paths_and_names_next_to_plain_text_are_kept() {
+        let screen = "./project/crates/dictation/src/context/hotword_trie\n\
+                      wayland-voice-dictation-hyprctl-helper\nkubectl\nrun chezmoi";
+        let t = extract(&[screen], 10);
+        let t = texts(&t);
+        for word in ["hotword_trie", "wayland-voice-dictation-hyprctl-helper", "kubectl", "chezmoi"]
+        {
+            assert!(t.contains(&word), "{word} is missing from {t:?}");
+        }
+    }
+
+    #[test]
+    fn words_around_an_encoded_secret_are_kept() {
+        let secret = FakeRandom(3).base64(40);
+        let screen = format!("run kubectl apply\nexport SECRET_KEY=\"{secret}\" && hyprctl reload");
+        let got = extract(&[&screen], 10);
+        assert!(texts(&got).contains(&"kubectl"), "{got:?}");
+        assert!(texts(&got).contains(&"hyprctl"), "{got:?}");
+    }
 }
