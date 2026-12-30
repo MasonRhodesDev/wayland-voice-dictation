@@ -16,5 +16,5 @@ wait_for_surfaces 1 C
 grim -o C /out/returned-1.png
 sleep 0.4
 grim -o C /out/returned-2.png
-[ -s /out/returned-2.png ] && [ "$(md5sum < /out/returned-1.png)" != "$(md5sum < /out/returned-2.png)" ] || die "the overlay on monitor C does not move"
+[ -s /out/returned-1.png ] && [ -s /out/returned-2.png ] && [ "$(md5sum < /out/returned-1.png)" != "$(md5sum < /out/returned-2.png)" ] || die "the overlay on monitor C does not move"
 pass "the overlay is back on monitor C in the same process"

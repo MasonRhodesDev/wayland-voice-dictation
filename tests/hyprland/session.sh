@@ -2,11 +2,11 @@ export XDG_RUNTIME_DIR=/run/user/0
 mkdir -p -m 700 $XDG_RUNTIME_DIR
 echo 'hl.monitor({ output = "", mode = "1280x720@60", position = "auto-right", scale = "1" })' > /tmp/hyprland.lua
 
-die() { echo "FAIL: $*"; save_logs; exit 1; }
+die() { echo "FAIL: $*"; save_logs; hyprctl layers -j > /out/layers.json; ps -eo pid,ppid,etimes,args > /out/processes.txt; exit 1; }
 save_logs() { cp /tmp/*.log $XDG_RUNTIME_DIR/hypr/*/hyprland.log /out/ 2>/dev/null; }
 
 wait_for_socket() {
-  for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$1" ] && return; sleep 0.1; done
+  for _ in $(seq 300); do [ -S "$XDG_RUNTIME_DIR/$1" ] && return; sleep 0.1; done
   die "no compositor on $1"
 }
 
@@ -38,7 +38,7 @@ wait_for_surfaces() {
 
 start_daemon() {
   RUST_LOG=info dbus-run-session -- /bin-under-test/voice-dictation daemon > /tmp/daemon.log 2>&1 &
-  for _ in $(seq 60); do PID=$(pgrep -x voice-dictation) && break; sleep 0.5; done
+  for _ in $(seq 60); do PID=$(pgrep -o -x voice-dictation) && break; sleep 0.5; done
   [ -n "$PID" ] || die "the daemon did not start"
   wait_for_surfaces $(hyprctl monitors -j | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
   sleep 4
@@ -54,7 +54,7 @@ print(sum(l["pid"] == int(sys.argv[1]) for m in wanted if m in layers for v in l
 leaked_files() { ls -l /proc/$PID/fd | grep -c '/dev/shm.*deleted'; }
 
 report() {
-  [ "$(pgrep -x voice-dictation)" = "$PID" ] || die "$1: the daemon with pid $PID is gone"
+  [ "$(pgrep -o -x voice-dictation)" = "$PID" ] || die "$1: the daemon with pid $PID is gone"
   overlay_surfaces
   echo "$1: pid $PID, $SURFACES overlay surfaces, $(leaked_files) deleted /dev/shm files, $(ls /proc/$PID/fd | wc -l) open files, $(awk '/VmRSS/{print $2}' /proc/$PID/status) kB"
 }

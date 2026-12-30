@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.9.0
+Version:        0.9.1
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -83,6 +83,15 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.9.1-1
+- The daemon no longer collects open files, and no longer crashes from
+  that, while a monitor drops out and returns behind a hidden overlay.
+- A monitor that returns gets its overlay without a restart of the daemon.
+- The overlay no longer hangs after the screen was off or a monitor was
+  unplugged.
+- An idle daemon waits for the next event instead of polling.
+- zbus and zvariant close RUSTSEC-2026-0740 and RUSTSEC-2026-0741.
+
 * Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.9.0-1
 - New command mode rewrites the selected text from a spoken instruction
   with an LLM you choose. It works only on Hyprland and is off until you
