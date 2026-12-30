@@ -15,7 +15,7 @@ correction = ["dictation-engine/correction"]
 dictation-engine = { path = "dictation-engine", default-features = false }
 correction-engine = { path = "correction-engine" }
 test-loop-ui = { path = "test-loop-ui" }
-schema-tui = { git = "https://github.com/MasonRhodesDev/schema-tui.git", rev = "90bf1526f31cf20852b9c02fb3d17c94746fc425" }
+schema-tui = { git = "https://github.com/MasonRhodesDev/schema-tui.git", rev = "24259905603ec2b9bfd85508bd31f2c24a2ea0bb" }
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true }
 serde_json = { workspace = true }

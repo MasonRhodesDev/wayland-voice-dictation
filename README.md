@@ -587,7 +587,7 @@ chat = "formal"
 terminal = "literal"
 ```
 
-Write `overrides` as one string of comma-separated `app=category` pairs. `voice-dictation config` saves it as a string, so if you wrote a TOML table there, changing any setting in the editor replaces the table with an empty string and your overrides are lost. The daemon logs a warning and ignores an entry with an unknown category, and an unknown style name, and the rest of the config still loads.
+Write `overrides` as one string of comma-separated `app=category` pairs. A TOML table also works. `voice-dictation config` keeps the table in the file but cannot open it for editing. The daemon logs a warning and ignores an entry with an unknown category, and an unknown style name, and the rest of the config still loads.
 
 When you confirm, the daemon:
 
