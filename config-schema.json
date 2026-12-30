@@ -394,7 +394,7 @@
         {
           "id": "endpoint",
           "label": "Endpoint",
-          "description": "Full chat completions URL for openai_compatible, for example http://localhost:11434/v1/chat/completions for a local Ollama.",
+          "description": "Full chat completions URL for openai_compatible, for example http://localhost:11434/v1/chat/completions for a local Ollama. LLM Formatting uses it too.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"
@@ -402,7 +402,7 @@
         {
           "id": "model",
           "label": "Model",
-          "description": "Model name sent to the openai_compatible endpoint.",
+          "description": "Model name sent to the openai_compatible endpoint. LLM Formatting uses it too.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"
@@ -410,7 +410,7 @@
         {
           "id": "api_key_env",
           "label": "API Key Variable",
-          "description": "Name of an environment variable that holds a bearer token for the endpoint. Empty sends no Authorization header. The key itself never goes in this file.",
+          "description": "Name of an environment variable that holds a bearer token for the endpoint. Empty sends no Authorization header. The key itself never goes in this file. LLM Formatting uses it too.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"

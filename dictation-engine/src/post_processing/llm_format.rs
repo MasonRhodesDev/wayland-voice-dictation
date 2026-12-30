@@ -499,8 +499,8 @@ mod tests {
     fn layout_the_input_already_has_is_kept() {
         let ok = |i: &str, r: &str| accept_format(i, r, &[], allowance(1));
         assert!(ok(
-            "um the aws-agent-tools repo isn't ready",
-            "The aws-agent-tools repo isn't ready."
+            "um the cloud-build-tools repo isn't ready",
+            "The cloud-build-tools repo isn't ready."
         )
         .is_ok());
         assert!(ok("line one\nline two", "Line one.\nLine two.").is_ok());
@@ -703,8 +703,8 @@ mod tests {
                 false,
             ),
             (
-                "Hey, can your check whether the Nova job is healthy? I mean the llm job.",
-                "Can you check whether the Nova job is healthy? I meant the llm job.",
+                "Hey, can your check whether the batch job is healthy? I mean the llm job.",
+                "Can you check whether the batch job is healthy? I meant the llm job.",
                 false,
             ),
             (
@@ -738,9 +738,9 @@ mod tests {
 
     #[test]
     fn dictionary_terms_are_found_by_surface_form() {
-        let terms = vec!["jwks".to_string(), "aws-agent-tools".to_string()];
-        let text = "use JWKS, jwks and JWKSet with aws-agent-tools";
-        assert_eq!(protected_terms(text, &terms), vec!["JWKS", "jwks", "aws-agent-tools"]);
+        let terms = vec!["jwks".to_string(), "cloud-build-tools".to_string()];
+        let text = "use JWKS, jwks and JWKSet with cloud-build-tools";
+        assert_eq!(protected_terms(text, &terms), vec!["JWKS", "jwks", "cloud-build-tools"]);
         assert_eq!(count_exact(text, "JWKS"), 1);
         assert_eq!(count_exact("(JWKS).", "JWKS"), 1);
         assert_eq!(term_surfaces("naïve café", "CAFÉ"), vec!["café"]);
