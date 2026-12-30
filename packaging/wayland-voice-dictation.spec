@@ -34,6 +34,8 @@ Requires:       pipewire
 Requires:       onnxruntime
 Recommends:     playerctl
 Recommends:     wl-clipboard
+Suggests:       grim
+Suggests:       tesseract
 
 %description
 Offline voice dictation daemon for Hyprland (and other Wayland compositors)

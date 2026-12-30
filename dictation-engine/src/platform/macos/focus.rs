@@ -58,4 +58,8 @@ impl FocusTarget {
     pub fn pid(&self) -> Option<u32> {
         u32::try_from(self.pid).ok()
     }
+
+    pub fn area(&self) -> Option<&str> {
+        None
+    }
 }

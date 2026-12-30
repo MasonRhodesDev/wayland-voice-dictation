@@ -257,6 +257,8 @@ impl Default for AppearanceConfig {
 #[serde(default)]
 pub struct AppStylesConfig {
     pub overrides: AppOverrides,
+    pub editor_context: bool,
+    pub editor_window_picture: bool,
     pub terminal: String,
     pub editor: String,
     pub chat: String,
@@ -269,6 +271,8 @@ impl Default for AppStylesConfig {
     fn default() -> Self {
         Self {
             overrides: AppOverrides::default(),
+            editor_context: true,
+            editor_window_picture: true,
             terminal: "formal".to_string(),
             editor: "literal".to_string(),
             chat: "casual".to_string(),
@@ -490,6 +494,7 @@ mod tests {
         assert_eq!(cfg.app_styles.chat, "formal");
         assert_eq!(cfg.app_styles.overrides, AppOverrides::List("obsidian=editor".into()));
         assert_eq!(cfg.app_styles.editor, AppStylesConfig::default().editor);
+        assert!(cfg.app_styles.editor_context && cfg.app_styles.editor_window_picture);
         assert_eq!(cfg.daemon, DaemonConfig::default());
     }
 

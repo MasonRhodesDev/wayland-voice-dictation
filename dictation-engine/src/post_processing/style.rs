@@ -45,7 +45,7 @@ impl WritingStyle {
     }
 }
 
-fn strip_single_sentence_period(text: &str) -> String {
+pub(crate) fn strip_single_sentence_period(text: &str) -> String {
     let trimmed = text.trim_end();
     let Some(body) = trimmed.strip_suffix('.') else {
         return text.to_string();

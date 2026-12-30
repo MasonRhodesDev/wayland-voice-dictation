@@ -7,6 +7,7 @@ pub struct FocusTarget {
     class: String,
     title: String,
     pid: Option<u32>,
+    area: Option<String>,
 }
 
 impl FocusTarget {
@@ -40,7 +41,9 @@ impl FocusTarget {
         let pid =
             value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|&pid| pid != 0);
 
-        Some(Self { address, class, title, pid })
+        let area = window_area(&value["at"], &value["size"]);
+
+        Some(Self { address, class, title, pid, area })
     }
 
     pub async fn refocus(&self) -> Result<()> {
@@ -77,6 +80,16 @@ impl FocusTarget {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
+
+    pub fn area(&self) -> Option<&str> {
+        self.area.as_deref()
+    }
+}
+
+fn window_area(at: &serde_json::Value, size: &serde_json::Value) -> Option<String> {
+    let (x, y) = (at[0].as_i64()?, at[1].as_i64()?);
+    let (width, height) = (size[0].as_u64()?, size[1].as_u64()?);
+    (width > 0 && height > 0).then(|| format!("{x},{y} {width}x{height}"))
 }
 
 #[cfg(test)]
@@ -93,6 +106,22 @@ mod tests {
         assert_eq!(target.class(), "firefox");
         assert_eq!(target.title(), "Mozilla Firefox");
         assert_eq!(target.pid(), Some(4242));
+    }
+
+    #[test]
+    fn the_area_covers_the_window_on_any_monitor() {
+        let area =
+            |json: &str| FocusTarget::from_active_window(json).unwrap().area().map(str::to_string);
+        assert_eq!(
+            area(r#"{"address": "0x1", "class": "code", "at": [-1920, 40], "size": [1280, 720]}"#)
+                .as_deref(),
+            Some("-1920,40 1280x720")
+        );
+        assert_eq!(
+            area(r#"{"address": "0x1", "class": "code", "at": [0, 0], "size": [0, 0]}"#),
+            None
+        );
+        assert_eq!(area(r#"{"address": "0x1", "class": "code"}"#), None);
     }
 
     #[test]

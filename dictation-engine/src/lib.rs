@@ -18,6 +18,7 @@ pub mod ctc_direct_engine;
 pub mod ctc_engine;
 pub mod ctc_features;
 pub mod debug_audio;
+mod editor_context;
 pub mod engine;
 mod engine_load;
 pub mod hotword_trie;
@@ -45,6 +46,7 @@ use control::{
     relay_unheld, CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState, HoldTimer,
 };
 use dictation_config::{Config, DaemonConfig};
+use editor_context::{EditorReader, EditorReading};
 use engine_load::EngineLoad;
 use idle_wait::{time_until_release, IdleEvent};
 use model_selector::{EngineOptions, ModelSpec, Provider};
@@ -63,6 +65,7 @@ struct RecordingSession {
     #[allow(dead_code)]
     start_time: Instant,
     engine: Arc<dyn StreamingEngine>,
+    editor_reading: Option<EditorReading>,
 }
 
 fn confirms_session(session: Option<&RecordingSession>, confirm: DaemonCommand) -> bool {
@@ -80,6 +83,7 @@ fn context_target(
         class: window.class().to_string(),
         title: window.title().to_string(),
         pid: window.pid(),
+        area: window.area().map(str::to_string),
     })
 }
 
@@ -814,6 +818,10 @@ async fn daemon() -> Result<()> {
         };
         info!("Context biasing is enabled but stays off: {reason}");
     }
+    let editor_reader = EditorReader::new(
+        config.app_styles.editor_context,
+        config.app_styles.editor_window_picture,
+    );
     let mut context_gathering: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut recent = RecentUtterances::new(config.daemon.recent_utterances);
@@ -1173,6 +1181,10 @@ async fn daemon() -> Result<()> {
                                 session_profile.category.name(),
                                 session_profile.style.name()
                             );
+                            let editor_reading = editor_reader.start(
+                                session_profile.category,
+                                context_target(command_selection.as_deref(), focus_target.as_ref()),
+                            );
                             preview_engine = Some(Arc::clone(&engine));
                             health_state.engine_healthy.store(true, Ordering::Relaxed);
                             engine_stopped_at = None;
@@ -1194,6 +1206,7 @@ async fn daemon() -> Result<()> {
                                 command_selection,
                                 start_time: Instant::now(),
                                 engine: Arc::clone(&session_engine),
+                                editor_reading,
                             });
 
                             let _ = cancel_tx.send(CaptureEnd::Running);
@@ -1695,6 +1708,12 @@ async fn daemon() -> Result<()> {
                     let processed_result = session_profile
                         .style
                         .finish(&run_final_pipeline(pipeline, &preview_text).await);
+                    let editor_reading =
+                        session.as_mut().and_then(|session| session.editor_reading.take());
+                    let processed_result = match editor_reading {
+                        Some(reading) => reading.settle().await.format(&processed_result),
+                        None => processed_result,
+                    };
 
                     if preview_text != processed_result {
                         info!("[Final] Processed: '{}'", processed_result);
@@ -2389,6 +2408,7 @@ mod session_tests {
                 command_selection: Some("selected text".into()),
                 start_time: Instant::now(),
                 engine: Arc::new(ScriptedEngine::answering("")),
+                editor_reading: None,
             });
             let until_cancelled = |mut end: tokio::sync::watch::Receiver<CaptureEnd>| async move {
                 let _ = end.wait_for(|end| *end != CaptureEnd::Running).await;
@@ -2450,6 +2470,7 @@ mod command_session_tests {
                 command_selection: selection.map(str::to_string),
                 start_time: Instant::now(),
                 engine: Arc::new(ScriptedEngine::answering("")),
+                editor_reading: None,
             };
             let (reply, mut answer) = control::CommandReply::new();
             let confirm = DaemonCommand::ConfirmCommand(reply);
