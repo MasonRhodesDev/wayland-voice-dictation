@@ -139,10 +139,8 @@ impl ContextGatherer {
                 return;
             };
             let count = words.len();
-            let texts: Vec<String> = words.texts().into_iter().map(str::to_string).collect();
             if session.publish(words) {
                 info!("Context biasing: {} words from {:?}", count, kinds);
-                debug!("Context words: {:?}", texts);
             }
         }))
     }

@@ -31,7 +31,7 @@ impl FocusTarget {
         Some(target)
     }
 
-    fn from_active_window(json: &str) -> Option<Self> {
+    pub(crate) fn from_active_window(json: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(json).ok()?;
 
         let address = value["address"].as_str()?.to_string();

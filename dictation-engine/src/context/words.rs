@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use harper_core::spell::{Dictionary, MutableDictionary};
@@ -73,11 +74,14 @@ const CREDENTIAL_PREFIXES: &[&str] = &[
     "xoxp-",
     "xoxr-",
     "xoxs-",
+    "whsec_",
 ];
 
 const CLOUD_KEY_ID_PREFIXES: &[&str] = &["AKIA", "ASIA"];
 
 const MIN_SHARED_PART: usize = 3;
+
+const MIN_ENCODED_RUN: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextWord {
@@ -128,10 +132,6 @@ impl ContextWords {
         self.words.iter()
     }
 
-    pub fn texts(&self) -> Vec<&str> {
-        self.words.iter().map(|w| w.text.as_str()).collect()
-    }
-
     pub fn hotwords(&self) -> Vec<String> {
         self.words.iter().filter(|w| w.rare).map(|w| w.spoken.clone()).collect()
     }
@@ -165,10 +165,10 @@ pub fn extract(sources: &[&str], cap: usize) -> Vec<ContextWord> {
         if out.len() >= cap {
             break;
         }
-        let source = bounded(source);
+        let source = without_encoded_runs(bounded(source));
 
         let mut found: HashMap<String, (ContextWord, usize, usize)> = HashMap::new();
-        for (pos, token) in tokens(source).enumerate() {
+        for (pos, token) in tokens(&source).enumerate() {
             let key = normalize(token);
             if seen.contains(&key) || rejected.contains(&key) {
                 continue;
@@ -210,6 +210,40 @@ fn bounded(s: &str) -> &str {
         start += 1;
     }
     &s[start..]
+}
+
+fn without_encoded_runs(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut copied = 0;
+    for group in encoding_runs(text).chunk_by(|a, b| continues_run(&text[a.end..b.start])) {
+        if group.iter().any(|run| looks_encoded(&text[run.clone()])) {
+            kept.push_str(&text[copied..group[0].start]);
+            copied = group[group.len() - 1].end;
+        }
+    }
+    kept.push_str(&text[copied..]);
+    kept
+}
+
+fn encoding_runs(text: &str) -> Vec<Range<usize>> {
+    let in_run = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-');
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (at, c) in text.char_indices().filter(|(_, c)| in_run(*c)) {
+        match runs.last_mut() {
+            Some(run) if run.end == at => run.end += c.len_utf8(),
+            _ => runs.push(at..at + c.len_utf8()),
+        }
+    }
+    runs
+}
+
+fn continues_run(gap: &str) -> bool {
+    gap.contains(['\n', '\\'])
+        && gap.chars().all(|c| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '\\' | ','))
+}
+
+fn looks_encoded(run: &str) -> bool {
+    run.len() >= MIN_ENCODED_RUN && churns_like_random(run)
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -301,7 +335,7 @@ fn shape(c: char) -> CharShape {
 fn churns_like_random(token: &str) -> bool {
     let mut changes = 0;
     let mut length = 0;
-    for chunk in token.split(['_', '-']) {
+    for chunk in token.split(|c: char| !c.is_alphanumeric()) {
         let shapes: Vec<CharShape> = chunk.chars().map(shape).collect();
         length += shapes.len();
         changes += shapes.windows(2).filter(|w| w[0] != w[1]).count();
@@ -534,6 +568,7 @@ mod tests {
         "sk-proj-FAKEexampleKEY",
         "glpat-FAKEnotAtoken",
         "npm_FAKEexample0token",
+        "whsec_FAKEexample",
         "xoxb-0000-FAKE-EXAMPLE",
         "AKIAIOSFODNN7EXAMPLE",
         "ASIAFAKEFAKEEXAMPLE0",
@@ -639,6 +674,8 @@ mod tests {
             ("wrapped by the terminal", 1000, |r| {
                 format!("SECRET_KEY={}\n{}", r.base64(6), r.base64(34))
             }),
+            ("json key file", 100, |r| r.base64_lines(25, 64, 18).replace('\n', "\\n")),
+            ("quoted lines", 100, |r| r.base64_lines(25, 64, 18).replace('\n', "\"\n\"")),
             ("key file", 100, |r| r.base64_lines(25, 64, 18)),
             ("indented key file", 100, |r| r.base64_lines(25, 64, 18).replace('\n', "\n    ")),
             ("key file cut by the text window", 100, |r| {

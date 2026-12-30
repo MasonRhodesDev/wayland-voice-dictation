@@ -809,9 +809,15 @@ async fn daemon() -> Result<()> {
             config.daemon.context_max_words, config.openai.keywords_from_context
         );
     } else if context_settings.enabled {
-        info!("Context biasing is enabled but no context source is available, so it stays off");
+        let reason = if context_settings.max_words == 0 {
+            "context_max_words is 0"
+        } else {
+            "no context source is available"
+        };
+        info!("Context biasing is enabled but stays off: {reason}");
     }
     let mut context_gathering: Option<tokio::task::JoinHandle<()>> = None;
+
     let mut recent = RecentUtterances::new(config.daemon.recent_utterances);
     if recent.keeps_audio() {
         info!(
@@ -2195,6 +2201,18 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_plain_dictation_reads_the_window_it_types_into() {
+        let window = platform::FocusTarget::from_active_window(
+            r#"{"address": "0x1", "class": "editor", "title": "hotword_trie.rs", "pid": 42}"#,
+        )
+        .unwrap();
+        let read = context_target(None, Some(&window)).unwrap();
+        assert_eq!((read.title.as_str(), read.pid), ("hotword_trie.rs", Some(42)));
+        assert!(context_target(Some("selected text"), Some(&window)).is_none());
+    }
 
     #[test]
     fn a_known_terminal_or_editor_stays_one_when_its_style_is_overridden() {
