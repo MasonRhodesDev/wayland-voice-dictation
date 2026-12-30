@@ -64,6 +64,7 @@ mod vocab;
 pub use error::{Error, Result};
 pub use execution::{ExecutionProvider, ModelConfig as ExecutionConfig};
 pub use parakeet::Parakeet;
+pub use model_tdt::greedy_search;
 pub use parakeet_tdt::ParakeetTDT;
 pub use timestamps::TimestampMode;
 pub use transcriber::*;

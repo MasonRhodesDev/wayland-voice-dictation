@@ -183,23 +183,13 @@ impl ParakeetTDTModel {
         let encoder_dim = encoder_out.shape()[1];
         let time_steps = encoder_out.shape()[2];
         let vocab_size = self.config.vocab_size;
-        let max_tokens_per_step = 10;
         let blank_id = vocab_size - 1;
 
         // States: (num_layers=2, batch=1, hidden_dim=640)
         let mut state_h = Array3::<f32>::zeros((2, 1, 640));
         let mut state_c = Array3::<f32>::zeros((2, 1, 640));
 
-        let mut tokens = Vec::new();
-        let mut frame_indices = Vec::new();
-        let mut durations = Vec::new();
-
-        let mut t = 0;
-        let mut emitted_tokens = 0;
-        let mut last_emitted_token = blank_id as i32;
-
-        // Frame-by-frame RNN-T/TDT greedy decoding
-        while t < time_steps {
+        greedy_search(time_steps, blank_id, |t, last_emitted_token| {
             // Get single encoder frame: slice [0, :, t] and reshape to [1, encoder_dim, 1]
             let frame = encoder_out.slice(ndarray::s![0, .., t]).to_owned();
             let frame_reshaped = frame
@@ -208,7 +198,7 @@ impl ParakeetTDTModel {
                 .to_owned();
 
             // Current token for prediction network
-            let targets = Array2::from_shape_vec((1, 1), vec![last_emitted_token])
+            let targets = Array2::from_shape_vec((1, 1), vec![last_emitted_token as i32])
                 .map_err(|e| Error::Model(format!("Failed to create targets: {e}")))?;
 
             // Run decoder_joint
@@ -270,32 +260,47 @@ impl ParakeetTDTModel {
                     )
                     .map_err(|e| Error::Model(format!("Failed to update state_c: {e}")))?;
                 }
-
-                tokens.push(token_id);
-                frame_indices.push(t);
-                durations.push(duration_step);
-                last_emitted_token = token_id as i32;
-                emitted_tokens += 1;
-
-                // Don't advance yet - try to emit more tokens from the same frame
-            } else {
-                // Blank token - advance frame pointer
-                // Duration prediction applies when we finally move to next frame after emitting tokens
-                if duration_step > 0 && emitted_tokens > 0 {
-                    t += duration_step;
-                } else {
-                    t += 1;
-                }
-                emitted_tokens = 0;
             }
 
-            // Safety check: if we've emitted too many tokens from the same frame, advance
-            if emitted_tokens >= max_tokens_per_step {
-                t += 1;
-                emitted_tokens = 0;
-            }
-        }
-
-        Ok((tokens, frame_indices, durations))
+            Ok((token_id, duration_step))
+        })
     }
+}
+
+const MAX_TOKENS_PER_FRAME: usize = 10;
+
+pub fn greedy_search(
+    time_steps: usize,
+    blank_id: usize,
+    mut predict: impl FnMut(usize, usize) -> Result<(usize, usize)>,
+) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    let mut tokens = Vec::new();
+    let mut frame_indices = Vec::new();
+    let mut durations = Vec::new();
+    let mut t = 0;
+    let mut tokens_on_frame = 0;
+
+    while t < time_steps {
+        let last_token = tokens.last().copied().unwrap_or(blank_id);
+        let (token, duration) = predict(t, last_token)?;
+        if token != blank_id {
+            tokens.push(token);
+            frame_indices.push(t);
+            durations.push(duration);
+            tokens_on_frame += 1;
+        } else {
+            if duration > 0 && tokens_on_frame > 0 {
+                t += duration;
+            } else {
+                t += 1;
+            }
+            tokens_on_frame = 0;
+        }
+        if tokens_on_frame >= MAX_TOKENS_PER_FRAME {
+            t += 1;
+            tokens_on_frame = 0;
+        }
+    }
+
+    Ok((tokens, frame_indices, durations))
 }
