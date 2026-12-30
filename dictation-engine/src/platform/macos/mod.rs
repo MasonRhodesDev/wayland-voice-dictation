@@ -19,7 +19,7 @@ use crate::platform::ImeProbeOptions;
 pub use super::no_tray::spawn_tray;
 pub use control::{daemon_exe, daemon_running, send_request, serve_control, ControlServer};
 pub use focus::FocusTarget;
-pub use keyboard::type_text_with_progress;
+pub(crate) use keyboard::type_text_with_progress;
 pub use media::{pause_media_if_playing, resume_media, PausedMedia};
 pub use permissions::{missing_permissions, request_permissions};
 #[cfg(feature = "tray")]
@@ -38,12 +38,26 @@ pub fn notify_ready() -> Result<()> {
     Ok(())
 }
 
+pub async fn notify_user(_message: &str) -> Result<()> {
+    anyhow::bail!("notifications are not supported on macOS yet")
+}
+
 pub fn notify_watchdog() -> Result<()> {
     Ok(())
 }
 
 pub fn copy_to_clipboard(_text: &str) -> Result<bool> {
     Ok(false)
+}
+
+const COMMAND_MODE_UNSUPPORTED: &str = "command mode is not supported on macOS yet";
+
+pub fn command_mode_problem() -> Option<String> {
+    Some(COMMAND_MODE_UNSUPPORTED.into())
+}
+
+pub async fn read_primary_selection() -> Result<String> {
+    anyhow::bail!(COMMAND_MODE_UNSUPPORTED)
 }
 
 pub fn audio_hotplug_dir() -> Option<&'static Path> {

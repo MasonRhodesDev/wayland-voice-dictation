@@ -105,6 +105,14 @@
           "ui_widget": "number_input"
         },
         {
+          "id": "incremental_finalize",
+          "label": "Incremental Finalization",
+          "description": "With a local model and the Silero VAD, transcribe each part of the recording once you pause for half a second, while you keep talking. Confirming then only has the last part left to transcribe. Off transcribes the whole recording after you confirm.",
+          "type": "boolean",
+          "default": false,
+          "ui_widget": "toggle"
+        },
+        {
           "id": "silence_threshold_db",
           "label": "Silence Threshold (dB)",
           "description": "Level in dBFS a buffer must exceed to count as sound. A session where nothing exceeds it is treated as no audio captured and types nothing. Also the speech threshold of the fallback VAD.",
@@ -121,6 +129,16 @@
           "description": "Duration in milliseconds to continue recording after stop command (captures final words that might otherwise be cut off)",
           "type": "number",
           "default": 750,
+          "min": 0,
+          "max": 2000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "min_hold_ms",
+          "label": "Push-to-Talk Minimum Hold",
+          "description": "A push-to-talk release (voice-dictation release) sooner than this many milliseconds after the press is an accidental tap, so the session is cancelled and nothing is typed. Toggle and confirm are not affected. Set to 0 to turn the check off.",
+          "type": "number",
+          "default": 250,
           "min": 0,
           "max": 2000,
           "ui_widget": "number_input"
@@ -357,22 +375,34 @@
       ]
     },
     {
-      "id": "llm_backend",
-      "title": "Local LLM Backend",
-      "description": "An OpenAI-compatible chat server for LLM Formatting, such as a llama.cpp server or Ollama. The default URL is this machine, so nothing leaves it unless you point the URL elsewhere.",
+      "id": "command_mode",
+      "title": "Command Mode",
+      "description": "The voice-dictation command verb rewrites the selected text from a spoken instruction and types the LLM reply over the selection. It is off by default. When invoked, the selected text, the transcribed instruction and a fixed system prompt are sent to the backend below, and nothing else.",
       "fields": [
         {
-          "id": "url",
-          "label": "Server URL",
-          "description": "Base URL, e.g. http://127.0.0.1:8080 (llama.cpp) or http://127.0.0.1:11434 (Ollama). /v1/chat/completions is appended unless the URL already ends with it.",
+          "id": "backend",
+          "label": "Backend",
+          "description": "off disables command mode. openai_compatible posts to a chat completions endpoint (llama.cpp server, Ollama, or any OpenAI compatible server). bedrock reuses the model, region and profile from LLM Correction.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["off", "openai_compatible", "bedrock"]
+          },
+          "default": "off",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "endpoint",
+          "label": "Endpoint",
+          "description": "Full chat completions URL for openai_compatible, for example http://localhost:11434/v1/chat/completions for a local Ollama.",
           "type": "string",
-          "default": "http://127.0.0.1:8080",
+          "default": "",
           "ui_widget": "text_input"
         },
         {
           "id": "model",
           "label": "Model",
-          "description": "Model name sent with each request. Ollama needs it; a llama.cpp server ignores it.",
+          "description": "Model name sent to the openai_compatible endpoint.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"
@@ -380,22 +410,42 @@
         {
           "id": "api_key_env",
           "label": "API Key Variable",
-          "description": "Name of an environment variable holding a bearer token for the server. Empty sends no token, which is right for local servers.",
+          "description": "Name of an environment variable that holds a bearer token for the endpoint. Empty sends no Authorization header. The key itself never goes in this file.",
           "type": "string",
           "default": "",
           "ui_widget": "text_input"
+        },
+        {
+          "id": "timeout_ms",
+          "label": "Timeout",
+          "description": "Milliseconds to wait for the rewrite. On timeout or any error the selection is left unchanged.",
+          "type": "number",
+          "default": 20000,
+          "min": 1000,
+          "max": 120000,
+          "ui_widget": "number_input"
+        },
+        {
+          "id": "max_selection_chars",
+          "label": "Max Selection",
+          "description": "Longest selection, in characters, that command mode sends. A longer selection is refused rather than cut.",
+          "type": "number",
+          "default": 4000,
+          "min": 100,
+          "max": 100000,
+          "ui_widget": "number_input"
         }
       ]
     },
     {
       "id": "llm_format",
       "title": "LLM Formatting",
-      "description": "Optional llm_format stage after the rule stages: the Local LLM Backend removes fillers and false starts and fixes punctuation and casing. On a timeout, an error, or a reply that adds or reorders a word, drops more than fillers, changes the layout, or changes a dictionary word, the rule-pipeline text is typed instead.",
+      "description": "Optional llm_format stage after the rule stages. It sends the final text of each dictation to the endpoint, model and API key variable set under Command Mode, whatever the Command Mode backend is, and removes fillers and false starts and fixes punctuation and casing. On a timeout, an error, or a reply that is more than a light edit, the text of the rule stages is typed instead.",
       "fields": [
         {
           "id": "enabled",
           "label": "Enabled",
-          "description": "Run the formatting stage for every engine whose Pipeline list is not 'none'. Off by default. When off, the stage never runs, even if a Pipeline list names it.",
+          "description": "Run the formatting stage for every engine whose Pipeline list is not 'none'. It needs Endpoint and Model under Command Mode. When off, the stage never runs, even if a Pipeline list names it.",
           "type": "boolean",
           "default": false,
           "ui_widget": "toggle"
@@ -413,7 +463,7 @@
         {
           "id": "max_dropped_words",
           "label": "Max Dropped Words",
-          "description": "How many words besides fillers (um, uh) and repeated words a reply may delete. A reply that deletes more, deletes a negation such as not or never, adds or reorders a word, or adds line breaks, tabs, quotes or markup, is discarded.",
+          "description": "How many words besides fillers (um, uh) and repeated words a reply may delete. A reply that deletes more, deletes a negation such as not or never, adds or reorders a word, or adds line breaks, tabs, quotes or markup is discarded.",
           "type": "number",
           "default": 1,
           "min": 0,
@@ -431,10 +481,124 @@
         {
           "id": "skip_categories",
           "label": "Skip Categories",
-          "description": "Comma-separated app categories that skip the stage: terminal, browser, editor, chat, general.",
+          "description": "Comma-separated app categories that skip the stage: terminal, editor, chat, browser, email, general. A category with the literal style skips it too.",
           "type": "string",
           "default": "terminal",
           "ui_widget": "text_input"
+        }
+      ]
+    },
+    {
+      "id": "appearance",
+      "title": "Appearance",
+      "description": "Overlay colors. By default the overlay follows the desktop, read from the freedesktop appearance portal on Linux and the system appearance on macOS. When the desktop reports nothing, the overlay is dark with white marks. Some desktops report no preference for their light style, GNOME among them, and stay dark under auto. Set color_scheme to light to force a light overlay. A custom dictation.slint follows these settings only if it declares the color-scheme and accent-color properties.",
+      "fields": [
+        {
+          "id": "color_scheme",
+          "label": "Color Scheme",
+          "description": "auto follows the desktop light or dark preference, and dark or light fixes it. A desktop that reports no preference stays dark under auto, so choose light to force a light overlay.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["auto", "dark", "light"]
+          },
+          "default": "auto",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "accent_color",
+          "label": "Accent Color",
+          "description": "Color of the spectrum bars, spinner and progress bar. auto uses the desktop accent color when there is one, none uses the text color, and a hex color such as #3584e4 fixes it.",
+          "type": "string",
+          "default": "auto",
+          "ui_widget": "text_input"
+        }
+      ]
+    },
+    {
+      "id": "app_styles",
+      "title": "App Styles",
+      "description": "The app focused when recording starts picks a category, and the category picks a writing style.",
+      "fields": [
+        {
+          "id": "overrides",
+          "label": "App Overrides",
+          "description": "Comma-separated app=category pairs that win over the built-in app list, e.g. 'obsidian=editor, com.apple.Notes=chat'. Write it as one string: this editor saves a string, so changing any setting replaces a TOML table here with an empty string. The app is a Linux window class (see 'hyprctl activewindow') or a macOS bundle id, matched case-insensitively. Categories: terminal, editor, chat, browser, email, general.",
+          "type": "string",
+          "default": "",
+          "ui_widget": "text_input"
+        },
+        {
+          "id": "terminal",
+          "label": "Terminal Style",
+          "description": "Writing style for terminal emulators. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "editor",
+          "label": "Editor Style",
+          "description": "Writing style for code editors such as VS Code, Zed and Xcode. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: literal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "literal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "chat",
+          "label": "Chat Style",
+          "description": "Writing style for chat apps such as Discord, Slack, Signal and Messages. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: casual.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "casual",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "browser",
+          "label": "Browser Style",
+          "description": "Writing style for web browsers. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "email",
+          "label": "Email Style",
+          "description": "Writing style for email clients such as Thunderbird and Mail. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
+        },
+        {
+          "id": "general",
+          "label": "General Style",
+          "description": "Writing style for every app outside the other categories. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",
+          "type": "enum",
+          "options_source": {
+            "type": "static",
+            "values": ["formal", "casual", "literal"]
+          },
+          "default": "formal",
+          "ui_widget": "dropdown"
         }
       ]
     }

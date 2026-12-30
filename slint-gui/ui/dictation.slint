@@ -1,5 +1,5 @@
 export component Dictation inherits Window {
-    in property <int> mode: 0;  // 0=hidden, 1=listening, 2=processing, 3=closing
+    in property <int> mode: 0;
 
     in property <[float]> spectrum: [0.3, 0.5, 0.8, 0.4, 0.6, 0.9, 0.3, 0.7];
     in property <string> text: "Listening...";
@@ -13,6 +13,14 @@ export component Dictation inherits Window {
 
     in property <float> closing-progress: 0.0;
 
+    in property <string> color-scheme: "dark";
+    in property <color> accent-color: transparent;
+
+    property <bool> light-scheme: color-scheme == "light";
+    property <color> surface: light-scheme ? #fafafa : #000000;
+    property <color> foreground: light-scheme ? #1e1e1e : #ffffff;
+    property <color> accent: accent-color.alpha > 0 ? accent-color : foreground;
+
     property <float> closing-radius: 10.0 * (1.0 - closing-progress);
     property <float> closing-alpha: 1.0 - closing-progress;
 
@@ -24,7 +32,7 @@ export component Dictation inherits Window {
     if mode == 1: Rectangle {
         width: 380px;
         height: 90px;
-        background: #000000.with_alpha(0.9 * fade);
+        background: surface.with_alpha(0.9 * fade);
         border-radius: 20px;
 
         VerticalLayout {
@@ -46,7 +54,7 @@ export component Dictation inherits Window {
                         Rectangle {
                             width: 6px;
                             height: 4px + value * 20px;
-                            background: white.with_alpha(fade);
+                            background: accent.with_alpha(fade);
                             border-radius: 3px;
                         }
                     }
@@ -55,7 +63,7 @@ export component Dictation inherits Window {
 
             Text {
                 text: pre-listening ? "Starting..." : root.text;
-                color: white.with_alpha(fade);
+                color: foreground.with_alpha(fade);
                 font-size: 16px;
                 horizontal-alignment: center;
                 overflow: elide;
@@ -67,7 +75,7 @@ export component Dictation inherits Window {
     if mode == 2: Rectangle {
         width: 60px;
         height: 60px;
-        background: #000000.with_alpha(0.9 * fade);
+        background: surface.with_alpha(0.9 * fade);
         border-radius: 30px;
 
         Rectangle {
@@ -82,7 +90,7 @@ export component Dictation inherits Window {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: white.with_alpha(fade * (0.3 + 0.7 * (i / 7)));
+                background: accent.with_alpha(fade * (0.3 + 0.7 * (i / 7)));
             }
         }
 
@@ -92,7 +100,7 @@ export component Dictation inherits Window {
             width: 32px;
             height: 3px;
             border-radius: 1.5px;
-            background: white.with_alpha(0.25 * fade);
+            background: foreground.with_alpha(0.25 * fade);
 
             Rectangle {
                 x: 0;
@@ -100,7 +108,7 @@ export component Dictation inherits Window {
                 width: parent.width * progress;
                 height: parent.height;
                 border-radius: parent.border-radius;
-                background: white.with_alpha(0.9 * fade);
+                background: accent.with_alpha(0.9 * fade);
             }
         }
     }
@@ -108,7 +116,7 @@ export component Dictation inherits Window {
     if mode == 3: Rectangle {
         width: 60px;
         height: 60px;
-        background: #000000.with_alpha(0.9 * closing-alpha);
+        background: surface.with_alpha(0.9 * closing-alpha);
         border-radius: 30px;
 
         Rectangle {
@@ -123,7 +131,7 @@ export component Dictation inherits Window {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: white.with_alpha(closing-alpha * (0.3 + 0.7 * (i / 7)));
+                background: accent.with_alpha(closing-alpha * (0.3 + 0.7 * (i / 7)));
             }
         }
     }

@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use tracing::{debug, warn};
 
-use dictation_config::{LlmBackendConfig, LlmCorrectionConfig, LlmFormatConfig};
+use dictation_config::LlmCorrectionConfig;
 
 use super::{
-    AcronymProcessor, FuzzyVocabularyProcessor, GrammarProcessor, LlmCorrectionProcessor,
-    LlmFormatProcessor, Pipeline, PunctuationProcessor, WordSubstitutionProcessor,
+    AcronymProcessor, CredentialCache, FuzzyVocabularyProcessor, GrammarProcessor,
+    LlmCorrectionProcessor, LlmFormatContext, LlmFormatProcessor, Pipeline, PunctuationProcessor,
+    WordSubstitutionProcessor,
 };
+use crate::chat_server::ChatServer;
 use crate::user_dictionary::UserDictionary;
-use crate::window_detect::AppCategory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -130,7 +131,7 @@ pub fn resolve_stages(
     let listed = parse_stage_list(config_override);
     let runs_nothing = listed.as_ref().is_some_and(Vec::is_empty);
     let mut chosen = listed.unwrap_or_else(|| declared.to_vec());
-    if switches.llm_format && !runs_nothing {
+    if !runs_nothing {
         chosen.push(Stage::LlmFormat);
     }
     ORDER.iter().copied().filter(|s| chosen.contains(s) && switches.allows(*s)).collect()
@@ -149,9 +150,8 @@ pub struct StageContext {
     pub user_dict: Option<Arc<UserDictionary>>,
     pub word_sub: Option<WordSubstitutionProcessor>,
     pub llm: Option<LlmCorrectionConfig>,
-    pub llm_backend: Option<LlmBackendConfig>,
-    pub llm_format: Option<LlmFormatConfig>,
-    pub category: AppCategory,
+    pub llm_credentials: CredentialCache,
+    pub llm_format: Option<LlmFormatContext>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,26 +184,31 @@ impl Pipeline {
                 Stage::Grammar => pipeline.add_processor(Box::new(GrammarProcessor::new())),
                 Stage::LlmCorrection => match &ctx.llm {
                     Some(cfg) if cfg.is_configured() => pipeline.add_processor(Box::new(
-                        LlmCorrectionProcessor::new(cfg.clone(), ctx.user_dict.clone()),
+                        LlmCorrectionProcessor::new(
+                            cfg.clone(),
+                            ctx.user_dict.clone(),
+                            ctx.llm_credentials.clone(),
+                        ),
                     )),
                     _ => warn!(
                         "pipeline: llm_correction listed but [llm_correction] model is not set; skipping"
                     ),
                 },
-                Stage::LlmFormat => match (&ctx.llm_backend, &ctx.llm_format) {
-                    (Some(backend), Some(cfg)) if backend.is_configured() => {
-                        pipeline.add_processor(Box::new(LlmFormatProcessor::new(
-                            backend.clone(),
-                            cfg.clone(),
-                            ctx.category,
+                Stage::LlmFormat => {
+                    let Some(format) = &ctx.llm_format else {
+                        debug!("pipeline: llm_format has no settings in this context");
+                        continue;
+                    };
+                    match ChatServer::resolve(&format.server) {
+                        Ok(server) => pipeline.add_processor(Box::new(LlmFormatProcessor::new(
+                            server,
+                            format.config.clone(),
+                            format.category,
                             ctx.user_dict.clone(),
-                        )))
+                        ))),
+                        Err(missing) => warn!("pipeline: llm_format needs {missing}; skipping"),
                     }
-                    (Some(_), Some(_)) => warn!(
-                        "pipeline: llm_format enabled but [llm_backend] url is not set; skipping"
-                    ),
-                    _ => debug!("pipeline: llm_format listed but no backend in this context"),
-                },
+                }
             }
         }
         pipeline
@@ -213,6 +218,9 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::post_processing::chat_mock;
+    use crate::window_detect::AppCategory;
+    use dictation_config::{CommandModeConfig, LlmFormatConfig};
 
     #[test]
     fn default_keyword_uses_engine_declaration() {
@@ -279,10 +287,17 @@ mod tests {
         );
     }
 
-    fn format_ctx(url: &str) -> StageContext {
+    fn format_ctx(endpoint: &str) -> StageContext {
         StageContext {
-            llm_backend: Some(LlmBackendConfig { url: url.into(), ..LlmBackendConfig::default() }),
-            llm_format: Some(LlmFormatConfig { enabled: true, ..LlmFormatConfig::default() }),
+            llm_format: Some(LlmFormatContext {
+                config: LlmFormatConfig { enabled: true, ..LlmFormatConfig::default() },
+                server: CommandModeConfig {
+                    endpoint: endpoint.into(),
+                    model: "m".into(),
+                    ..CommandModeConfig::default()
+                },
+                category: AppCategory::General,
+            }),
             ..StageContext::default()
         }
     }
@@ -300,7 +315,7 @@ mod tests {
 
     #[test]
     fn disabled_llm_format_sends_nothing_even_when_listed() {
-        let server = crate::post_processing::llm_client::mock::serve_reply("Changed.");
+        let server = chat_mock::serve_reply("Changed.");
         let stages = resolve_stages(
             LOCAL_MODEL_STAGES,
             Some("acronyms, llm_format"),
@@ -315,7 +330,7 @@ mod tests {
 
     #[test]
     fn none_sends_nothing_even_when_llm_format_is_on() {
-        let server = crate::post_processing::llm_client::mock::serve_reply("Changed.");
+        let server = chat_mock::serve_reply("Changed.");
         let on = StageSwitches { llm_format: true, ..StageSwitches::default() };
         let stages = resolve_stages(LOCAL_MODEL_STAGES, Some("none"), on);
         let pipeline =
@@ -338,11 +353,7 @@ mod tests {
 
         let on = StageSwitches { llm_format: true, ..switches };
         let stages = resolve_stages(LOCAL_MODEL_STAGES, None, on);
-        let server = crate::post_processing::llm_client::mock::serve(
-            500,
-            "{}".into(),
-            std::time::Duration::ZERO,
-        );
+        let server = chat_mock::serve(500, "{}".into(), std::time::Duration::ZERO);
         let out = Pipeline::from_stages(&stages, &format_ctx(&server.url), PipelinePass::Final)
             .process(input)
             .unwrap();

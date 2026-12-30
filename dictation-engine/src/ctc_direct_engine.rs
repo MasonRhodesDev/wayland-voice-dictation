@@ -8,7 +8,7 @@ use tracing::{debug, info};
 
 use crate::chunking::{transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult};
 use crate::ctc_features;
-use crate::engine::TranscriptionEngine;
+use crate::engine::{lock_model, TranscriptionEngine};
 use crate::hotword_trie::{self, HotwordTrie};
 
 const BLANK_TOKEN_ID: u32 = 1024;
@@ -95,8 +95,7 @@ impl CtcDirectEngine {
         let mask_value = ort::value::Value::from_array(attention_mask)?;
 
         let logits_2d = {
-            let mut session =
-                self.session.lock().map_err(|e| anyhow::anyhow!("Session lock poisoned: {}", e))?;
+            let mut session = lock_model(&self.session);
             let outputs = session.run(ort::inputs!(
                 "input_features" => input_value,
                 "attention_mask" => mask_value

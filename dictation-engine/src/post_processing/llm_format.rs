@@ -1,13 +1,13 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use dictation_config::{LlmBackendConfig, LlmFormatConfig};
+use anyhow::{bail, Context, Result};
+use dictation_config::{CommandModeConfig, LlmFormatConfig};
 use tracing::{debug, info, warn};
 
-use super::llm_client::{chat_completion, with_deadline, ChatRequest};
 use super::TextProcessor;
+use crate::chat_server::{without_reasoning, ChatServer};
 use crate::user_dictionary::UserDictionary;
 use crate::window_detect::AppCategory;
 
@@ -41,10 +41,19 @@ const NEGATIONS: &[&str] =
 
 const STUTTER_WINDOW: usize = 3;
 
+const NEGATION_STUTTER_WINDOW: usize = 1;
+
 const FREE_PUNCTUATION: &[char] = &['.', ',', '?', '!', ';', ':'];
 
+#[derive(Clone)]
+pub struct LlmFormatContext {
+    pub config: LlmFormatConfig,
+    pub server: CommandModeConfig,
+    pub category: AppCategory,
+}
+
 pub struct LlmFormatProcessor {
-    backend: LlmBackendConfig,
+    server: ChatServer,
     config: LlmFormatConfig,
     category: AppCategory,
     user_dict: Option<Arc<UserDictionary>>,
@@ -52,12 +61,12 @@ pub struct LlmFormatProcessor {
 
 impl LlmFormatProcessor {
     pub fn new(
-        backend: LlmBackendConfig,
+        server: ChatServer,
         config: LlmFormatConfig,
         category: AppCategory,
         user_dict: Option<Arc<UserDictionary>>,
     ) -> Self {
-        Self { backend, config, category, user_dict }
+        Self { server, config, category, user_dict }
     }
 
     fn dictionary_terms(&self) -> Vec<String> {
@@ -85,24 +94,35 @@ impl LlmFormatProcessor {
         user.push_str("\n</dictation>");
         user
     }
+
+    fn ask(&self, text: &str, terms_in_text: &[&str]) -> Result<String> {
+        let (server, system) = (self.server.clone(), self.system_prompt());
+        let user = self.user_message(text, terms_in_text);
+        let timeout = Duration::from_millis(self.config.timeout_ms());
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("llm-format".into())
+            .spawn(move || {
+                let _ = tx.send(server.complete(&system, &user, timeout));
+            })
+            .context("spawning the llm-format thread")?;
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(_) => bail!("timed out after {} ms", timeout.as_millis()),
+        }
+    }
 }
 
-pub fn skips_category(config: &LlmFormatConfig, category: AppCategory) -> bool {
-    config
-        .skip_categories
-        .split(',')
-        .map(str::trim)
-        .any(|name| name.eq_ignore_ascii_case(category.name()))
+fn skip_names(config: &LlmFormatConfig) -> impl Iterator<Item = &str> {
+    config.skip_categories.split(',').map(str::trim).filter(|name| !name.is_empty())
+}
+
+fn skips_category(config: &LlmFormatConfig, category: AppCategory) -> bool {
+    skip_names(config).any(|name| AppCategory::parse(name) == Some(category))
 }
 
 pub fn unknown_skip_categories(config: &LlmFormatConfig) -> Vec<&str> {
-    config
-        .skip_categories
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .filter(|name| !AppCategory::ALL.iter().any(|c| name.eq_ignore_ascii_case(c.name())))
-        .collect()
+    skip_names(config).filter(|name| AppCategory::parse(name).is_none()).collect()
 }
 
 impl TextProcessor for LlmFormatProcessor {
@@ -113,16 +133,7 @@ impl TextProcessor for LlmFormatProcessor {
         let started = Instant::now();
         let terms = self.dictionary_terms();
         let present = protected_terms(text, &terms);
-        let req = ChatRequest {
-            system: self.system_prompt(),
-            user: self.user_message(text, &present),
-            max_tokens: (text.chars().count() / 2 + 64).clamp(64, 4096),
-        };
-        let timeout = Duration::from_millis(self.config.timeout_ms());
-        let backend = self.backend.clone();
-        let reply =
-            with_deadline("llm-format", timeout, move || chat_completion(&backend, &req, timeout));
-        let reply = match reply {
+        let reply = match self.ask(text, &present) {
             Ok(reply) => reply,
             Err(e) => {
                 warn!("llm_format: {e:#}; keeping the rule-pipeline text");
@@ -133,14 +144,18 @@ impl TextProcessor for LlmFormatProcessor {
             max_dropped_words: self.config.max_dropped_words(),
             soft_fillers: self.config.soft_fillers,
         };
-        match accept_format(text, &reply, &present, allowance) {
+        match accept_format(text, without_reasoning(&reply), &present, allowance) {
             Ok(out) => {
                 info!("llm_format: {} ms", started.elapsed().as_millis());
                 Ok(out)
             }
             Err(rejection) => {
                 warn!("llm_format: reply rejected ({rejection}); keeping the rule-pipeline text");
-                debug!("llm_format rejected reply: {:?}", reply);
+                debug!(
+                    "llm_format rejected a reply of {} chars to an input of {} chars",
+                    reply.chars().count(),
+                    text.chars().count()
+                );
                 Ok(text.to_string())
             }
         }
@@ -153,6 +168,7 @@ fn destination(category: AppCategory) -> &'static str {
         AppCategory::Editor => "a code editor",
         AppCategory::Chat => "a chat message",
         AppCategory::Browser => "a web browser text field",
+        AppCategory::Email => "an email",
         AppCategory::General => "a general text field",
     }
 }
@@ -247,7 +263,7 @@ fn layout_marks(text: &str) -> Vec<char> {
         .filter(|&(i, &c)| {
             !(c.is_alphanumeric()
                 || c == ' '
-                || FREE_PUNCTUATION.contains(&c)
+                || (FREE_PUNCTUATION.contains(&c) && !in_word(i))
                 || (is_apostrophe(c) && in_word(i)))
         })
         .map(|(_, &c)| c)
@@ -280,7 +296,8 @@ fn charged_drops(input: &[String], kept: &[bool], soft_fillers: bool) -> Vec<usi
             continue;
         }
         let word = input[i].as_str();
-        let restated = (i + 1..(i + 1 + STUTTER_WINDOW).min(input.len()))
+        let window = if is_negation(word) { NEGATION_STUTTER_WINDOW } else { STUTTER_WINDOW };
+        let restated = (i + 1..(i + 1 + window).min(input.len()))
             .any(|j| input[j] == word && (kept[j] || free[j]));
         free[i] = FILLERS.contains(&word)
             || restated
@@ -350,7 +367,7 @@ fn protected_terms<'a>(text: &'a str, terms: &[String]) -> Vec<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::llm_client::mock::{serve, serve_reply};
+    use super::super::chat_mock::{serve, serve_reply};
     use super::*;
 
     fn dict(words: &[&str]) -> Arc<UserDictionary> {
@@ -362,7 +379,7 @@ mod tests {
 
     fn processor(url: &str, category: AppCategory, words: &[&str]) -> LlmFormatProcessor {
         LlmFormatProcessor::new(
-            LlmBackendConfig { url: url.into(), model: "m".into(), api_key_env: String::new() },
+            ChatServer { endpoint: url.into(), model: "m".into(), api_key: None },
             LlmFormatConfig { enabled: true, timeout_ms: 2000, ..Default::default() },
             category,
             Some(dict(words)),
@@ -490,6 +507,30 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_inside_a_number_or_name_is_kept() {
+        let ok = |i: &str, r: &str| accept_format(i, r, &[], allowance(1));
+        for (input, reply) in [
+            ("version 1.5 is out", "Version 1, 5 is out."),
+            ("open example.com now", "Open example. Com now."),
+            ("meet at 10:30 today", "Meet at 10.30 today."),
+            ("yes we can", "Yes,we can."),
+        ] {
+            assert_eq!(ok(input, reply), Err(Rejection::LayoutChanged), "{reply}");
+        }
+        assert!(ok("um version 1.5 is out at 10:30", "Version 1.5 is out at 10:30.").is_ok());
+    }
+
+    #[test]
+    fn reasoning_is_dropped_before_the_reply_is_checked() {
+        let server = serve_reply("<think>\nfix it\n</think>\nHello there.");
+        let p = processor(&server.url, AppCategory::General, &[]);
+        assert_eq!(p.process("um hello there").unwrap(), "Hello there.");
+        let server = serve_reply("<think>hello there");
+        let p = processor(&server.url, AppCategory::General, &[]);
+        assert_eq!(p.process("hello there").unwrap(), "hello there");
+    }
+
+    #[test]
     fn soft_fillers_are_asked_for_only_when_enabled() {
         let server = serve_reply("We could go.");
         let p = processor(&server.url, AppCategory::General, &[]);
@@ -595,6 +636,12 @@ mod tests {
         );
         assert_eq!(ok("I don't like it", "I like it."), Err(Rejection::DroppedNegation));
         assert!(ok("no no no that is wrong", "No, that is wrong.").is_ok());
+        for (input, reply) in [
+            ("i can not do it not now", "I can do it, not now."),
+            ("do not stop not yet", "Do stop, not yet."),
+        ] {
+            assert_eq!(ok(input, reply), Err(Rejection::DroppedNegation), "{reply}");
+        }
     }
 
     #[test]

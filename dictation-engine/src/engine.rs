@@ -1,4 +1,10 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use anyhow::Result;
+
+pub(crate) fn lock_model<T>(model: &Mutex<T>) -> MutexGuard<'_, T> {
+    model.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub trait TranscriptionEngine: Send + Sync {
     fn process_audio(&self, samples: &[i16]) -> Result<()>;

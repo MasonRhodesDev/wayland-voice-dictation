@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.8.6
+Version:        0.10.0
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -26,10 +26,14 @@ BuildRequires:  fontconfig-devel
 BuildRequires:  freetype-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  wayland-devel
+%if %{with check}
+BuildRequires:  dejavu-sans-fonts
+%endif
 Requires:       wtype
 Requires:       pipewire
 Requires:       onnxruntime
 Recommends:     playerctl
+Recommends:     wl-clipboard
 
 %description
 Offline voice dictation daemon for Hyprland (and other Wayland compositors)
@@ -79,6 +83,49 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.10.0-1
+- New push to talk: bind start to the press of a key and the new release
+  command to letting it go. A tap shorter than min_hold_ms, 250 ms by
+  default, is cancelled and types nothing. Set it to 0 to turn that off.
+  Restart the daemon before you add the binds.
+- A cancelled recording resumes the media it paused, and media stays
+  paused in a recording that directly follows a tap.
+- A start tries again after a start that failed.
+- New option incremental_finalize transcribes each part of a dictation at
+  a pause while you still talk, so the text comes sooner after you confirm.
+  It is off by default and needs a Parakeet model and the Silero speech
+  detection.
+- The daemon releases an unused engine after a cancelled recording too.
+
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.9.1-1
+- The daemon no longer collects open files, and no longer crashes from
+  that, while a monitor drops out and returns behind a hidden overlay.
+- A monitor that returns gets its overlay without a restart of the daemon.
+- The overlay no longer hangs after the screen was off or a monitor was
+  unplugged.
+- An idle daemon waits for the next event instead of polling.
+- zbus and zvariant close RUSTSEC-2026-0740 and RUSTSEC-2026-0741.
+
+* Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.9.0-1
+- New command mode rewrites the selected text from a spoken instruction
+  with an LLM you choose. It works only on Hyprland and is off until you
+  set a backend under [command_mode] in config.toml.
+- New retry command types the last dictation again, or transcribes its
+  audio again first. The last five recordings are kept in memory only.
+- Pauses stay in the audio, so the breaks between sentences are no longer
+  lost. Speech is detected with the Silero model, which the daemon
+  downloads when it starts. Set vad_enabled = false to turn that off.
+- The overlay follows the desktop light or dark style and accent color,
+  and it appears on a fresh install. A custom overlay file that no longer
+  fits is replaced by the built-in one.
+- Dictation that starts with a hyphen is typed instead of dropped, and a
+  failed typing run no longer ends the daemon.
+- A config file with missing keys keeps its other settings.
+- Debug logs hold the length of partial transcripts and learned
+  corrections, not the words. With RUST_LOG=info the final transcript of
+  each dictation is still logged. The default log level leaves it out.
+- A security hole in the zbus library is closed.
+
 * Mon Nov 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.8.6-1
 - The daemon no longer exits when the audio input cannot be opened at
   startup, such as while the macOS Microphone grant is pending. It serves

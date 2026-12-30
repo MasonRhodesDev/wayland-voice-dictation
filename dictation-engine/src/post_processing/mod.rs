@@ -1,12 +1,14 @@
 mod acronym;
+#[cfg(test)]
+mod chat_mock;
 mod fuzzy_vocab;
 mod grammar;
-mod llm_client;
 mod llm_correction;
 mod llm_format;
 mod punctuation;
 mod sanitize;
 pub mod stages;
+mod style;
 mod word_substitution;
 
 use crate::user_dictionary::UserDictionary;
@@ -16,13 +18,14 @@ use std::sync::Arc;
 pub use acronym::AcronymProcessor;
 pub use fuzzy_vocab::FuzzyVocabularyProcessor;
 pub use grammar::GrammarProcessor;
-pub(crate) use llm_client::chat_endpoint;
-pub use llm_correction::LlmCorrectionProcessor;
-pub use llm_format::{unknown_skip_categories, LlmFormatProcessor};
+pub(crate) use llm_correction::{converse as bedrock_converse, ConverseError, ConverseReply};
+pub use llm_correction::{CredentialCache, LlmCorrectionProcessor};
+pub use llm_format::{unknown_skip_categories, LlmFormatContext, LlmFormatProcessor};
 pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;
 pub use stages::{PipelinePass, Stage, StageContext, StageSwitches, LOCAL_MODEL_STAGES};
+pub use style::WritingStyle;
 pub use word_substitution::WordSubstitutionProcessor;
 
 pub trait TextProcessor: Send + Sync {

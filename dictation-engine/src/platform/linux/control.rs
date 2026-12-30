@@ -52,6 +52,10 @@ impl VoiceDictationService {
         self.unit(ControlRequest::Confirm).await
     }
 
+    async fn release(&self) -> zbus::fdo::Result<()> {
+        self.unit(ControlRequest::Release).await
+    }
+
     async fn status(&self) -> zbus::fdo::Result<(String, bool)> {
         match handle(ControlRequest::Status, &self.ctx).await {
             ControlReply::Status { state, session_active } => {
@@ -64,6 +68,14 @@ impl VoiceDictationService {
     async fn health_check(&self) -> zbus::fdo::Result<(String, String, String)> {
         match handle(ControlRequest::HealthCheck, &self.ctx).await {
             ControlReply::Health { gui, engine, audio } => Ok((gui, engine, audio)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn command(&self) -> zbus::fdo::Result<String> {
+        match handle(ControlRequest::Command, &self.ctx).await {
+            ControlReply::Toggled { from } => Ok(from.to_string()),
+            ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
             other => Err(unexpected(other)),
         }
     }
@@ -109,11 +121,13 @@ fn method_name(req: &ControlRequest) -> &'static str {
         ControlRequest::StartRecording => "StartRecording",
         ControlRequest::StopRecording => "StopRecording",
         ControlRequest::Confirm => "Confirm",
+        ControlRequest::Release => "Release",
         ControlRequest::Status => "Status",
         ControlRequest::HealthCheck => "HealthCheck",
         ControlRequest::SnapshotCorrection => "SnapshotCorrection",
         ControlRequest::Shutdown => "Shutdown",
         ControlRequest::Retry { .. } => "Retry",
+        ControlRequest::Command => "Command",
     }
 }
 
@@ -159,7 +173,7 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
             let (gui, engine, audio) = reply.body().deserialize()?;
             ControlReply::Health { gui, engine, audio }
         }
-        ControlRequest::Toggle => {
+        ControlRequest::Toggle | ControlRequest::Command => {
             let from: String = reply.body().deserialize()?;
             ControlReply::Toggled { from: from.parse()? }
         }
@@ -196,7 +210,7 @@ pub async fn daemon_exe() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::control::tests::{answer_retry, context};
-    use crate::control::{DaemonCommand, DaemonState};
+    use crate::control::{DaemonCommand, DaemonState, PressTicket};
     use crate::platform::Permission;
     use tokio::net::UnixStream;
 
@@ -239,7 +253,7 @@ mod tests {
 
         let proxy = proxy(&client).await.unwrap();
         let raw: (String, String, String) = proxy.call("HealthCheck", &()).await.unwrap();
-        assert_eq!(raw, ("unavailable".into(), "not loaded".into(), "idle".into()));
+        assert_eq!(raw, ("healthy".into(), "not loaded".into(), "idle".into()));
     }
 
     #[tokio::test]
@@ -267,6 +281,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dbus_press_and_release_confirm_a_hold() {
+        let (ctx, mut commands, _state) = context(Vec::new);
+        let (_server, client) = connected(ctx).await;
+
+        assert_eq!(
+            request_on(&client, ControlRequest::StartRecording).await.unwrap(),
+            ControlReply::Ok
+        );
+        assert_eq!(request_on(&client, ControlRequest::Release).await.unwrap(), ControlReply::Ok);
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(DaemonCommand::StartHeld(PressTicket::default()))
+        );
+        assert_eq!(commands.try_recv().ok(), Some(DaemonCommand::Confirm));
+
+        let proxy = proxy(&client).await.unwrap();
+        let () = proxy.call("Release", &()).await.unwrap();
+        assert!(commands.try_recv().is_err(), "an unpaired release queues nothing");
+    }
+
+    #[tokio::test]
     async fn dbus_failure_comes_back_as_an_error_reply() {
         let (ctx, _commands, _state) = context(microphone_denied);
         let (_server, client) = connected(ctx).await;
@@ -276,5 +311,18 @@ mod tests {
             panic!("expected an error reply");
         };
         assert!(message.contains("Microphone"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn dbus_command_reports_why_it_cannot_start() {
+        let (ctx, mut commands, _state) = context(Vec::new);
+        let (_server, client) = connected(ctx).await;
+        let ControlReply::Error(message) =
+            request_on(&client, ControlRequest::Command).await.unwrap()
+        else {
+            panic!("expected an error reply");
+        };
+        assert!(message.contains("command mode is off"), "{message}");
+        assert!(commands.try_recv().is_err());
     }
 }

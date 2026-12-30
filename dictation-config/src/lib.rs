@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,10 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     pub openai: OpenAiConfig,
     pub llm_correction: LlmCorrectionConfig,
-    pub llm_backend: LlmBackendConfig,
+    pub command_mode: CommandModeConfig,
     pub llm_format: LlmFormatConfig,
+    pub appearance: AppearanceConfig,
+    pub app_styles: AppStylesConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,7 +32,9 @@ pub struct DaemonConfig {
     pub silence_threshold_db: f32,
     pub vad_enabled: bool,
     pub vad_threshold: f32,
+    pub incremental_finalize: bool,
     pub trailing_buffer_ms: u64,
+    pub min_hold_ms: u64,
     pub audio_backend: String,
     pub idle_release_timeout_secs: u64,
     pub media_resume_delay_ms: u64,
@@ -57,7 +62,9 @@ impl Default for DaemonConfig {
             silence_threshold_db: -60.0,
             vad_enabled: true,
             vad_threshold: 0.5,
+            incremental_finalize: false,
             trailing_buffer_ms: 750,
+            min_hold_ms: 250,
             audio_backend: "auto".to_string(),
             idle_release_timeout_secs: 30,
             media_resume_delay_ms: 25,
@@ -137,31 +144,36 @@ impl LlmCorrectionConfig {
     }
 }
 
-pub const DEFAULT_LLM_BACKEND_URL: &str = "http://127.0.0.1:8080";
+pub const COMMAND_BACKEND_OFF: &str = "off";
+pub const COMMAND_BACKEND_OPENAI_COMPATIBLE: &str = "openai_compatible";
+pub const COMMAND_BACKEND_BEDROCK: &str = "bedrock";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct LlmBackendConfig {
-    pub url: String,
+pub struct CommandModeConfig {
+    pub backend: String,
+    pub endpoint: String,
     pub model: String,
     pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub max_selection_chars: usize,
 }
 
-impl Default for LlmBackendConfig {
+impl Default for CommandModeConfig {
     fn default() -> Self {
         Self {
-            url: DEFAULT_LLM_BACKEND_URL.to_string(),
+            backend: COMMAND_BACKEND_OFF.to_string(),
+            endpoint: String::new(),
             model: String::new(),
             api_key_env: String::new(),
+            timeout_ms: 20000,
+            max_selection_chars: 4000,
         }
     }
 }
 
-impl LlmBackendConfig {
-    pub fn is_configured(&self) -> bool {
-        !self.url.trim().is_empty()
-    }
-}
+pub const LLM_FORMAT_TIMEOUT_MS_RANGE: (u64, u64) = (200, 10_000);
+pub const LLM_FORMAT_MAX_DROPPED_WORDS_RANGE: (u32, u32) = (0, 10);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -172,9 +184,6 @@ pub struct LlmFormatConfig {
     pub soft_fillers: bool,
     pub skip_categories: String,
 }
-
-pub const LLM_FORMAT_TIMEOUT_MS_RANGE: (u64, u64) = (200, 10_000);
-pub const LLM_FORMAT_MAX_DROPPED_WORDS_RANGE: (u32, u32) = (0, 10);
 
 impl Default for LlmFormatConfig {
     fn default() -> Self {
@@ -197,6 +206,61 @@ impl LlmFormatConfig {
     pub fn max_dropped_words(&self) -> usize {
         let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
         self.max_dropped_words.clamp(min, max) as usize
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub color_scheme: String,
+    pub accent_color: String,
+}
+
+pub const FOLLOW_DESKTOP: &str = "auto";
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { color_scheme: FOLLOW_DESKTOP.to_string(), accent_color: FOLLOW_DESKTOP.to_string() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppStylesConfig {
+    pub overrides: AppOverrides,
+    pub terminal: String,
+    pub editor: String,
+    pub chat: String,
+    pub browser: String,
+    pub email: String,
+    pub general: String,
+}
+
+impl Default for AppStylesConfig {
+    fn default() -> Self {
+        Self {
+            overrides: AppOverrides::default(),
+            terminal: "formal".to_string(),
+            editor: "literal".to_string(),
+            chat: "casual".to_string(),
+            browser: "formal".to_string(),
+            email: "formal".to_string(),
+            general: "formal".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AppOverrides {
+    List(String),
+    Table(BTreeMap<String, String>),
+    Invalid(toml::Value),
+}
+
+impl Default for AppOverrides {
+    fn default() -> Self {
+        AppOverrides::List(String::new())
     }
 }
 
@@ -270,6 +334,13 @@ mod tests {
     }
 
     #[test]
+    fn min_hold_defaults_to_250_ms_and_zero_turns_it_off() {
+        assert_eq!(Config::default().daemon.min_hold_ms, 250);
+        let cfg = Config::parse("[daemon]\nmin_hold_ms = 0\n").unwrap();
+        assert_eq!(cfg.daemon.min_hold_ms, 0);
+    }
+
+    #[test]
     fn silence_threshold_reads_integer_and_float() {
         let int = Config::parse("[daemon]\nsilence_threshold_db = -50\n").unwrap();
         let float = Config::parse("[daemon]\nsilence_threshold_db = -50.0\n").unwrap();
@@ -297,62 +368,98 @@ mod tests {
     }
 
     #[test]
-    fn llm_format_is_off_and_local_by_default() {
-        let cfg = Config::default();
-        assert!(!cfg.llm_format.enabled);
-        assert_eq!(cfg.llm_backend.url, "http://127.0.0.1:8080");
-        assert!(cfg.llm_backend.api_key_env.is_empty());
-    }
-
-    #[test]
-    fn llm_backend_reads_as_an_inline_table() {
+    fn command_mode_is_off_unless_a_backend_is_named() {
+        assert_eq!(Config::default().command_mode.backend, COMMAND_BACKEND_OFF);
         let cfg = Config::parse(
-            "llm_backend = { url = \"http://127.0.0.1:11434\", model = \"qwen2.5:3b\" }\n",
+            "[llm_correction]\nmodel = \"some-model\"\n[command_mode]\ntimeout_ms = 5000\n",
         )
         .unwrap();
-        assert_eq!(cfg.llm_backend.url, "http://127.0.0.1:11434");
-        assert_eq!(cfg.llm_backend.model, "qwen2.5:3b");
+        assert_eq!(cfg.command_mode.backend, COMMAND_BACKEND_OFF);
+        assert_eq!(cfg.command_mode.timeout_ms, 5000);
     }
 
     #[test]
-    fn llm_format_timeout_is_clamped_to_the_schema_range() {
-        let low = Config::parse("[llm_format]\ntimeout_ms = 0\n").unwrap();
-        let high = Config::parse("[llm_format]\ntimeout_ms = 999999\n").unwrap();
-        assert_eq!(low.llm_format.timeout_ms(), 200);
-        assert_eq!(high.llm_format.timeout_ms(), 10_000);
-    }
-
-    #[test]
-    fn llm_format_max_dropped_words_is_clamped_to_the_schema_range() {
-        let high = Config::parse("[llm_format]\nmax_dropped_words = 1000\n").unwrap();
-        assert_eq!(high.llm_format.max_dropped_words(), 10);
-        assert_eq!(Config::default().llm_format.max_dropped_words(), 1);
+    fn llm_format_is_off_by_default() {
+        assert!(!Config::default().llm_format.enabled);
         assert!(!Config::default().llm_format.soft_fillers);
+        let cfg = Config::parse("[command_mode]\nendpoint = \"http://localhost:1/v1\"\n").unwrap();
+        assert!(!cfg.llm_format.enabled);
     }
 
     #[test]
-    fn schema_defaults_match_code_defaults() {
+    fn llm_format_numbers_are_clamped_to_the_schema_range() {
+        let low = Config::parse("[llm_format]\ntimeout_ms = 0\n").unwrap().llm_format;
+        let high = Config::parse("[llm_format]\ntimeout_ms = 999999\nmax_dropped_words = 1000\n")
+            .unwrap()
+            .llm_format;
+        assert_eq!((low.timeout_ms(), low.max_dropped_words()), (200, 1));
+        assert_eq!((high.timeout_ms(), high.max_dropped_words()), (10_000, 10));
+    }
+
+    #[test]
+    fn llm_format_schema_matches_the_code() {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
-        let defaults = toml::Value::try_from(Config::default()).unwrap();
-        for section in ["llm_backend", "llm_format"] {
-            let fields =
-                schema["sections"].as_array().unwrap().iter().find(|s| s["id"] == section).unwrap()
-                    ["fields"]
-                    .as_array()
-                    .unwrap();
-            for field in fields {
-                let key = field["id"].as_str().unwrap();
-                let code = &defaults[section][key];
-                let declared = &field["default"];
-                let same = match code {
-                    toml::Value::String(s) => declared.as_str() == Some(s.as_str()),
-                    toml::Value::Integer(i) => declared.as_i64() == Some(*i),
-                    toml::Value::Boolean(b) => declared.as_bool() == Some(*b),
-                    _ => false,
-                };
-                assert!(same, "{section}.{key}: schema {declared} vs code {code}");
-            }
+        let sections = schema["sections"].as_array().unwrap();
+        let section = sections.iter().find(|section| section["id"] == "llm_format").unwrap();
+        let fields = section["fields"].as_array().unwrap();
+        let code = serde_json::to_value(LlmFormatConfig::default()).unwrap();
+        for field in fields {
+            let key = field["id"].as_str().unwrap();
+            assert_eq!(field["default"], code[key], "{key}");
+        }
+        let range = |key: &str| {
+            let field = fields.iter().find(|field| field["id"] == key).unwrap();
+            (field["min"].as_u64().unwrap(), field["max"].as_u64().unwrap())
+        };
+        assert_eq!(range("timeout_ms"), LLM_FORMAT_TIMEOUT_MS_RANGE);
+        let (min, max) = LLM_FORMAT_MAX_DROPPED_WORDS_RANGE;
+        assert_eq!(range("max_dropped_words"), (min.into(), max.into()));
+    }
+
+    #[test]
+    fn appearance_follows_the_desktop_unless_set() {
+        assert_eq!(Config::parse("").unwrap().appearance.color_scheme, FOLLOW_DESKTOP);
+        assert_eq!(Config::parse("").unwrap().appearance.accent_color, FOLLOW_DESKTOP);
+        let cfg = Config::parse("[appearance]\ncolor_scheme = \"light\"\n").unwrap();
+        assert_eq!(cfg.appearance.color_scheme, "light");
+        assert_eq!(cfg.appearance.accent_color, FOLLOW_DESKTOP);
+    }
+
+    #[test]
+    fn partial_app_styles_section_keeps_the_other_defaults() {
+        let cfg =
+            Config::parse("[app_styles]\nchat = \"formal\"\noverrides = \"obsidian=editor\"\n")
+                .unwrap();
+        assert_eq!(cfg.app_styles.chat, "formal");
+        assert_eq!(cfg.app_styles.overrides, AppOverrides::List("obsidian=editor".into()));
+        assert_eq!(cfg.app_styles.editor, AppStylesConfig::default().editor);
+        assert_eq!(cfg.daemon, DaemonConfig::default());
+    }
+
+    #[test]
+    fn unknown_style_names_still_parse() {
+        let cfg =
+            Config::parse("[app_styles]\nchat = \"shouty\"\noverrides = \"nonsense\"\n").unwrap();
+        assert_eq!(cfg.app_styles.chat, "shouty");
+    }
+
+    #[test]
+    fn overrides_in_any_toml_shape_keep_the_rest_of_the_config() {
+        let table = AppOverrides::Table(BTreeMap::from([("obsidian".into(), "editor".into())]));
+        for (overrides, want) in [
+            ("overrides = { obsidian = \"editor\" }\n", table.clone()),
+            ("[app_styles.overrides]\nobsidian = \"editor\"\n", table),
+            (
+                "overrides = [\"obsidian=editor\"]\n",
+                AppOverrides::Invalid(toml::Value::Array(vec!["obsidian=editor".into()])),
+            ),
+            ("overrides = 3\n", AppOverrides::Invalid(toml::Value::Integer(3))),
+        ] {
+            let text = format!("[daemon]\nenable_grammar = false\n[app_styles]\n{overrides}");
+            let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{overrides}: {e}"));
+            assert_eq!(cfg.app_styles.overrides, want, "{overrides}");
+            assert!(!cfg.daemon.enable_grammar, "{overrides}");
         }
     }
 
@@ -412,5 +519,20 @@ mod tests {
             missing_from_schema.is_empty() && unknown_to_config.is_empty(),
             "missing from schema: {missing_from_schema:?}, unknown to config: {unknown_to_config:?}"
         );
+    }
+
+    #[test]
+    fn schema_and_config_agree_on_the_minimum_hold() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../config-schema.json")).unwrap();
+        let defaults: Vec<_> = schema["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|section| section["fields"].as_array().unwrap())
+            .filter(|field| field["id"] == "min_hold_ms")
+            .map(|field| field["default"].as_u64())
+            .collect();
+        assert_eq!(defaults, [Some(Config::default().daemon.min_hold_ms)]);
     }
 }
