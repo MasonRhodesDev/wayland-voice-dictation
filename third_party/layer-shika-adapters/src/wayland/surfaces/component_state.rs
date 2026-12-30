@@ -1,5 +1,6 @@
 use crate::errors::{LayerShikaError, Result};
 use crate::rendering::femtovg::main_window::FemtoVGWindow;
+use log::error;
 use slint::ComponentHandle;
 use slint_interpreter::{CompilationResult, ComponentDefinition, ComponentInstance};
 use std::rc::Rc;
@@ -39,5 +40,13 @@ impl ComponentState {
     #[must_use]
     pub fn compilation_result(&self) -> Option<Rc<CompilationResult>> {
         self.compilation_result.as_ref().map(Rc::clone)
+    }
+}
+
+impl Drop for ComponentState {
+    fn drop(&mut self) {
+        if let Err(e) = self.component_instance.hide() {
+            error!("Failed to hide the component of a removed surface: {e}");
+        }
     }
 }

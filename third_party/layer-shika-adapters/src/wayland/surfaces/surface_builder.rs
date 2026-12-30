@@ -8,6 +8,7 @@ use slint_interpreter::{ComponentDefinition, CompilationResult};
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use wayland_client::{protocol::{wl_pointer::WlPointer, wl_surface::WlSurface}, Connection};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use crate::errors::{LayerShikaError, Result};
 use crate::rendering::femtovg::main_window::FemtoVGWindow;
@@ -30,6 +31,7 @@ pub struct SurfaceStateBuilder {
     pub layer_surface: Option<Rc<ZwlrLayerSurfaceV1>>,
     pub fractional_scale: Option<Rc<WpFractionalScaleV1>>,
     pub viewport: Option<Rc<WpViewport>>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub size: Option<PhysicalSize>,
     pub output_size: Option<PhysicalSize>,
     pub pointer: Option<Rc<WlPointer>>,
@@ -135,6 +137,12 @@ impl SurfaceStateBuilder {
     }
 
     #[must_use]
+    pub fn with_dmabuf(mut self, dmabuf: Option<ZwpLinuxDmabufV1>) -> Self {
+        self.dmabuf = dmabuf;
+        self
+    }
+
+    #[must_use]
     pub fn with_connection(mut self, connection: Rc<Connection>) -> Self {
         self.connection = Some(connection);
         self
@@ -163,6 +171,7 @@ impl Default for SurfaceStateBuilder {
             layer_surface: None,
             fractional_scale: None,
             viewport: None,
+            dmabuf: None,
             size: None,
             output_size: None,
             pointer: None,

@@ -24,6 +24,16 @@ pub struct CorrectionPair {
     pub timestamp: DateTime<Utc>,
 }
 
+impl CorrectionPair {
+    pub(crate) fn lengths(&self) -> String {
+        pair_lengths(&self.original, &self.corrected)
+    }
+}
+
+pub(crate) fn pair_lengths(original: &str, corrected: &str) -> String {
+    format!("{} chars to {} chars", original.chars().count(), corrected.chars().count())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CorrectionRecord {
     pub original: String,
@@ -32,6 +42,12 @@ pub struct CorrectionRecord {
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub promoted: bool,
+}
+
+impl CorrectionRecord {
+    pub(crate) fn lengths(&self) -> String {
+        pair_lengths(&self.original, &self.corrected)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

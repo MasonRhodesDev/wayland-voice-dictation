@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 use tracing::{debug, info};
 
-use crate::chunking::{transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult};
+use crate::chunking::transcribe_in_chunks;
 use crate::context::ContextBias;
 use crate::ctc_features;
-use crate::engine::TranscriptionEngine;
+use crate::engine::{lock_model, TranscriptionEngine};
 use crate::hotword_trie::{self, HotwordEntry, HotwordTrie};
 
 const BLANK_TOKEN_ID: u32 = 1024;
@@ -31,7 +31,6 @@ pub struct CtcDirectEngine {
     sample_rate: u32,
     current_text: Arc<Mutex<String>>,
     last_transcribed_len: Arc<Mutex<usize>>,
-    chunk_config: ChunkConfig,
 }
 
 impl CtcDirectEngine {
@@ -62,8 +61,6 @@ impl CtcDirectEngine {
         let base_trie = Arc::new(HotwordTrie::from_token_sequences(&user_hotwords));
         info!("Hotword trie loaded ({} entries)", base_trie.len());
 
-        let chunk_config = ChunkConfig::new(30, 2, sample_rate);
-
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
             tokenizer: Arc::new(tokenizer),
@@ -76,7 +73,6 @@ impl CtcDirectEngine {
             sample_rate,
             current_text: Arc::new(Mutex::new(String::new())),
             last_transcribed_len: Arc::new(Mutex::new(0)),
-            chunk_config,
         })
     }
 
@@ -123,8 +119,7 @@ impl CtcDirectEngine {
         let mask_value = ort::value::Value::from_array(attention_mask)?;
 
         let logits_2d = {
-            let mut session =
-                self.session.lock().map_err(|e| anyhow::anyhow!("Session lock poisoned: {}", e))?;
+            let mut session = lock_model(&self.session);
             let outputs = session.run(ort::inputs!(
                 "input_features" => input_value,
                 "attention_mask" => mask_value
@@ -156,11 +151,6 @@ impl CtcDirectEngine {
         Ok(text.trim().to_string())
     }
 
-    fn transcribe_chunk_with_timestamps(&self, samples: &[i16]) -> Result<TimestampedChunkResult> {
-        let text = self.transcribe_chunk(samples)?;
-        Ok(TimestampedChunkResult { text, words: Vec::new() })
-    }
-
     fn transcribe_buffer(&self, samples: &[i16]) -> Result<String> {
         if samples.is_empty() {
             debug!("CtcDirect transcribe_buffer: empty");
@@ -170,13 +160,7 @@ impl CtcDirectEngine {
         let duration_secs = samples.len() as f32 / self.sample_rate as f32;
         debug!("CtcDirect transcribe_buffer: {} samples ({:.2}s)", samples.len(), duration_secs);
 
-        if self.chunk_config.needs_chunking(samples) {
-            return transcribe_chunked_with_timestamps(samples, &self.chunk_config, |chunk| {
-                self.transcribe_chunk_with_timestamps(chunk)
-            });
-        }
-
-        self.transcribe_chunk(samples)
+        transcribe_in_chunks(samples, self.sample_rate, |chunk| self.transcribe_chunk(chunk))
     }
 }
 

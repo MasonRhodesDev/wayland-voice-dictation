@@ -33,11 +33,12 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.8.6"
+version = "0.11.0"
 license = "MIT OR Apache-2.0"
 
 [patch.crates-io]
 layer-shika-adapters = { path = "third_party/layer-shika-adapters" }
+parakeet-rs = { path = "third_party/parakeet-rs" }
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }

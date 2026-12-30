@@ -1,5 +1,5 @@
 use crate::errors::Result;
-use crate::rendering::femtovg::renderable_window::RenderableWindow;
+use crate::rendering::femtovg::renderable_window::{RenderState, RenderableWindow};
 use crate::wayland::managed_proxies::{
     ManagedWlSurface, ManagedZwlrLayerSurfaceV1, ManagedWpFractionalScaleV1, ManagedWpViewport,
 };
@@ -8,7 +8,87 @@ use layer_shika_domain::surface_dimensions::SurfaceDimensions;
 use log::{error, info};
 use slint::PhysicalSize;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use wayland_client::backend::{protocol::Message, Backend, ObjectData, ObjectId};
+use wayland_client::protocol::{wl_callback::WlCallback, wl_surface};
+use wayland_client::Proxy;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1::{ZwpLinuxDmabufFeedbackV1, EVT_DONE_OPCODE},
+    zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+};
+
+struct FrameCallback {
+    pending: Arc<AtomicBool>,
+}
+
+impl ObjectData for FrameCallback {
+    fn event(
+        self: Arc<Self>,
+        _backend: &Backend,
+        _msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        self.pending.store(false, Ordering::Release);
+        None
+    }
+
+    fn destroyed(&self, _object_id: ObjectId) {}
+}
+
+struct FeedbackDone {
+    changed: Arc<AtomicBool>,
+}
+
+impl ObjectData for FeedbackDone {
+    fn event(
+        self: Arc<Self>,
+        _backend: &Backend,
+        msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        if msg.opcode == EVT_DONE_OPCODE {
+            self.changed.store(true, Ordering::Release);
+        }
+        None
+    }
+
+    fn destroyed(&self, _object_id: ObjectId) {}
+}
+
+struct BufferFeedback {
+    proxy: ZwpLinuxDmabufFeedbackV1,
+    changed: Arc<AtomicBool>,
+}
+
+impl BufferFeedback {
+    fn subscribe(dmabuf: &ZwpLinuxDmabufV1, surface: &wl_surface::WlSurface) -> Option<Self> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(FeedbackDone {
+            changed: Arc::clone(&changed),
+        });
+        dmabuf
+            .send_constructor(
+                zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback {
+                    surface: surface.clone(),
+                },
+                done,
+            )
+            .inspect_err(|e| error!("Failed to subscribe to buffer feedback: {e}"))
+            .ok()
+            .map(|proxy| Self { proxy, changed })
+    }
+
+    fn take_change(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for BufferFeedback {
+    fn drop(&mut self) {
+        self.proxy.destroy();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalingMode {
@@ -23,6 +103,7 @@ pub struct SurfaceRendererParams<W: RenderableWindow> {
     pub layer_surface: ManagedZwlrLayerSurfaceV1,
     pub viewport: Option<ManagedWpViewport>,
     pub fractional_scale: Option<ManagedWpFractionalScaleV1>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub height: u32,
     pub size: PhysicalSize,
 }
@@ -41,7 +122,9 @@ pub struct SurfaceRenderer<W: RenderableWindow> {
     layer_surface: ManagedZwlrLayerSurfaceV1,
     viewport: Option<ManagedWpViewport>,
     fractional_scale: Option<ManagedWpFractionalScaleV1>,
+    buffer_feedback: Option<BufferFeedback>,
     surface: ManagedWlSurface,
+    frame_pending: Arc<AtomicBool>,
     height: u32,
     size: PhysicalSize,
     logical_size: PhysicalSize,
@@ -50,9 +133,14 @@ pub struct SurfaceRenderer<W: RenderableWindow> {
 impl<W: RenderableWindow> SurfaceRenderer<W> {
     #[must_use]
     pub fn new(params: SurfaceRendererParams<W>) -> Self {
+        let buffer_feedback = params
+            .dmabuf
+            .and_then(|dmabuf| BufferFeedback::subscribe(&dmabuf, &params.surface));
         Self {
             window: params.window,
+            buffer_feedback,
             surface: params.surface,
+            frame_pending: Arc::new(AtomicBool::new(false)),
             layer_surface: params.layer_surface,
             viewport: params.viewport,
             fractional_scale: params.fractional_scale,
@@ -63,7 +151,39 @@ impl<W: RenderableWindow> SurfaceRenderer<W> {
     }
 
     pub fn render_frame_if_dirty(&self) -> Result<()> {
-        self.window.render_frame_if_dirty()
+        let egl_has_unread_feedback = self
+            .buffer_feedback
+            .as_ref()
+            .is_some_and(BufferFeedback::take_change);
+        if egl_has_unread_feedback {
+            RenderableWindow::request_redraw(self.window.as_ref());
+        }
+        let frame_pending = self.frame_pending.load(Ordering::Acquire);
+        if matches!(self.window.render_state().get(), RenderState::Clean)
+            || (frame_pending && !egl_has_unread_feedback)
+        {
+            return Ok(());
+        }
+        if !frame_pending {
+            self.request_frame_callback();
+        }
+        self.window
+            .render_frame_if_dirty()
+            .inspect_err(|_| self.frame_pending.store(false, Ordering::Release))
+    }
+
+    fn request_frame_callback(&self) {
+        let callback = Arc::new(FrameCallback {
+            pending: Arc::clone(&self.frame_pending),
+        });
+        self.frame_pending.store(true, Ordering::Release);
+        if let Err(e) = self
+            .surface
+            .send_constructor::<WlCallback>(wl_surface::Request::Frame {}, callback)
+        {
+            self.frame_pending.store(false, Ordering::Release);
+            error!("Failed to request a frame callback: {e}");
+        }
     }
 
     pub const fn window(&self) -> &Rc<W> {

@@ -6,11 +6,14 @@ use log::info;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use std::rc::Rc;
 use wayland_client::{
-    globals::registry_queue_init,
+    globals::GlobalList,
     protocol::{wl_compositor::WlCompositor, wl_output::WlOutput, wl_seat::WlSeat},
     Connection, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    ZwpLinuxDmabufV1, REQ_GET_SURFACE_FEEDBACK_SINCE,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
@@ -27,20 +30,18 @@ pub struct GlobalContext {
     pub xdg_wm_base: Option<XdgWmBase>,
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
     pub render_context_manager: Rc<RenderContextManager>,
 }
 
 impl GlobalContext {
     pub fn initialize(
         connection: &Connection,
+        global_list: &GlobalList,
         queue_handle: &QueueHandle<AppState>,
     ) -> Result<Self, LayerShikaError> {
-        let global_list = registry_queue_init::<AppState>(connection)
-            .map(|(global_list, _)| global_list)
-            .map_err(|e| LayerShikaError::GlobalInitialization { source: e })?;
-
         let (compositor, layer_shell, seat) = bind_globals!(
-            &global_list,
+            global_list,
             queue_handle,
             (WlCompositor, compositor, 3..=6),
             (ZwlrLayerShellV1, layer_shell, 1..=5),
@@ -96,6 +97,10 @@ impl GlobalContext {
             .bind::<WpViewporter, _, _>(queue_handle, 1..=1, ())
             .ok();
 
+        let dmabuf = global_list
+            .bind::<ZwpLinuxDmabufV1, _, _>(queue_handle, REQ_GET_SURFACE_FEEDBACK_SINCE..=5, ())
+            .ok();
+
         if xdg_wm_base.is_none() {
             info!("xdg-shell protocol not available, popup support disabled");
         }
@@ -119,6 +124,7 @@ impl GlobalContext {
             xdg_wm_base,
             fractional_scale_manager,
             viewporter,
+            dmabuf,
             render_context_manager,
         })
     }

@@ -1,5 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::window_detect::AppCategory;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -30,6 +33,7 @@ mod no_tray;
 mod text_edits;
 #[cfg(feature = "tray")]
 mod tray_menu;
+mod typing;
 
 #[cfg(feature = "correction")]
 pub(crate) use correction::wezterm_cli;
@@ -39,15 +43,17 @@ pub use idle::{inhibit_idle, IdleInhibitor};
 #[cfg(feature = "correction")]
 pub(crate) use imp::correction::WEZTERM_APP_ID;
 pub use imp::{
-    audio_hotplug_dir, check_runtime_dependencies, copy_to_clipboard, daemon_exe, daemon_running,
-    missing_permissions, notify_ready, notify_watchdog, pause_media_if_playing,
-    request_permissions, resume_media, run_daemon, run_ime_probe, send_request, serve_control,
-    spawn_overlay, spawn_tray, type_text_with_progress, wezterm_install, ControlServer,
-    FocusTarget, PausedMedia, SERVICE_RESTART_HINT, SERVICE_START_HINT, SERVICE_STATUS_HINT,
-    TERMINAL_WORD_DELAY_MS,
+    audio_hotplug_dir, check_runtime_dependencies, command_mode_problem, copy_to_clipboard,
+    daemon_exe, daemon_running, missing_permissions, notify_ready, notify_user, notify_watchdog,
+    pause_media_if_playing, read_primary_selection, request_permissions, resume_media, run_daemon,
+    run_ime_probe, send_request, serve_control, spawn_overlay, spawn_tray, text_writer_report,
+    wezterm_install, ControlServer, FocusTarget, PausedMedia, SERVICE_RESTART_HINT,
+    SERVICE_START_HINT, SERVICE_STATUS_HINT, TERMINAL_WORD_DELAY_MS,
 };
+pub(crate) use imp::{type_text_with_progress, write_text};
 #[cfg(not(feature = "correction"))]
 pub use no_correction::CorrectionLearning;
+pub use typing::type_words;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permission {
@@ -83,4 +89,15 @@ pub struct ImeProbeOptions {
     pub json: bool,
     pub commit_text: Option<String>,
     pub commit_class: Option<String>,
+}
+
+pub struct WriteRequest<'a> {
+    pub text: &'a str,
+    pub target: Option<&'a FocusTarget>,
+    pub category: AppCategory,
+    pub word_delay_ms: u64,
+    pub preferred_writer: &'a str,
+    pub ime_in_terminals: bool,
+    pub keep_in_clipboard: bool,
+    pub paste_restore_delay: Duration,
 }

@@ -145,14 +145,14 @@ impl StreamingEngine for OpenAiEngine {
         let model = self.model.clone();
         let api_key = self.api_key.clone();
         let client = self.client.clone();
-        let event_tx = Arc::clone(&self.event_tx);
+        let listener = self.event_tx.lock().ok().and_then(|slot| slot.clone());
         let options = self.options.clone();
 
         tokio::spawn(async move {
             let event =
                 match transcribe(&client, &api_key, &model, &audio, sample_rate, &options).await {
                     Ok(text) => {
-                        debug!("OpenAI transcription: '{}'", text);
+                        debug!("OpenAI transcription: {} chars", text.chars().count());
                         TranscriptEvent::Final(text)
                     }
                     Err(e) => {
@@ -160,10 +160,8 @@ impl StreamingEngine for OpenAiEngine {
                         TranscriptEvent::Error(EngineError::Backend(e.to_string()))
                     }
                 };
-            if let Ok(guard) = event_tx.lock() {
-                if let Some(tx) = guard.as_ref() {
-                    let _ = tx.send(event);
-                }
+            if let Some(listener) = listener {
+                let _ = listener.send(event);
             }
         });
     }
@@ -235,13 +233,27 @@ pub(crate) async fn transcribe(
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
-        anyhow::bail!("HTTP {}: {}", status, body);
+        anyhow::bail!("{}", refusal(status, &body));
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| anyhow::anyhow!("invalid transcription response: {e}: {body}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        anyhow::anyhow!("invalid transcription response of {} bytes: {e}", body.len())
+    })?;
     let text = parsed.get("text").and_then(|t| t.as_str()).unwrap_or_default();
     Ok(text.to_string())
+}
+
+fn refusal(status: reqwest::StatusCode, body: &str) -> String {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|answer| answer["error"]["code"].as_str().map(str::to_string))
+        .filter(|code| {
+            !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        });
+    match code {
+        Some(code) => format!("HTTP {status} ({code})"),
+        None => format!("HTTP {status}"),
+    }
 }
 
 fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>> {
@@ -370,6 +382,96 @@ mod tests {
         assert!(!supports_context_lists("whisper-1"));
         assert!(supports_prompt("whisper-1"));
         assert!(!supports_prompt("gpt-4o-transcribe-diarize"));
+    }
+
+    async fn transcription_error(status: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = OpenAiOptions {
+            transcriptions_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..OpenAiOptions::default()
+        };
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"--\r\n") {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = transcribe(&client, "test", "whisper-1", &[0; 160], 16000, &options);
+        let exchange = async { tokio::join!(request, server) };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+            .await
+            .expect("the request did not end");
+        result.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_failed_transcription_names_the_error_code_but_not_the_response_body() {
+        let refused = r#"{"error": {"code": "invalid_api_key", "message": "private text"}}"#;
+        let error = transcription_error("401 Unauthorized", refused).await;
+        assert_eq!(error, "HTTP 401 Unauthorized (invalid_api_key)");
+
+        let prose = r#"{"error": {"code": "private text"}}"#;
+        for body in [prose, r#"{"error": {"code": ""}}"#] {
+            let error = transcription_error("400 Bad Request", body).await;
+            assert_eq!(error, "HTTP 400 Bad Request");
+        }
+
+        let error = transcription_error("502 Bad Gateway", "private text").await;
+        assert_eq!(error, "HTTP 502 Bad Gateway");
+
+        let error = transcription_error("200 OK", "private text").await;
+        assert!(error.contains("invalid transcription response"), "{error}");
+        assert!(!error.contains("private"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_transcript_does_not_reach_the_next_session() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = OpenAiEngine {
+            api_key: "test".into(),
+            model: "whisper-1".into(),
+            sample_rate: 16000,
+            options: OpenAiOptions {
+                transcriptions_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                ..OpenAiOptions::default()
+            },
+            buffer: Arc::default(),
+            event_tx: Arc::default(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let mut abandoned = engine.subscribe();
+        engine.process_audio(&[0; 160]).unwrap();
+        engine.finish();
+        let (mut request, _) =
+            tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+
+        engine.reset();
+        let mut next = engine.subscribe();
+        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n\
+                      {\"text\": \"old\"}";
+        let mut received = Vec::new();
+        while !received.ends_with(b"--\r\n") {
+            let read = request.read_buf(&mut received);
+            let bytes = tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
+            assert_ne!(bytes, 0);
+        }
+        request.write_all(answer.as_bytes()).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), abandoned.recv()).await;
+        assert!(matches!(event, Ok(Some(TranscriptEvent::Final(ref text))) if text == "old"));
+        assert!(next.try_recv().is_err());
     }
 
     #[test]
