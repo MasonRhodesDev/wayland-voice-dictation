@@ -464,11 +464,14 @@ The daemon uses the reply only if it is a light edit, and types the text of the 
 
 - keeps the words in order and adds none
 - deletes only hesitations, words repeated within the next three words, and at most `max_dropped_words` others
+- never deletes a number (`555` or "five"), a symbol or a word that contains one, even when it is repeated
 - never deletes a negation such as "not" or "never", unless the next word repeats it
 - adds, moves and removes no line break, tab, quote or symbol, and keeps everything between two spaces whole except casing and the sentence punctuation after it, so `-5`, `$5`, `10:30`, `example.com` and `./run.sh` stay as they are
 - keeps each user-dictionary word as written
 
 If the server is unreachable, returns an error or takes longer than `timeout_ms`, the daemon also types the text of the other stages. Each fallback logs a warning with the reason, but not the text.
+
+The default `timeout_ms` of 1500 is meant for a model that runs on a GPU, although it has not been measured on one yet. It is too short for a CPU: Qwen2.5 3B in llama.cpp on 4 CPU threads mostly needed 1.1 to 2.3 seconds, and 9 of 11 dictations timed out. On a CPU, use a smaller model or raise `timeout_ms`, for example to 5000.
 
 ### Command mode
 
