@@ -28,6 +28,7 @@ pub mod platform;
 pub mod post_processing;
 pub mod recent_utterances;
 mod resample;
+mod session_media;
 pub mod stream_engine;
 pub mod user_dictionary;
 pub mod vad;
@@ -50,6 +51,7 @@ use post_processing::{
     StageSwitches, TextProcessor, WordSubstitutionProcessor,
 };
 use recent_utterances::RecentUtterances;
+use session_media::SessionMedia;
 use stream_engine::{StreamingEngine, TranscriptEvent};
 use user_dictionary::UserDictionary;
 
@@ -881,7 +883,11 @@ async fn daemon() -> Result<()> {
     let mut session: Option<RecordingSession> = None;
     let mut audio_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut preview_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut media_pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>> = None;
+    let mut media = SessionMedia::new(
+        platform::pause_media_if_playing,
+        platform::resume_media,
+        Duration::from_millis(config.daemon.media_resume_delay_ms),
+    );
     let mut _idle_inhibit: Option<tokio::task::JoinHandle<Option<platform::IdleInhibitor>>> = None;
     let mut focus_target: Option<platform::FocusTarget> = None;
     let mut session_profile = app_styles.profile(None);
@@ -928,12 +934,14 @@ async fn daemon() -> Result<()> {
                     IdleEvent::ReleaseDue => {}
                     IdleEvent::Command(Some(cmd)) => match cmd {
                         start @ (DaemonCommand::StartRecording
+                        | DaemonCommand::StartHeld(_)
                         | DaemonCommand::StartCommand { .. }) => {
-                            let (command_selection, start_reply) = match start {
+                            let (press, command_selection, start_reply) = match start {
                                 DaemonCommand::StartCommand { selection, reply } => {
-                                    (Some(selection.into_text()), Some(reply))
+                                    (None, Some(selection.into_text()), Some(reply))
                                 }
-                                _ => (None, None),
+                                DaemonCommand::StartHeld(press) => (Some(press), None, None),
+                                _ => (None, None, None),
                             };
                             info!(
                                 "Received {} command",
@@ -974,7 +982,7 @@ async fn daemon() -> Result<()> {
                             }
 
                             let prepared = commands
-                                .begin_session(&state_tx, start_reply, async {
+                                .begin_session(&state_tx, press, start_reply, async {
                                     let target = platform::FocusTarget::capture().await;
                                     let engine = match &preview_engine {
                                         Some(engine) => Arc::clone(engine),
@@ -1015,8 +1023,7 @@ async fn daemon() -> Result<()> {
                             health_state.engine_healthy.store(true, Ordering::Relaxed);
                             engine_stopped_at = None;
 
-                            media_pause =
-                                Some(tokio::task::spawn_blocking(platform::pause_media_if_playing));
+                            media.session_started();
 
                             _idle_inhibit = Some(tokio::spawn(async {
                                 platform::inhibit_idle("Active voice dictation session")
@@ -1337,7 +1344,9 @@ async fn daemon() -> Result<()> {
                         .await;
                         let _ = device_manager.stop();
                         let _ = gui_control_tx.send(GuiControl::SetHidden);
+                        media.session_ended();
                         _idle_inhibit = None;
+                        engine_stopped_at = Some(Instant::now());
                         daemon_state = DaemonState::Idle;
                         let _ = state_tx.send(daemon_state);
                         info!("Recovered to Idle state after audio task crash");
@@ -1369,12 +1378,10 @@ async fn daemon() -> Result<()> {
                             .await;
 
                             let _ = gui_control_tx.send(GuiControl::SetHidden);
-                            resume_paused_media(
-                                media_pause.take(),
-                                config.daemon.media_resume_delay_ms,
-                            );
+                            media.session_ended();
 
                             _idle_inhibit = None;
+                            engine_stopped_at = Some(Instant::now());
                             daemon_state = DaemonState::Idle;
                             let _ = state_tx.send(daemon_state);
                             info!("Returned to Idle state");
@@ -1432,7 +1439,7 @@ async fn daemon() -> Result<()> {
             DaemonState::Processing => {
                 info!("Entering Processing state");
 
-                resume_paused_media(media_pause.take(), config.daemon.media_resume_delay_ms);
+                media.session_ended();
 
                 let _ = gui_control_tx.send(GuiControl::SetTranscribing);
 
@@ -1602,21 +1609,6 @@ enum CaptureEnd {
     Running,
     Finish,
     Discard,
-}
-
-fn resume_paused_media(
-    pause: Option<tokio::task::JoinHandle<Option<platform::PausedMedia>>>,
-    delay_ms: u64,
-) {
-    let Some(pause) = pause else {
-        return;
-    };
-    tokio::spawn(async move {
-        if let Ok(Some(paused)) = pause.await {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let _ = tokio::task::spawn_blocking(move || platform::resume_media(paused)).await;
-        }
-    });
 }
 
 async fn abandon_session(
