@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.9.1
+Version:        0.10.0
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -83,6 +83,20 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.10.0-1
+- New push to talk: bind start to the press of a key and the new release
+  command to letting it go. A tap shorter than min_hold_ms, 250 ms by
+  default, is cancelled and types nothing. Set it to 0 to turn that off.
+  Restart the daemon before you add the binds.
+- A cancelled recording resumes the media it paused, and media stays
+  paused in a recording that directly follows a tap.
+- A start tries again after a start that failed.
+- New option incremental_finalize transcribes each part of a dictation at
+  a pause while you still talk, so the text comes sooner after you confirm.
+  It is off by default and needs a Parakeet model and the Silero speech
+  detection.
+- The daemon releases an unused engine after a cancelled recording too.
+
 * Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.9.1-1
 - The daemon no longer collects open files, and no longer crashes from
   that, while a monitor drops out and returns behind a hidden overlay.
