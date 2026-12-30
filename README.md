@@ -9,7 +9,7 @@ Voice dictation for Linux Wayland desktops and macOS. Press a key to start recor
 - **Opt-in OpenAI engines.** `openai:<model>` sends audio to OpenAI with your `OPENAI_API_KEY`. The realtime model streams a live preview.
 - **Post-processing stages.** Acronyms, punctuation and casing, word substitution, fuzzy matching against your own vocabulary, Harper grammar, and an optional LLM correction pass.
 - **Command mode.** Select text, speak an instruction such as "make this more formal", and an LLM of your choice rewrites the selection. It is off by default and works only on Hyprland (see [Command mode](#command-mode)).
-- **Per-app behaviour.** Text typed into terminals is escaped so the shell does not expand it, and the original window is refocused before typing.
+- **Per-app behaviour.** The focused app picks a category and a writing style. Chat apps drop the final period of a single sentence, editors skip the `punctuation` and `grammar` stages, and terminals get their text escaped so the shell does not expand it. The original window is refocused before typing.
 - **Correction learning.** After typing, the daemon watches for edits you make to the text. A fix you repeat becomes a word substitution.
 - **Overlay and tray.** A transparent overlay shows the recording state and the live text. A tray or menu bar icon offers device selection and daemon controls.
 - **Stays up.** If dictation cannot start because of a missing permission, model or API key, the daemon keeps running and tells you why when you try to record.
@@ -63,7 +63,7 @@ Optional:
 
 - `playerctl` to pause and resume media
 - `wl-clipboard`: the final text is also copied with `wl-copy`, so it survives an interrupted typing run. [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
-- Hyprland (`hyprctl`) for window refocus and terminal detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
+- Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
 - `wezterm` for correction learning inside wezterm
 
@@ -475,7 +475,7 @@ Before typing, the daemon checks that the window you started in is active. If an
 
 The reply is typed as one line, because a line break could run a command in a terminal or send a chat message. Only LibreOffice Writer, Mousepad and GNOME Text Editor keep line breaks.
 
-In the terminals listed under [Per-app behaviour](#per-app-behaviour), it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply.
+In terminals, including apps you assign to the terminal category under [Per-app behaviour](#per-app-behaviour), it also adds a backslash before each `$`, `` ` ``, `\` and `!` in the reply. Writing styles do not change the reply.
 
 If the backend fails, times out or cuts the reply short, nothing is typed and the daemon logs the reason.
 
@@ -493,17 +493,51 @@ A custom `~/.config/voice-dictation/ui/dictation.slint` follows these only when 
 
 ### Per-app behaviour
 
-When recording starts, the daemon notes the focused window: through `hyprctl activewindow` on Linux, and the frontmost app's bundle id on macOS. When you confirm, it:
+When recording starts, the daemon notes the focused app. On Linux that is the window class from `hyprctl activewindow`, and on macOS the frontmost app's bundle id. The app picks a category, and the category picks a writing style, the sanitisation rules and the typing speed. The daemon log names the class, category and style for every recording, with the class shown as `unknown` when no app was detected.
 
-1. Picks a profile. These windows count as terminals and everything else is general:
-   - Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`
-   - macOS bundle ids: `com.apple.Terminal`, `com.googlecode.iterm2`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.mitchellh.ghostty`
-2. Sanitises the text. Every profile strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them.
+The categories are terminal, editor, chat, browser, email and general. Terminals match these names exactly, and every other built-in app matches case-insensitively:
+
+- Terminal, Linux window classes: `kitty`, `Alacritty`, `foot`, `org.wezfurlong.wezterm`, `com.mitchellh.ghostty`, `ghostty`, `tmux`
+- Terminal, macOS bundle ids: `com.apple.Terminal`, `com.googlecode.iterm2`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.mitchellh.ghostty`
+- Editor: VS Code, VSCodium, Cursor, Zed, Neovide, Sublime Text and Xcode
+- Chat: Discord, Slack, Signal, Telegram, Element and Messages
+- Browser: Firefox, LibreWolf, Chromium, Chrome, Brave, Vivaldi, Edge and Safari
+- Email: Thunderbird, Betterbird, Geary, Evolution, KMail, Mail and Outlook
+
+The full lists of classes and bundle ids are in `dictation-engine/src/app_profile.rs`. Any other app is general.
+
+Each category has a writing style. A style only removes stages or trims the result, so it combines with `[pipeline]` and the `enable_*` switches and never turns a stage on.
+
+| Style | Effect | Default for |
+|---|---|---|
+| `formal` | Runs every configured stage | terminal, browser, email, general |
+| `casual` | Runs every configured stage, then drops the final period when the text is a single sentence | chat |
+| `literal` | Skips the `punctuation` and `grammar` stages. Every other configured stage runs | editor |
+
+`literal` does not lowercase anything or remove punctuation. Text the engine already cased and punctuated passes through unchanged. The default engine, `parakeet:default`, emits capitals, the pronoun I, commas and a final period by itself, so in an editor `literal` removes only the Harper grammar pass, and "sounds good, i will be there" still arrives as `Sounds good, I will be there.` The OpenAI engines run no stages, so `literal` changes nothing for them, while `casual` still drops the final period.
+
+The `[app_styles]` section adds apps and changes the style per category:
+
+```toml
+[app_styles]
+overrides = "obsidian=editor, com.apple.Notes=chat"
+chat = "formal"
+terminal = "literal"
+```
+
+Write `overrides` as one string of comma-separated `app=category` pairs. `voice-dictation config` saves it as a string, so if you wrote a TOML table there, changing any setting in the editor replaces the table with an empty string and your overrides are lost. The daemon logs a warning and ignores an entry with an unknown category, and an unknown style name, and the rest of the config still loads.
+
+When you confirm, the daemon:
+
+1. Runs the stages the style allows on the final text, then the style's final step. The live preview uses the same stage list.
+2. Sanitises the text. Every category strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them, whatever their style.
 3. On Linux, copies the text with `wl-copy` as a backup.
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux types everything at once with `wtype`. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 
-On Linux compositors other than Hyprland, steps 1 and 4 are skipped and every target gets the general profile. [Command mode](#command-mode) refuses to run there.
+`retry` sanitises and types for the window focused when it runs. It types the stored text, which already had the original app's style applied. With `--retranscribe` it runs every configured stage and applies no style.
+
+On Linux compositors other than Hyprland, the focused app is unknown, so every recording gets the general category and style, and step 4 is skipped. [Command mode](#command-mode) refuses to run there.
 
 ### Correction learning
 
@@ -573,7 +607,7 @@ dictation-engine/             The daemon
   src/openai_realtime_engine.rs  OpenAI realtime engine
   src/audio_backend/          PipeWire and cpal capture
   src/post_processing/        Stages and sanitisation
-  src/app_profile.rs          Terminal detection and typing profiles
+  src/app_profile.rs          App categories, writing styles and typing profiles
   src/platform/linux/         D-Bus control, hyprctl focus, wtype, tray, IME probe
   src/platform/macos/         Socket control, permissions, focus, typing, menu bar, media
 dictation-config/             The config file model shared by the daemon and tools

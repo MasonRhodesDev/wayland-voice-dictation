@@ -10,7 +10,7 @@ use dictation_config::{
 };
 use tracing::warn;
 
-use crate::app_profile::AppProfile;
+use crate::app_profile::AppStyles;
 use crate::control::StopSignal;
 use crate::platform::{self, FocusTarget};
 use crate::post_processing::{
@@ -439,6 +439,7 @@ fn typing_pieces(text: &str) -> Vec<&str> {
 pub async fn deliver<W, T, TypeFut>(
     rewritten: &str,
     window: &W,
+    app_styles: &AppStyles,
     stop: &StopSignal,
     mut type_text: T,
     on_progress: impl Fn(usize, usize),
@@ -448,7 +449,7 @@ where
     T: FnMut(String) -> TypeFut,
     TypeFut: Future<Output = Result<()>>,
 {
-    let profile = AppProfile::from_window_class(window.class());
+    let profile = app_styles.profile(Some(window.class()));
     let sanitizer = SanitizationProcessor::new(profile.sanitization, profile.category);
     let sanitized = sanitizer.process(rewritten)?;
     let text = if MULTI_LINE_SAFE_CLASSES.contains(&window.class()) {
@@ -948,10 +949,19 @@ mod tests {
         window: &FakeWindow,
         text: &str,
     ) -> (Result<(), CommandFailure>, Option<String>) {
+        typed_with_styles(window, text, &AppStyles::default()).await
+    }
+
+    async fn typed_with_styles(
+        window: &FakeWindow,
+        text: &str,
+        app_styles: &AppStyles,
+    ) -> (Result<(), CommandFailure>, Option<String>) {
         let mut typed = None;
         let result = deliver(
             text,
             window,
+            app_styles,
             &never_stopped(),
             |piece| {
                 typed.get_or_insert_with(String::new).push_str(&piece);
@@ -984,6 +994,7 @@ mod tests {
         deliver(
             &reply,
             &window,
+            &AppStyles::default(),
             &never_stopped(),
             |piece| {
                 typed.borrow_mut().push_str(&piece);
@@ -1009,6 +1020,7 @@ mod tests {
         let failure = deliver(
             reply,
             &window,
+            &AppStyles::default(),
             &never_stopped(),
             |piece| {
                 typed.push_str(&piece);
@@ -1043,6 +1055,7 @@ mod tests {
         let result = deliver(
             &"word ".repeat(200),
             &window,
+            &AppStyles::default(),
             &never_stopped(),
             |piece| {
                 assert!(piece.chars().count() <= 32);
@@ -1066,6 +1079,7 @@ mod tests {
             let failure = deliver(
                 "first\nsecond",
                 &focused("mousepad"),
+                &AppStyles::default(),
                 &stop,
                 |piece| {
                     typed.push_str(&piece);
@@ -1084,10 +1098,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_configured_as_a_terminal_gets_the_reply_escaped() {
+        let config = Config::parse("[app_styles]\noverrides = \"my-terminal=terminal\"\n").unwrap();
+        let configured = AppStyles::from_config(&config.app_styles);
+        let window = focused("my-terminal");
+        for (app_styles, expected) in
+            [(AppStyles::default(), "echo $HOME"), (configured, "echo \\$HOME")]
+        {
+            let (result, typed) = typed_with_styles(&window, "echo $HOME", &app_styles).await;
+            result.unwrap();
+            assert_eq!(typed.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn a_typing_error_is_reported_as_partly_typed() {
         let failure = deliver(
             "some text",
             &focused("foot"),
+            &AppStyles::default(),
             &never_stopped(),
             |_| async { bail!("wtype was killed") },
             |_, _| {},

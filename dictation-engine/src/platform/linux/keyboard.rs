@@ -44,6 +44,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::app_profile::AppStyles;
     use crate::command_mode::{deliver, CapturedWindow, CommandFailure};
     use crate::control::{CommandQueue, DaemonCommand};
 
@@ -89,7 +90,15 @@ mod tests {
                         wtype.arg(script);
                         run_wtype(wtype, &piece).await
                     };
-                    deliver(reply, &ActiveWindow, &stop, type_text, |_, _| {}).await
+                    deliver(
+                        reply,
+                        &ActiveWindow,
+                        &AppStyles::default(),
+                        &stop,
+                        type_text,
+                        |_, _| {},
+                    )
+                    .await
                 }
             });
             let cancel = async {
