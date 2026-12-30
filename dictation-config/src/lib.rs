@@ -29,6 +29,11 @@ pub struct DaemonConfig {
     pub enable_grammar: bool,
     pub enable_word_substitution: bool,
     pub enable_fuzzy_vocab: bool,
+    pub enable_context_biasing: bool,
+    pub context_focused_field: bool,
+    pub context_terminal_pane: bool,
+    pub context_window_title: bool,
+    pub context_max_words: usize,
     pub silence_threshold_db: f32,
     pub vad_enabled: bool,
     pub vad_threshold: f32,
@@ -74,6 +79,11 @@ impl Default for DaemonConfig {
             enable_grammar: true,
             enable_word_substitution: true,
             enable_fuzzy_vocab: true,
+            enable_context_biasing: false,
+            context_focused_field: true,
+            context_terminal_pane: true,
+            context_window_title: true,
+            context_max_words: 40,
             silence_threshold_db: -60.0,
             vad_enabled: true,
             vad_threshold: 0.5,
@@ -371,6 +381,12 @@ mod tests {
     fn retired_keys_still_parse() {
         let cfg = Config::parse("[daemon]\ndebug_audio = true\n").unwrap();
         assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn context_biasing_is_off_by_default() {
+        let cfg = Config::default();
+        assert!(!cfg.daemon.enable_context_biasing);
     }
 
     #[test]

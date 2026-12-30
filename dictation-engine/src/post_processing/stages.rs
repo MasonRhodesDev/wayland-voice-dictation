@@ -10,6 +10,7 @@ use super::{
     WordSubstitutionProcessor,
 };
 use crate::chat_server::ChatServer;
+use crate::context::ContextBias;
 use crate::user_dictionary::UserDictionary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,6 +151,7 @@ pub struct StageContext {
     pub user_dict: Option<Arc<UserDictionary>>,
     pub word_sub: Option<WordSubstitutionProcessor>,
     pub llm: Option<LlmCorrectionConfig>,
+    pub context: ContextBias,
     pub llm_credentials: CredentialCache,
     pub llm_format: Option<LlmFormatContext>,
 }
@@ -177,8 +179,9 @@ impl Pipeline {
                     None => debug!("pipeline: word_substitution listed but no rules loaded"),
                 },
                 Stage::FuzzyVocab => match &ctx.user_dict {
-                    Some(d) => pipeline
-                        .add_processor(Box::new(FuzzyVocabularyProcessor::new(Arc::clone(d)))),
+                    Some(d) => pipeline.add_processor(Box::new(
+                        FuzzyVocabularyProcessor::with_context(Arc::clone(d), ctx.context.clone()),
+                    )),
                     None => debug!("pipeline: fuzzy_vocab listed but no user dictionary"),
                 },
                 Stage::Grammar => pipeline.add_processor(Box::new(GrammarProcessor::new())),
@@ -266,6 +269,35 @@ mod tests {
     fn unknown_names_are_skipped() {
         let got = resolve_stages(&[], Some("grammar,bogus"), StageSwitches::default());
         assert_eq!(got, vec![Stage::Grammar]);
+    }
+
+    #[test]
+    fn context_words_survive_the_local_final_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_words.txt");
+        let dict = Arc::new(UserDictionary::with_paths(path.clone(), None).unwrap());
+        let context = ContextBias::default();
+        let words = crate::context::ContextWords::spelled(&[
+            ("hotword_trie", "hotword trie"),
+            ("hyprctl", "hyprctl"),
+        ]);
+        assert!(context.begin_session().publish(words));
+        let ctx = StageContext {
+            user_dict: Some(Arc::clone(&dict)),
+            context: context.clone(),
+            ..StageContext::default()
+        };
+        let stages = resolve_stages(LOCAL_MODEL_STAGES, None, StageSwitches::default());
+        let p = Pipeline::from_stages(&stages, &ctx, PipelinePass::Final);
+        let out = p.process("open the hotword trie and run hyprctl").unwrap();
+        assert!(out.contains("hotword_trie"), "{out}");
+        assert!(out.contains("hyprctl"), "{out}");
+        assert!(dict.app_words().is_empty());
+        assert!(!path.exists());
+
+        context.clear();
+        let out = p.process("open the hotword trie").unwrap();
+        assert!(!out.contains("hotword_trie"), "{out}");
     }
 
     #[test]

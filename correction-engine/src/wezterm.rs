@@ -106,7 +106,8 @@ impl WeztermCli {
             .arg("--no-auto-start")
             .args(args)
             .env("WEZTERM_UNIX_SOCKET", &self.socket)
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
 
         let output = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
             .await

@@ -11,6 +11,7 @@ pub mod audio_backend;
 pub mod chat_server;
 pub mod chunking;
 pub mod command_mode;
+mod context;
 pub mod control;
 pub mod control_ipc;
 pub mod ctc_direct_engine;
@@ -39,6 +40,7 @@ pub use dictation_types::{GuiControl, GuiState, GuiStatus};
 
 use audio_backend::{AudioBackend, AudioBackendConfig, BackendType};
 use command_mode::{CapturedWindow, CommandFailure};
+use context::{ContextBias, ContextGatherer, ContextSettings, ContextTarget, SourceSwitches};
 use control::{
     relay_unheld, CommandQueue, Confirms, ControlContext, DaemonCommand, DaemonState, HoldTimer,
 };
@@ -67,6 +69,20 @@ fn confirms_session(session: Option<&RecordingSession>, confirm: DaemonCommand) 
     confirm.confirms_recording(session.is_some_and(|session| session.command_selection.is_some()))
 }
 
+fn context_target(
+    command_selection: Option<&str>,
+    window: Option<&platform::FocusTarget>,
+) -> Option<ContextTarget> {
+    if command_selection.is_some() {
+        return None;
+    }
+    window.map(|window| ContextTarget {
+        class: window.class().to_string(),
+        title: window.title().to_string(),
+        pid: window.pid(),
+    })
+}
+
 trait EngineConfig {
     fn pipeline_for(&self, provider: Provider) -> Option<&str>;
     fn stage_switches(&self) -> StageSwitches;
@@ -78,7 +94,8 @@ trait EngineConfig {
         llm_credentials: CredentialCache,
         category: window_detect::AppCategory,
     ) -> StageContext;
-    fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions;
+    fn engine_options(&self, user_dict: &UserDictionary, context: &ContextBias) -> EngineOptions;
+    fn context_settings(&self) -> ContextSettings;
     fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings;
     fn begin_session_vad(&self, detector: &vad::SharedVad) -> vad::SessionVad;
     fn incremental_finalize_obstacle(
@@ -126,6 +143,7 @@ impl EngineConfig for Config {
                 server: self.command_mode.clone(),
                 category,
             }),
+            context: ContextBias::default(),
         }
     }
 
@@ -137,8 +155,24 @@ impl EngineConfig for Config {
         )
     }
 
-    fn engine_options(&self, user_dict: &UserDictionary) -> EngineOptions {
-        EngineOptions { openai: openai_engine::options(&self.openai, &user_dict.app_words()) }
+    fn engine_options(&self, user_dict: &UserDictionary, context: &ContextBias) -> EngineOptions {
+        EngineOptions {
+            openai: openai_engine::options(&self.openai, &user_dict.app_words()),
+            context: context.clone(),
+        }
+    }
+
+    fn context_settings(&self) -> ContextSettings {
+        let daemon = &self.daemon;
+        ContextSettings {
+            enabled: daemon.enable_context_biasing,
+            sources: SourceSwitches {
+                focused_field: daemon.context_focused_field,
+                terminal_pane: daemon.context_terminal_pane,
+                window_title: daemon.context_window_title,
+            },
+            max_words: daemon.context_max_words,
+        }
     }
 
     fn vad_settings(&self, sample_rate: u32) -> vad::VadSettings {
@@ -766,6 +800,22 @@ async fn daemon() -> Result<()> {
 
     let health_state = Arc::new(HealthState::new());
 
+    let context_bias = ContextBias::default();
+    let context_settings = config.context_settings();
+    let context_gatherer = ContextGatherer::new(context_bias.clone(), context_settings);
+    context_gatherer.warm();
+    if context_gatherer.is_active() {
+        info!("Context biasing on (up to {} words per recording)", config.daemon.context_max_words);
+    } else if context_settings.enabled {
+        let reason = if context_settings.max_words == 0 {
+            "context_max_words is 0"
+        } else {
+            "no context source is available"
+        };
+        info!("Context biasing is enabled but stays off: {reason}");
+    }
+    let mut context_gathering: Option<tokio::task::JoinHandle<()>> = None;
+
     let mut recent = RecentUtterances::new(config.daemon.recent_utterances);
     if recent.keeps_audio() {
         info!(
@@ -885,29 +935,30 @@ async fn daemon() -> Result<()> {
         });
     }
 
-    let mut preview_engine: Option<Arc<dyn StreamingEngine>> = if model_spec
-        .unavailable_reason()
-        .is_none()
-    {
-        match model_spec.create_streaming_engine(sample_rate, &config.engine_options(&user_dict)) {
-            Ok(engine) => {
-                info!(
-                    "Post-processing stages for {}: {}",
-                    model_spec,
-                    describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
-                );
-                info!("Engine {} loaded and ready", model_spec);
-                health_state.engine_healthy.store(true, Ordering::Relaxed);
-                Some(engine)
+    let mut preview_engine: Option<Arc<dyn StreamingEngine>> =
+        if model_spec.unavailable_reason().is_none() {
+            match model_spec.create_streaming_engine(
+                sample_rate,
+                &config.engine_options(&user_dict, &context_bias),
+            ) {
+                Ok(engine) => {
+                    info!(
+                        "Post-processing stages for {}: {}",
+                        model_spec,
+                        describe_stages(&config.session_stages(&model_spec, engine.as_ref()))
+                    );
+                    info!("Engine {} loaded and ready", model_spec);
+                    health_state.engine_healthy.store(true, Ordering::Relaxed);
+                    Some(engine)
+                }
+                Err(e) => {
+                    error!("Failed to load engine {}: {:#}", model_spec, e);
+                    None
+                }
             }
-            Err(e) => {
-                error!("Failed to load engine {}: {:#}", model_spec, e);
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let mut engine_stopped_at: Option<Instant> = None;
     let mut engine_load = EngineLoad::default();
 
@@ -1089,7 +1140,8 @@ async fn daemon() -> Result<()> {
                                                 load_engine(
                                                     model_spec.clone(),
                                                     sample_rate,
-                                                    config.engine_options(&user_dict),
+                                                    config
+                                                        .engine_options(&user_dict, &context_bias),
                                                 )
                                             })
                                             .await
@@ -1109,6 +1161,10 @@ async fn daemon() -> Result<()> {
                                 continue;
                             };
                             focus_target = target;
+                            context_gathering = context_gatherer.start(context_target(
+                                command_selection.as_deref(),
+                                focus_target.as_ref(),
+                            ));
                             let focus_class = focus_target.as_ref().map(|t| t.class());
                             session_profile = app_styles.profile(focus_class);
                             info!(
@@ -1246,6 +1302,7 @@ async fn daemon() -> Result<()> {
                             let preview_ctx = StageContext {
                                 user_dict: Some(Arc::clone(&user_dict)),
                                 word_sub: word_sub.clone(),
+                                context: context_bias.clone(),
                                 ..StageContext::default()
                             };
                             let mut cancel_rx_preview = cancel_tx.subscribe();
@@ -1386,7 +1443,11 @@ async fn daemon() -> Result<()> {
                                     gui_control_tx: &gui_control_tx,
                                 },
                                 |spec, rate| {
-                                    load_engine(spec, rate, config.engine_options(&user_dict))
+                                    load_engine(
+                                        spec,
+                                        rate,
+                                        config.engine_options(&user_dict, &context_bias),
+                                    )
                                 },
                                 |text| {
                                     type_retried_text(
@@ -1449,6 +1510,7 @@ async fn daemon() -> Result<()> {
                         .await;
                         let _ = device_manager.stop();
                         let _ = gui_control_tx.send(GuiControl::SetHidden);
+                        context_gatherer.end(context_gathering.take());
                         media.session_ended();
                         _idle_inhibit = None;
                         engine_stopped_at = Some(Instant::now());
@@ -1485,6 +1547,7 @@ async fn daemon() -> Result<()> {
                             let _ = gui_control_tx.send(GuiControl::SetHidden);
                             media.session_ended();
 
+                            context_gatherer.end(context_gathering.take());
                             _idle_inhibit = None;
                             engine_stopped_at = Some(Instant::now());
                             daemon_state = DaemonState::Idle;
@@ -1493,6 +1556,7 @@ async fn daemon() -> Result<()> {
                         }
                         DaemonCommand::Shutdown => {
                             info!("Shutdown during recording");
+                            context_gatherer.end(context_gathering.take());
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
@@ -1511,6 +1575,7 @@ async fn daemon() -> Result<()> {
                         DaemonCommand::Restart => {
                             info!("Restart during recording");
                             restart_requested = true;
+                            context_gatherer.end(context_gathering.take());
 
                             let _ = device_manager.stop();
                             let _ = device_manager.flush();
@@ -1569,6 +1634,8 @@ async fn daemon() -> Result<()> {
                     .engine
                     .clone();
 
+                ContextGatherer::settle(context_gathering.take()).await;
+
                 let captured = session_engine.get_audio_buffer();
                 let audio_buffer_len = captured.len();
                 info!("Audio buffer contains {} samples", audio_buffer_len);
@@ -1614,12 +1681,15 @@ async fn daemon() -> Result<()> {
                     let final_stages = session_profile
                         .style
                         .restrict(&config.session_stages(&model_spec, session_engine.as_ref()));
-                    let final_ctx = config.final_stage_context(
-                        &user_dict,
-                        word_sub.clone(),
-                        aws_credentials.clone(),
-                        session_profile.category,
-                    );
+                    let final_ctx = StageContext {
+                        context: context_bias.clone(),
+                        ..config.final_stage_context(
+                            &user_dict,
+                            word_sub.clone(),
+                            aws_credentials.clone(),
+                            session_profile.category,
+                        )
+                    };
                     let pipeline =
                         Pipeline::from_stages(&final_stages, &final_ctx, PipelinePass::Final);
                     let processed_result = session_profile
@@ -1687,6 +1757,7 @@ async fn daemon() -> Result<()> {
 
                 let _ = device_manager.stop();
 
+                context_gatherer.end(None);
                 session = None;
                 _idle_inhibit = None;
                 engine_stopped_at = Some(Instant::now());
@@ -2052,7 +2123,10 @@ pub async fn transcribe_file(
     } else {
         None
     };
-    let engine = spec.create_streaming_engine(16_000, &config.engine_options(&user_dict))?;
+    let engine = spec.create_streaming_engine(
+        16_000,
+        &config.engine_options(&user_dict, &ContextBias::default()),
+    )?;
     let stages = match stages_override {
         Some(list) => resolve_stages(&engine.default_stages(), Some(list), config.stage_switches()),
         None => config.session_stages(&spec, engine.as_ref()),
@@ -2125,6 +2199,18 @@ pub async fn transcribe_file(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_plain_dictation_reads_the_window_it_types_into() {
+        let window = platform::FocusTarget::from_active_window(
+            r#"{"address": "0x1", "class": "editor", "title": "hotword_trie.rs", "pid": 42}"#,
+        )
+        .unwrap();
+        let read = context_target(None, Some(&window)).unwrap();
+        assert_eq!((read.title.as_str(), read.pid), ("hotword_trie.rs", Some(42)));
+        assert!(context_target(Some("selected text"), Some(&window)).is_none());
+    }
 
     #[test]
     fn a_known_terminal_or_editor_stays_one_when_its_style_is_overridden() {

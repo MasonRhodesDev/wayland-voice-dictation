@@ -46,6 +46,7 @@ flowchart TD
 
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
+- **Opt-in context biasing:** with `enable_context_biasing = true`, the daemon reads unusual words from the window you dictate into and uses them on your machine only. They are not sent to OpenAI or to an LLM as hints. A word you dictate can take its on-screen spelling, and that text goes wherever your dictated text goes (see [Context biasing](#context-biasing)).
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
@@ -449,6 +450,34 @@ To compare engines or stage lists on one recording, convert it to 16 kHz mono an
 ```bash
 voice-dictation transcribe-file clip.wav --model parakeet:default --stages none --paced
 ```
+
+### Context biasing
+
+Context biasing makes one recording prefer the unusual words on your screen, such as `hotword_trie` or `hyprctl`. It is off by default:
+
+```toml
+[daemon]
+enable_context_biasing = true
+context_focused_field = true
+context_terminal_pane = true
+context_window_title = true
+context_max_words = 40
+```
+
+When a recording starts, audio capture begins first. In the background the daemon reads the window it will type into: up to 2000 characters around the cursor of the focused text field over AT-SPI (password fields are skipped), the visible text of the active wezterm pane, and the window title. A source that takes longer than 300 ms is skipped. The daemon keeps up to `context_max_words` distinctive words: identifiers and words outside the English dictionary. Common words, typos of common words, numbers, hashes and terminal noise are dropped. When the list is full, the focused field ranks above the terminal pane, and the pane ranks above the title.
+
+The words bias that recording only:
+
+- The `parakeet:ctc-direct` engine boosts them in beam search at half the weight of a `hotwords.txt` entry.
+- The `fuzzy_vocab` stage matches them exactly, or as a split identifier, and restores their on-screen spelling, so "hotword trie" becomes `hotword_trie`. They are never matched fuzzily, so a similar on-screen word cannot pull correct speech toward it. Your dictionary wins when both have the same word.
+
+The words stay in memory and are dropped when the recording ends. They are never written to the user dictionary or any file, and the daemon logs only their count. Command mode does not read the window for words, and `retry` does not use words from the screen.
+
+The list of words stays on your machine. No OpenAI request carries it, and the `llm_correction` and `llm_format` stages do not receive it. The dictated text itself can hold a spelling that `fuzzy_vocab` restored, and it goes wherever your dictated text goes, for example to the endpoint of an LLM stage you turned on. With an OpenAI engine, the words have an effect only if you add `fuzzy_vocab` to `openai` under `[pipeline]`.
+
+Tokens that look like API keys, access tokens or recovery codes are not kept, and neither are long runs of random-looking base64 text such as key files. These rules are a heuristic, so a password in clear text or a piece of a secret can still be in the list while you record.
+
+The focused field source is Linux only and needs accessibility on for GTK apps (`enable_accessibility_bridge`). On macOS no source can read context yet, so context biasing stays off there and the daemon logs that at startup.
 
 ### LLM correction
 

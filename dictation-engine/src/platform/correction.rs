@@ -146,7 +146,7 @@ impl CorrectionLearning {
     }
 }
 
-fn wezterm_cli() -> Option<WeztermCli> {
+pub(crate) fn wezterm_cli() -> Option<WeztermCli> {
     let install = wezterm_install()?;
     WeztermCli::discover(&install.program, &install.socket_dir)
 }

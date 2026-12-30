@@ -1,11 +1,13 @@
 pub mod connection;
 pub mod diff;
 pub mod event_filter;
+pub mod focused_text;
 pub mod store;
 pub mod types;
 pub mod wezterm;
 
 pub use connection::{AtspiConnection, MockTextChangeSource, TextChangeSource};
+pub use focused_text::FocusedTextReader;
 pub use store::CorrectionStore;
 pub use types::{
     CorrectionPair, CorrectionStats, EventScope, EventSource, InjectionContext, MonitorConfig,

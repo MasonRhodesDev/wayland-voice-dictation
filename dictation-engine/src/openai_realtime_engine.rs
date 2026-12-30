@@ -513,6 +513,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_requests_never_carry_screen_words() {
+        use crate::context::{ContextBias, ContextWords};
+        use crate::EngineConfig;
+
+        let bias = ContextBias::default();
+        let words = ContextWords::spelled(&[("hyprctl", "hyprctl")]);
+        assert!(bias.begin_session().publish(words));
+        let mut config = dictation_config::Config::default();
+        config.daemon.enable_context_biasing = true;
+        config.openai.extra_keywords = "WorkOS".into();
+        let dir = tempfile::tempdir().unwrap();
+        let dictionary = crate::user_dictionary::UserDictionary::with_paths(
+            dir.path().join("user_words.txt"),
+            None,
+        )
+        .unwrap();
+        let options = config.engine_options(&dictionary, &bias);
+        assert_eq!(options.context.words().glossary(), ["hyprctl"]);
+
+        let session = session_update("gpt-live-transcribe", &options.openai).to_string();
+        let (url, server) = mock_batch_server().await;
+        let openai = OpenAiOptions { transcriptions_url: Some(url), ..options.openai };
+        openai_engine::transcribe(
+            &reqwest::Client::new(),
+            "test-key",
+            FALLBACK_MODEL,
+            &[100i16; 1600],
+            16_000,
+            &openai,
+        )
+        .await
+        .unwrap();
+        for request in [session, server.await.unwrap()] {
+            assert!(request.contains("WorkOS"));
+            assert!(!request.contains("hyprctl"));
+        }
+    }
+
+    #[tokio::test]
     async fn reset_discards_the_session() {
         let opts = OpenAiOptions {
             realtime_url: "ws://127.0.0.1:9".into(),
