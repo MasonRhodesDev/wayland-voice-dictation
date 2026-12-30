@@ -2,9 +2,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dictation_engine::chunking::{
-    transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult,
-};
+use dictation_engine::chunking::transcribe_in_chunks;
 use dictation_engine::platform::type_words;
 use dictation_engine::stream_engine::{
     final_transcript, transcribe_samples, LocalEngineDriver, LocalModel, StreamingEngine,
@@ -105,11 +103,8 @@ async fn debug_logs_hold_no_transcribed_typed_or_observed_text() {
     engine.finish();
     final_transcript(&mut events, || {}).await.unwrap();
 
-    let chunks = ChunkConfig::new(2, 1, 16_000);
-    let merged = transcribe_chunked_with_timestamps(&vec![1; 80_000], &chunks, |_| {
-        Ok(TimestampedChunkResult { text: "private chunk".into(), words: Vec::new() })
-    });
-    assert!(merged.is_ok());
+    let text = transcribe_in_chunks(&vec![1; 40 * 16_000], 16_000, |_| Ok("private chunk".into()));
+    assert_eq!(text.unwrap(), "private chunk private chunk");
 
     #[cfg(feature = "correction")]
     observe_a_private_field_edit().await;
@@ -121,7 +116,7 @@ async fn debug_logs_hold_no_transcribed_typed_or_observed_text() {
         "driver: partial",
         "driver: final",
         "driver: froze segment 0",
-        "transcribe_chunked_ts: chunk 0 -> 13 chars",
+        "chunk 0 (0.0s",
         "Typing 13 characters",
     ];
     if cfg!(feature = "correction") {
