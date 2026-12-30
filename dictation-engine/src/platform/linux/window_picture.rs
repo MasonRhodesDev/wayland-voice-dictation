@@ -18,7 +18,7 @@ pub(crate) async fn read_window_picture(area: Option<&str>) -> Result<String> {
 
 async fn picture_text(area: &str) -> Result<String> {
     let mut tesseract = Command::new("tesseract")
-        .args(["stdin", "stdout", "tsv"])
+        .args(["stdin", "stdout", "--psm", "6", "tsv"])
         .env("OMP_THREAD_LIMIT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
