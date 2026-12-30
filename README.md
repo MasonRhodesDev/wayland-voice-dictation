@@ -64,7 +64,7 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
-- `wl-clipboard` to paste text into windows that take no input-method text, and to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
+- `wl-clipboard` to paste text into windows that take no input-method text, and, if you turn that on, to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
 - Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
 - `wezterm` for correction learning inside wezterm
@@ -363,12 +363,12 @@ These keys go in the `[daemon]` section:
 
 ```toml
 text_writer = "ime"                     # first writer to try: ime, paste or wtype
-keep_result_in_clipboard = true         # leave each result on the clipboard
+keep_result_in_clipboard = false        # true also leaves each result on the clipboard
 ime_in_terminals = false                # let terminals use the first two writers
 paste_restore_delay_ms = 500            # wait before the old clipboard is put back, 50 to 5000
 ```
 
-**Clipboard.** With `keep_result_in_clipboard = true` every result replaces what was on the clipboard, so you can paste it by hand. Set it to `false` to keep your own clipboard: the input method and `wtype` do not use it, and the paste writer puts back everything that was on it after `paste_restore_delay_ms`. Something you copy during that delay is kept, as long as the daemon can read the clipboard. If the clipboard cannot be read completely within 1.5 seconds, or holds more than 64 MiB, the paste writer is skipped. Without the `wlr-data-control` protocol only one type, preferably plain text, is put back. The daemon itself serves the clipboard it put back, so your old clipboard is lost if the daemon stops before you copy something else, or during the delay.
+**Clipboard.** By default your clipboard stays yours: the input method and `wtype` do not use it, and the paste writer puts back everything that was on it after `paste_restore_delay_ms`. Something you copy during that delay is kept, as long as the daemon can read the clipboard. If the clipboard cannot be read completely within 1.5 seconds, or holds more than 64 MiB, the paste writer is skipped. Without the `wlr-data-control` protocol only one type, preferably plain text, is put back. The daemon itself serves the clipboard it put back, so your old clipboard is lost if the daemon stops before you copy something else, or during the delay. With `keep_result_in_clipboard = true` every result replaces what was on the clipboard, so you can paste it by hand.
 
 **Terminals.** Terminals get `wtype` only, unless `ime_in_terminals = true`. The daemon knows the terminals listed under [Per-app behaviour](#per-app-behaviour). If yours is missing, add it to `overrides` there as a `terminal`, because Ctrl+V does not paste in most terminals. The window class comes from `hyprctl`, so on other compositors every window is unknown. Unknown windows also get `wtype` only, or the input method and then `wtype` with `ime_in_terminals = true`. They never get the paste writer, because the right paste shortcut is not known.
 
@@ -590,7 +590,7 @@ When you confirm, the daemon:
 
 1. Runs the stages the style allows on the final text, then the style's final step. The live preview uses the same stage list.
 2. Sanitises the text. Every category strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them, whatever their style.
-3. On Linux, copies the text with `wl-copy` as a backup, unless `keep_result_in_clipboard = false`.
+3. On Linux, copies the text with `wl-copy` as a backup if `keep_result_in_clipboard = true`.
 4. Refocuses the original window, in case you switched windows while speaking.
 5. Types the text. Linux uses the first [text writer](#text-writers) that works. macOS posts keyboard events, word by word with a 50 ms pause in terminals.
 

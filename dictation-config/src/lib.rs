@@ -92,7 +92,7 @@ impl Default for DaemonConfig {
             correction_backend_wezterm: true,
             recent_utterances: DEFAULT_RECENT_UTTERANCES,
             text_writer: "ime".to_string(),
-            keep_result_in_clipboard: true,
+            keep_result_in_clipboard: false,
             ime_in_terminals: false,
             paste_restore_delay_ms: 500,
         }
@@ -374,10 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn a_config_from_before_the_writer_chain_starts_at_the_input_method_and_keeps_the_result() {
+    fn a_config_from_before_the_writer_chain_starts_at_the_input_method_and_leaves_the_clipboard_alone(
+    ) {
         let cfg = Config::parse("[daemon]\naudio_device = \"default\"\n").unwrap();
         assert_eq!(cfg.daemon.text_writer, "ime");
-        assert!(cfg.daemon.keep_result_in_clipboard);
+        assert!(!cfg.daemon.keep_result_in_clipboard);
         assert!(!cfg.daemon.ime_in_terminals);
         assert_eq!(cfg.daemon.paste_restore_delay_ms, 500);
     }

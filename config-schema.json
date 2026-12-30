@@ -266,7 +266,7 @@
           "label": "Keep Result in Clipboard",
           "description": "Also leave the dictated text on the clipboard, replacing whatever was there, so a dictation that did not land can still be pasted by hand. Off: your clipboard is left alone, or put back after a paste.",
           "type": "boolean",
-          "default": true,
+          "default": false,
           "ui_widget": "toggle"
         },
         {
