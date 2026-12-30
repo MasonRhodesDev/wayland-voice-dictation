@@ -1,10 +1,10 @@
 use anyhow::Result;
-use parakeet_rs::{ParakeetTDT, TimestampMode, Transcriber};
+use parakeet_rs::{ParakeetTDT, Transcriber};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
 
-use crate::chunking::{transcribe_chunked_with_timestamps, ChunkConfig, TimestampedChunkResult};
+use crate::chunking::transcribe_in_chunks;
 use crate::engine::{lock_model, TranscriptionEngine};
 
 const MIN_AUDIO_SAMPLES: usize = 2400;
@@ -17,7 +17,6 @@ pub struct ParakeetEngine {
     sample_rate: u32,
     current_text: Arc<Mutex<String>>,
     last_transcribed_len: Arc<Mutex<usize>>,
-    chunk_config: ChunkConfig,
 }
 
 impl ParakeetEngine {
@@ -30,15 +29,12 @@ impl ParakeetEngine {
 
         let parakeet = ParakeetTDT::from_pretrained(model_path.to_str().unwrap_or("."), None)?;
 
-        let chunk_config = ChunkConfig::new(30, 2, sample_rate);
-
         Ok(Self {
             parakeet: Arc::new(Mutex::new(parakeet)),
             audio_buffer: Arc::new(Mutex::new(Vec::with_capacity(480_000))),
             sample_rate,
             current_text: Arc::new(Mutex::new(String::new())),
             last_transcribed_len: Arc::new(Mutex::new(0)),
-            chunk_config,
         })
     }
 
@@ -56,23 +52,6 @@ impl ParakeetEngine {
         let result = parakeet.transcribe_samples(f32_samples, self.sample_rate, 1, None)?;
 
         Ok(result.text)
-    }
-
-    fn transcribe_chunk_with_timestamps(&self, samples: &[i16]) -> Result<TimestampedChunkResult> {
-        if samples.is_empty() {
-            return Ok(TimestampedChunkResult { text: String::new(), words: Vec::new() });
-        }
-
-        let f32_samples = Self::samples_to_f32(samples);
-        let mut parakeet = lock_model(&self.parakeet);
-        let result = parakeet.transcribe_samples(
-            f32_samples,
-            self.sample_rate,
-            1,
-            Some(TimestampMode::Words),
-        )?;
-
-        Ok(TimestampedChunkResult { text: result.text, words: result.tokens })
     }
 
     fn transcribe_buffer(&self, samples: &[i16]) -> Result<String> {
@@ -96,13 +75,7 @@ impl ParakeetEngine {
         let normalized = normalize_audio(samples, 3000.0, 20.0);
         let samples = &normalized;
 
-        if self.chunk_config.needs_chunking(samples) {
-            return transcribe_chunked_with_timestamps(samples, &self.chunk_config, |chunk| {
-                self.transcribe_chunk_with_timestamps(chunk)
-            });
-        }
-
-        self.transcribe_chunk(samples)
+        transcribe_in_chunks(samples, self.sample_rate, |chunk| self.transcribe_chunk(chunk))
     }
 }
 

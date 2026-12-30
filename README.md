@@ -653,6 +653,7 @@ correction-engine/            Correction learning store, diffing and wezterm bac
 slint-gui/                    Overlay (Slint)
 test-loop-ui/                 The test-loop window
 third_party/layer-shika-adapters/  Patched crate for overlay mouse passthrough and monitor changes
+third_party/parakeet-rs/  Patched parakeet-rs 0.2.7 that keeps speech after a pause
 tests/hyprland/               Overlay scenarios in a nested Hyprland
 dist/
   voice-dictation.service     systemd user unit
