@@ -244,10 +244,16 @@ pub trait CapturedWindow {
             if self.is_active().await {
                 return true;
             }
+            self.refocus_or_warn().await;
+            self.is_active().await
+        }
+    }
+
+    fn refocus_or_warn(&self) -> impl Future<Output = ()> {
+        async {
             if let Err(error) = self.refocus().await {
                 warn!("Could not refocus the captured window: {error:#}");
             }
-            self.is_active().await
         }
     }
 }
@@ -1043,6 +1049,27 @@ mod tests {
             assert!(matches!(failure, CommandFailure::SelectionUnchanged(_)), "{failure:?}");
             assert!(failure.to_string().contains("no longer the active one"), "{failure}");
             assert_eq!(typed, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_refocus_is_logged_as_a_warning() {
+        for (refocus_succeeds, expected_warnings) in [(false, 1), (true, 0)] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            unfocused(refocus_succeeds, false).refocus_or_warn().await;
+            drop(guard);
+
+            let logged = std::fs::read_to_string(log.path()).unwrap();
+            let warnings = logged
+                .lines()
+                .filter(|line| line.contains(" WARN ") && line.contains("no such window"))
+                .count();
+            assert_eq!(warnings, expected_warnings, "{logged}");
         }
     }
 }

@@ -225,7 +225,7 @@ pub(crate) async fn write_text(
     refuse_in_unit_tests()?;
     finish_clipboard_restore().await;
     if let Some(target) = req.target {
-        target.refocus().await.ok();
+        target.refocus_or_warn().await;
     }
     let total_words = req.text.split_whitespace().count();
     on_progress(0, total_words);
