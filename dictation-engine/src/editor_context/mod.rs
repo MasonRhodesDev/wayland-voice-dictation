@@ -1,6 +1,7 @@
 mod file_kind;
 mod picture;
 mod placement;
+mod vscode_folders;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,10 +30,10 @@ impl EditorContext {
         placement::format(text, self.file, self.placement)
     }
 
-    fn or_from_picture(self, tsv: &str) -> Self {
+    fn or_from_picture(self, tsv: &str, title: &str) -> Self {
         let picture = WindowPicture::from_tesseract_tsv(tsv);
         Self {
-            file: self.file.or_else(|| picture.file()),
+            file: self.file.or_else(|| picture.file(title)),
             placement: self.placement.or_else(|| picture.placement()),
         }
     }
@@ -69,19 +70,27 @@ impl EditorReader {
 
 async fn read(field: &FocusedField, target: &ContextTarget, picture: bool) -> EditorContext {
     let before_cursor = tokio::time::timeout(CURSOR_TIMEOUT, field.before_caret(target.pid));
-    let title = file_kind::from_title(&target.class, &target.title);
+    let folders = async {
+        if file_kind::needs_vscode_folders(&target.class) {
+            vscode_folders::read(&target.title, target.pid).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (before_cursor, folders) = tokio::join!(before_cursor, folders);
+    let title = file_kind::from_title(&target.class, &target.title, &folders);
     let known = EditorContext {
         file: match title {
             TitleFile::Open(kind) => kind,
             TitleFile::NotShown => None,
         },
-        placement: before_cursor.await.ok().flatten().as_deref().map(Placement::after),
+        placement: before_cursor.ok().flatten().as_deref().map(Placement::after),
     };
     if title != TitleFile::NotShown || !picture {
         return known;
     }
     match platform::read_window_picture(target.area.as_deref()).await {
-        Ok(tsv) => known.or_from_picture(&tsv),
+        Ok(tsv) => known.or_from_picture(&tsv, &target.title),
         Err(e) => {
             debug!("Editor context: no window picture: {:#}", e);
             known
@@ -114,16 +123,18 @@ mod tests {
     const SPOKEN: &str = "Rename the parser function.";
 
     fn editor(title: &str) -> Option<ContextTarget> {
-        Some(ContextTarget { class: "code".into(), title: title.into(), ..Default::default() })
+        Some(ContextTarget {
+            class: "dev.zed.Zed".into(),
+            title: title.into(),
+            ..Default::default()
+        })
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_file_name_alone_drops_the_period_in_code() {
         let reader = EditorReader::new(true, false);
-        let reading = reader
-            .start(AppCategory::Editor, editor("main.rs - parser - Visual Studio Code"))
-            .unwrap();
+        let reading = reader.start(AppCategory::Editor, editor("parser \u{2014} main.rs")).unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), "Rename the parser function");
     }
 
@@ -131,9 +142,8 @@ mod tests {
     #[tokio::test]
     async fn an_open_file_of_unknown_kind_leaves_the_text() {
         let reader = EditorReader::new(true, true);
-        let reading = reader
-            .start(AppCategory::Editor, editor("LICENSE - next.js - Visual Studio Code"))
-            .unwrap();
+        let reading =
+            reader.start(AppCategory::Editor, editor("next.js \u{2014} LICENSE")).unwrap();
         assert_eq!(reading.settle().await.format(SPOKEN), SPOKEN);
     }
 
@@ -162,8 +172,11 @@ mod tests {
                    5\t1\t1\t1\t1\t1\t10\t20\t40\t15\t90\tmain.rs\n\
                    5\t1\t1\t1\t2\t1\t10\t50\t40\t15\t90\tmain.rs\n";
         let unnamed = EditorContext { file: None, placement: Some(Placement::MidSentence) };
-        assert_eq!(unnamed.or_from_picture(tsv).format(SPOKEN), "rename the parser function");
+        assert_eq!(
+            unnamed.or_from_picture(tsv, "scratch").format(SPOKEN),
+            "rename the parser function"
+        );
         let named = EditorContext { file: Some(FileKind::Prose), placement: None };
-        assert_eq!(named.or_from_picture(tsv).format(SPOKEN), SPOKEN);
+        assert_eq!(named.or_from_picture(tsv, "scratch").format(SPOKEN), SPOKEN);
     }
 }

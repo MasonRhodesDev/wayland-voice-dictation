@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::file_kind::{self, FileKind};
 use super::placement::Placement;
@@ -42,7 +42,12 @@ impl WindowPicture {
         Self { height, lines: lines.into_values().collect() }
     }
 
-    pub fn file(&self) -> Option<FileKind> {
+    pub fn file(&self, title: &str) -> Option<FileKind> {
+        let in_title: BTreeSet<String> = title
+            .split_whitespace()
+            .filter_map(file_kind::file_name)
+            .map(|(name, _)| name)
+            .collect();
         let mut rows_naming: BTreeMap<String, (usize, FileKind)> = BTreeMap::new();
         for line in self.lines.iter().filter(|line| self.is_frame(line)) {
             let names: BTreeMap<String, FileKind> =
@@ -51,9 +56,10 @@ impl WindowPicture {
                 rows_naming.entry(name).or_insert((0, kind)).0 += 1;
             }
         }
-        let mut in_tab_and_path = rows_naming.into_values().filter(|(rows, _)| *rows >= 2);
-        let (_, kind) = in_tab_and_path.next()?;
-        in_tab_and_path.next().is_none().then_some(kind)
+        let mut in_tab_and_path = rows_naming.into_iter().filter(|(_, (rows, _))| *rows >= 2);
+        let (name, (_, kind)) = in_tab_and_path.next()?;
+        let may_be_the_open_file = in_tab_and_path.next().is_none() && !in_title.contains(&name);
+        may_be_the_open_file.then_some(kind)
     }
 
     pub fn placement(&self) -> Option<Placement> {
@@ -136,9 +142,9 @@ mod tests {
     #[test]
     fn the_file_named_in_its_tab_and_its_path_is_the_open_one() {
         let open = [(TAB, "main.rs notes.md"), (TAB + 30, "src > main.rs")];
-        assert_eq!(picture(&open).file(), Some(FileKind::Code));
+        assert_eq!(picture(&open).file(""), Some(FileKind::Code));
         let open = [(TAB, "main.rs notes.md"), (TAB + 30, "docs > notes.md")];
-        assert_eq!(picture(&open).file(), Some(FileKind::Prose));
+        assert_eq!(picture(&open).file(""), Some(FileKind::Prose));
     }
 
     #[test]
@@ -150,19 +156,43 @@ mod tests {
             "main.rs lib.rs LICENSE",
             "mod.rs mod.rs Settings",
         ] {
-            assert_eq!(picture(&[(TAB, tabs)]).file(), None, "{tabs}");
+            assert_eq!(picture(&[(TAB, tabs)]).file(""), None, "{tabs}");
             let with_path = [(TAB, tabs), (TAB + 30, "docs > LICENSE")];
-            assert_eq!(picture(&with_path).file(), None, "{tabs}");
+            assert_eq!(picture(&with_path).file(""), None, "{tabs}");
         }
+    }
+
+    #[test]
+    fn a_name_in_the_title_may_be_the_project_and_decides_nothing() {
+        let rows = [(TAB, "next.js main"), (TAB + 30, "untitled next.js")];
+        let window = picture(&rows);
+        assert_eq!(window.file("scratch"), Some(FileKind::Code));
+        for title in [
+            "next.js",
+            "Next.js",
+            "parser, next.js",
+            "my next.js",
+            "next.js - Editor",
+            "next.js \u{2013} LICENSE",
+            "[next.js] LICENSE",
+        ] {
+            assert_eq!(window.file(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_project_name_beside_the_file_name_decides_nothing() {
+        let rows = [(TAB, "next.js main.rs"), (TAB + 30, "next.js > main.rs")];
+        assert_eq!(picture(&rows).file("next.js"), None);
     }
 
     #[test]
     fn names_in_the_text_or_two_repeated_names_decide_nothing() {
         let text = [(TAB, "main.rs"), (BODY, "see main.rs"), (BODY + 30, "and main.rs")];
-        assert_eq!(picture(&text).file(), None);
+        assert_eq!(picture(&text).file(""), None);
         let split = [(TAB, "main.rs notes.md"), (TAB + 30, "main.rs notes.md")];
-        assert_eq!(picture(&split).file(), None);
-        assert_eq!(picture(&[]).file(), None);
+        assert_eq!(picture(&split).file(""), None);
+        assert_eq!(picture(&[]).file(""), None);
     }
 
     #[test]
@@ -193,7 +223,7 @@ mod tests {
             ["", "Error opening data file", "5\t1\t1", "5\t1\t1\t1\t1\t1\t0\tx\t1\t1\t9\tmain.rs"]
         {
             let window = WindowPicture::from_tesseract_tsv(tsv);
-            assert_eq!(window.file(), None);
+            assert_eq!(window.file(""), None);
             assert_eq!(window.placement(), None);
         }
     }

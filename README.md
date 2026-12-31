@@ -47,7 +47,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in context biasing:** with `enable_context_biasing = true`, the daemon reads unusual words from the window you dictate into and uses them on your machine only. They are not sent to OpenAI or to an LLM as hints. A word you dictate can take its on-screen spelling, and that text goes wherever your dictated text goes (see [Context biasing](#context-biasing)).
-- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open and `grim` and `tesseract` are installed, it also takes a picture of that window and reads it with `tesseract`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
+- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open and `grim` and `tesseract` are installed, it also takes a picture of the part of the screen where that window is and reads it with `tesseract`. For VS Code, VSCodium and Cursor it reads the names of the folders they have opened from their own `storage.json`, and it checks the command line of the editor process for `--user-data-dir`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
@@ -651,7 +651,7 @@ Text with more than one sentence keeps its periods. Only a plain capitalised fir
 The daemon uses the first source that shows which file is open:
 
 1. The window title, read at the place where VS Code, VSCodium, Cursor, Zed, Sublime Text and Neovide put the file. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
-2. A picture of the window, if `grim` and `tesseract` are installed. This is best effort. It accepts a file name only if the name stands in two rows at the edge of the window, such as the tab and the path below it. It reads the cursor position from the status bar and the line numbers.
+2. A picture of the window, if the title does not show which file is open and `grim` and `tesseract` are installed. It is never taken for VS Code, VSCodium and Cursor. By default their title names the open file, and a name in the title does not count in the picture. This is best effort. It accepts a file name only if the name stands in two rows at the edge of the window, such as the tab and the path below it, and not in the window title. It reads the cursor position from the status bar and the line numbers.
 
 It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, the text stays as it is.
 
@@ -662,6 +662,14 @@ editor_window_picture = true
 ```
 
 This works on Hyprland only, because the title and position of the window come from `hyprctl`. An editor inside a terminal, such as Neovim, counts as a terminal and is not read.
+
+Limits:
+
+- VS Code, VSCodium and Cursor count a file only if one of the folders they have opened stands after it in the title, because a folder and a profile look like a file and its folder there. The daemon reads those folder names from the editor's own `storage.json`. A file opened without a folder, a portable install, a sandboxed install such as Flatpak, `--user-data-dir` and a temporary profile therefore count as no known file.
+- A name in the picture that also stands in the window title does not count, because it can be the project. For an app you set to `editor` in `overrides`, a file named in its title is therefore not found.
+- If the window title does not show the project, and the project is named like a code file, such as `next.js`, the picture can still take the project for the open file. The same can happen with a file or folder that stands in two rows at the edge of the window.
+- The titles are read in their default form. In Zed, a folder name that contains the separator of the title, or a changed title format, can be taken for the file. In Neovide, a directory listing can be taken for a file.
+- A chat panel, the built-in terminal, the search box and the commit box of an editor are treated like the open file.
 
 ### Correction learning
 
