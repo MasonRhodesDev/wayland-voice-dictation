@@ -665,6 +665,7 @@ This works on Hyprland only, because the title and position of the window come f
 
 Limits:
 
+- Zed and Cursor gave no text over AT-SPI while accessibility was off on the desktop. The cursor position is then not known, so text in the middle of a line in a code file loses its final period but keeps its capital. No picture is taken to find the position when the title already names the file.
 - VS Code, VSCodium and Cursor count a file only if one of the folders they have opened stands after it in the title, because a folder and a profile look like a file and its folder there. The daemon reads those folder names from the editor's own `storage.json`. A file opened without a folder, a portable install, a sandboxed install such as Flatpak, `--user-data-dir` and a temporary profile therefore count as no known file.
 - A name in the picture that also stands in the window title does not count, because it can be the project. For an app you set to `editor` in `overrides`, a file named in its title is therefore not found.
 - If the window title does not show the project, and the project is named like a code file, such as `next.js`, the picture can still take the project for the open file. The same can happen with a file or folder that stands in two rows at the edge of the window.
