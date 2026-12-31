@@ -95,7 +95,9 @@ pacman fills in `$arch`, so the same stanza works on x86_64 and aarch64. Then in
 sudo pacman -Sy wayland-voice-dictation onnxruntime
 ```
 
-The daemon loads ONNX Runtime at runtime and the package does not pull it in yet, so install `onnxruntime` (or `onnxruntime-cuda`) alongside it.
+On x86_64, `onnxruntime` is provided by `onnxruntime-cpu`, `onnxruntime-cuda` and `onnxruntime-rocm`, and pacman asks which one to install. To choose it yourself, name that package in place of `onnxruntime`. Packages newer than 0.11.0 depend on `onnxruntime`, so there you can leave it out of the command.
+
+Arch Linux ARM has no ONNX Runtime package. On aarch64, leave `onnxruntime` out of the command, install the library another way, and set `ORT_DYLIB_PATH` if it is not on the library path.
 
 ### Fedora
 
