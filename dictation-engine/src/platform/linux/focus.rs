@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::future::Future;
 use std::time::Duration;
 use tracing::debug;
 
@@ -47,20 +48,7 @@ impl FocusTarget {
     }
 
     pub async fn refocus(&self) -> Result<()> {
-        let output = tokio::process::Command::new("hyprctl")
-            .args(["dispatch", "focuswindow", &format!("address:{}", self.address)])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let reason = [output.stdout, output.stderr].concat();
-            anyhow::bail!(
-                "hyprctl focuswindow failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&reason).trim()
-            );
-        }
-
+        focus_window(&self.address, hyprctl_dispatch).await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(())
     }
@@ -92,9 +80,30 @@ fn window_area(at: &serde_json::Value, size: &serde_json::Value) -> Option<Strin
     (width > 0 && height > 0).then(|| format!("{x},{y} {width}x{height}"))
 }
 
+const UNKNOWN_DISPATCHER_REPLY: &str = "Invalid dispatcher";
+
+async fn focus_window<Reply>(address: &str, dispatch: impl Fn(String) -> Reply) -> Result<()>
+where
+    Reply: Future<Output = Result<String>>,
+{
+    let mut reply = dispatch(format!("hl.dsp.focus({{ window = \"address:{address}\" }})")).await?;
+    if reply == UNKNOWN_DISPATCHER_REPLY {
+        reply = dispatch(format!("focuswindow address:{address}")).await?;
+    }
+    anyhow::ensure!(reply == "ok", "hyprctl could not focus the window: {reply}");
+    Ok(())
+}
+
+async fn hyprctl_dispatch(call: String) -> Result<String> {
+    let output = tokio::process::Command::new("hyprctl").args(["dispatch", &call]).output().await?;
+    let reply = [output.stdout, output.stderr].concat();
+    Ok(String::from_utf8_lossy(&reply).trim().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     #[test]
     fn the_focused_window_carries_the_pid_of_its_process() {
@@ -148,5 +157,48 @@ mod tests {
             assert_eq!(target.title(), "");
             assert_eq!(target.pid(), None);
         }
+    }
+
+    const LUA_CALL: &str = r#"hl.dsp.focus({ window = "address:0x1" })"#;
+    const LEGACY_CALL: &str = "focuswindow address:0x1";
+
+    async fn focused_through(replies: &[(&str, &str)]) -> (Result<()>, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let result = focus_window("0x1", |call| {
+            let known = replies.iter().find(|(expected, _)| *expected == call);
+            let reply = known.map_or("unexpected call", |(_, reply)| reply).to_string();
+            calls.borrow_mut().push(call);
+            async { Ok(reply) }
+        })
+        .await;
+        (result, calls.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_lua_config_gets_only_the_lua_form() {
+        let (result, calls) = focused_through(&[(LUA_CALL, "ok")]).await;
+        result.unwrap();
+        assert_eq!(calls, [LUA_CALL]);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_config_gets_the_legacy_form_after_it_rejects_the_lua_one() {
+        let (result, calls) =
+            focused_through(&[(LUA_CALL, "Invalid dispatcher"), (LEGACY_CALL, "ok")]).await;
+        result.unwrap();
+        assert_eq!(calls, [LUA_CALL, LEGACY_CALL]);
+    }
+
+    #[tokio::test]
+    async fn a_window_that_is_gone_is_an_error_with_the_reply_of_hyprland() {
+        let lua = "warning: =[C]:-1: hl.focus: window not found";
+        let (result, calls) = focused_through(&[(LUA_CALL, lua)]).await;
+        assert!(result.unwrap_err().to_string().contains(lua));
+        assert_eq!(calls, [LUA_CALL]);
+
+        let legacy = "No such window found";
+        let (result, _) =
+            focused_through(&[(LUA_CALL, "Invalid dispatcher"), (LEGACY_CALL, legacy)]).await;
+        assert!(result.unwrap_err().to_string().contains(legacy));
     }
 }

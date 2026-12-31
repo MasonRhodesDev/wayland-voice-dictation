@@ -13,6 +13,7 @@ mod wezterm;
 use anyhow::Result;
 use std::path::Path;
 
+use crate::command_mode::CapturedWindow;
 use crate::platform::{ImeProbeOptions, WriteRequest};
 
 #[cfg(not(feature = "tray"))]
@@ -59,7 +60,7 @@ pub(crate) async fn write_text(
     on_progress: impl FnMut(usize, usize),
 ) -> Result<String> {
     if let Some(target) = req.target {
-        target.refocus().await.ok();
+        target.refocus_or_warn().await;
     }
     type_text_with_progress(req.text, req.word_delay_ms, on_progress).await?;
     Ok("keyboard events".to_string())
