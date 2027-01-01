@@ -150,6 +150,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_over_forty_words_is_still_corrected() {
+        let filler = "and then we walked on ".repeat(10);
+        assert_eq!(
+            corrected(&format!("We bought a apple {filler}and ate an banana.")),
+            format!("We bought an apple {filler}and ate a banana.")
+        );
+    }
+
+    #[test]
     fn inserted_commas_keep_the_word_before_them() {
         assert_eq!(
             corrected("We bought apples, pears and plums."),
