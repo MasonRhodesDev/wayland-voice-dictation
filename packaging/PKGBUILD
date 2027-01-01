@@ -14,7 +14,10 @@ depends_x86_64=('onnxruntime')
 makedepends=('rust' 'cargo' 'pkg-config' 'clang')
 checkdepends=('ttf-dejavu')
 optdepends=('playerctl: auto-pause media during recording'
-            'wl-clipboard: copy or paste dictated text and read the selection for command mode')
+            'wl-clipboard: copy or paste dictated text and read the selection for command mode'
+            'grim: read the file name from a picture of a code editor window'
+            'tesseract: read the file name from a picture of a code editor window'
+            'tesseract-data-eng: English data for tesseract')
 provides=('voice-dictation')
 conflicts=('voice-dictation')
 install="$pkgname.install"

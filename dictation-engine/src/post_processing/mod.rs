@@ -25,6 +25,7 @@ pub use punctuation::PunctuationProcessor;
 pub use sanitize::SanitizationProcessor;
 pub use sanitize::SanitizationRules;
 pub use stages::{PipelinePass, Stage, StageContext, StageSwitches, LOCAL_MODEL_STAGES};
+pub(crate) use style::strip_single_sentence_period;
 pub use style::WritingStyle;
 pub use word_substitution::WordSubstitutionProcessor;
 

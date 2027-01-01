@@ -610,6 +610,22 @@
           "ui_widget": "text_input"
         },
         {
+          "id": "editor_context",
+          "label": "Editor Context",
+          "description": "In code editors, fit the final text to the open file. In a code file a single sentence loses its final period, and text that continues a line starts in lowercase. Text files such as notes.md stay unchanged. Reads the window title, the text before the cursor and, for VS Code, VSCodium and Cursor, the names of the folders they have opened, on this machine only. Linux with Hyprland only.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
+          "id": "editor_window_picture",
+          "label": "Editor Window Picture",
+          "description": "When the title of a code editor does not show which file is open, take a picture of its window and read the file name from it. Needs grim and tesseract. The picture stays in memory on this machine and is never saved. Works only while Editor Context is on.",
+          "type": "boolean",
+          "default": true,
+          "ui_widget": "toggle"
+        },
+        {
           "id": "terminal",
           "label": "Terminal Style",
           "description": "Writing style for terminal emulators. formal runs every configured stage. casual runs every configured stage and then drops the final period of a single sentence. literal skips the punctuation, grammar and llm_format stages and does not lowercase or remove punctuation, so text the engine already cased and punctuated, such as parakeet:default output, passes through unchanged. Default: formal.",

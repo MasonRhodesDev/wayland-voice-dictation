@@ -19,6 +19,20 @@ impl FocusedTextReader {
     }
 
     pub async fn read(&self, pid: u32, max_chars: usize) -> Result<Option<String>> {
+        self.read_span(pid, |count, caret| Some(caret_window(count, caret, max_chars)))
+            .await
+            .map(|text| text.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub async fn read_before_caret(&self, pid: u32, max_chars: usize) -> Result<Option<String>> {
+        self.read_span(pid, |count, caret| before_caret(count, caret, max_chars)).await
+    }
+
+    async fn read_span(
+        &self,
+        pid: u32,
+        span: impl Fn(i32, i32) -> Option<(i32, i32)>,
+    ) -> Result<Option<String>> {
         let conn = self.conn.connection();
         let Some(app) = self.app_for_pid(pid).await? else {
             debug!("focused_text: no accessible application for pid {}", pid);
@@ -38,12 +52,11 @@ impl FocusedTextReader {
         };
         let count = text.character_count().await?;
         let caret = text.caret_offset().await.unwrap_or(-1);
-        let (start, end) = caret_window(count, caret, max_chars);
-        if end <= start {
-            return Ok(None);
+        match span(count, caret) {
+            None => Ok(None),
+            Some((start, end)) if end <= start => Ok(Some(String::new())),
+            Some((start, end)) => Ok(Some(text.get_text(start, end).await?)),
         }
-        let content = text.get_text(start, end).await?;
-        Ok(Some(content).filter(|s| !s.trim().is_empty()))
     }
 
     async fn app_for_pid(&self, pid: u32) -> Result<Option<ObjectRefOwned>> {
@@ -133,9 +146,32 @@ fn caret_window(count: i32, caret: i32, max_chars: usize) -> (i32, i32) {
     (start, start + max)
 }
 
+fn before_caret(count: i32, caret: i32, max_chars: usize) -> Option<(i32, i32)> {
+    if count <= 0 || caret < 0 || caret > count {
+        return None;
+    }
+    let max = i32::try_from(max_chars).unwrap_or(i32::MAX);
+    Some((caret.saturating_sub(max).max(0), caret))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_before_the_caret_ends_at_the_caret() {
+        assert_eq!(before_caret(1000, 500, 100), Some((400, 500)));
+        assert_eq!(before_caret(1000, 30, 100), Some((0, 30)));
+        assert_eq!(before_caret(1000, 1000, 100), Some((900, 1000)));
+        assert_eq!(before_caret(50, 0, 100), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_field_without_text_or_caret_says_nothing_about_the_line() {
+        assert_eq!(before_caret(0, 0, 100), None);
+        assert_eq!(before_caret(100, -1, 100), None);
+        assert_eq!(before_caret(100, 101, 100), None);
+    }
 
     #[test]
     fn password_fields_are_never_read() {

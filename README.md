@@ -47,6 +47,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in context biasing:** with `enable_context_biasing = true`, the daemon reads unusual words from the window you dictate into and uses them on your machine only. They are not sent to OpenAI or to an LLM as hints. A word you dictate can take its on-screen spelling, and that text goes wherever your dictated text goes (see [Context biasing](#context-biasing)).
+- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open and `grim` and `tesseract` are installed, it also takes a picture of the part of the screen where that window is and reads it with `tesseract`. For VS Code, VSCodium and Cursor it reads the names of the folders they have opened from their own `storage.json`, and it checks the command line of the editor process for `--user-data-dir`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
@@ -65,6 +66,7 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
+- `grim` and `tesseract` with its English data, to read the file name from a picture of a [code editor](#code-editors) window when its title does not show it
 - `wl-clipboard` to paste text into windows that take no input-method text, and, if you turn that on, to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
 - Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
@@ -609,7 +611,7 @@ Each category has a writing style. A style only removes stages or trims the resu
 | `casual` | Runs every configured stage, then drops the final period when the text is a single sentence | chat |
 | `literal` | Skips the `punctuation`, `grammar` and `llm_format` stages. Every other configured stage runs | editor |
 
-`literal` does not lowercase anything or remove punctuation. Text the engine already cased and punctuated passes through unchanged. The default engine, `parakeet:default`, emits capitals, the pronoun I, commas and a final period by itself, so in an editor `literal` removes only the Harper grammar pass, and "sounds good, i will be there" still arrives as `Sounds good, I will be there.` The OpenAI engines run no stages, so `literal` changes nothing for them, while `casual` still drops the final period.
+`literal` does not lowercase anything or remove punctuation. Text the engine already cased and punctuated passes through unchanged. The default engine, `parakeet:default`, emits capitals, the pronoun I, commas and a final period by itself, so `literal` removes only the Harper grammar pass, and "sounds good, i will be there" still arrives as `Sounds good, I will be there.` In an editor, the [open file](#code-editors) can then change the first capital and the final period. The OpenAI engines run no stages, so `literal` changes nothing for them, while `casual` still drops the final period.
 
 The `[app_styles]` section adds apps and changes the style per category:
 
@@ -624,7 +626,7 @@ Write `overrides` as one string of comma-separated `app=category` pairs. A TOML 
 
 When you confirm, the daemon:
 
-1. Runs the stages the style allows on the final text, then the style's final step. The live preview uses the same stage list.
+1. Runs the stages the style allows on the final text, then the style's final step, and in an editor fits the result to the [open file](#code-editors). The live preview uses the same stage list.
 2. Sanitises the text. Every category strips ANSI escape sequences and control characters. Terminals also escape `$`, `` ` ``, `\` and `!`, so the shell does not expand them, whatever their style.
 3. On Linux, copies the text with `wl-copy` as a backup if `keep_result_in_clipboard = true`.
 4. Refocuses the original window, in case you switched windows while speaking.
@@ -633,6 +635,44 @@ When you confirm, the daemon:
 `retry` sanitises and types for the window focused when it runs. It types the stored text, which already had the original app's style applied. With `--retranscribe` it runs every configured stage and applies no style, but `llm_format` still skips the categories in `skip_categories`.
 
 On Linux compositors other than Hyprland, the focused app is unknown, so every recording gets the general category and style, and step 4 is skipped. [Command mode](#command-mode) refuses to run there.
+
+#### Code editors
+
+In an app of the editor category, the daemon fits the final text to the open file, whatever the style. For the spoken words "rename the parser function":
+
+| Where | Typed text |
+|---|---|
+| Text file such as `notes.md` | `Rename the parser function.` |
+| Code file, new line or start of a comment | `Rename the parser function` |
+| Code file, in the middle of a line, after `// TODO: first ` | `rename the parser function` |
+| Code file, cursor position not known | `Rename the parser function` |
+| Any other file, such as `LICENSE`, or no known file | `Rename the parser function.` |
+
+Text with more than one sentence keeps its periods. Only a plain capitalised first word becomes lowercase, so `I`, `API` and `HashMap` stay. A name you say first in the middle of a line, such as "Anna", becomes lowercase too.
+
+The daemon uses the first source that shows which file is open:
+
+1. The window title, read at the place where VS Code, VSCodium, Cursor, Zed, Sublime Text and Neovide put the file. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
+2. A picture of the window, if the title does not show which file is open and `grim` and `tesseract` are installed. It is never taken for VS Code, VSCodium and Cursor. By default their title names the open file, and a name in the title does not count in the picture. This is best effort. It accepts a file name only if the name stands in two rows at the edge of the window, such as the tab and the path below it, and not in the window title. It reads the cursor position from the status bar and the line numbers.
+
+It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, the text stays as it is.
+
+```toml
+[app_styles]
+editor_context = true
+editor_window_picture = true
+```
+
+This works on Hyprland only, because the title and position of the window come from `hyprctl`. An editor inside a terminal, such as Neovim, counts as a terminal and is not read.
+
+Limits:
+
+- Zed and Cursor gave no text over AT-SPI while accessibility was off on the desktop. The cursor position is then not known, so text in the middle of a line in a code file loses its final period but keeps its capital. No picture is taken to find the position when the title already names the file.
+- VS Code, VSCodium and Cursor count a file only if one of the folders they have opened stands after it in the title, because a folder and a profile look like a file and its folder there. The daemon reads those folder names from the editor's own `storage.json`. A file opened without a folder, a portable install, a sandboxed install such as Flatpak, `--user-data-dir` and a temporary profile therefore count as no known file.
+- A name in the picture that also stands in the window title does not count, because it can be the project. For an app you set to `editor` in `overrides`, a file named in its title is therefore not found.
+- If the window title does not show the project, and the project is named like a code file, such as `next.js`, the picture can still take the project for the open file. The same can happen with a file or folder that stands in two rows at the edge of the window.
+- The titles are read in their default form. In Zed, a folder name that contains the separator of the title, or a changed title format, can be taken for the file. In Neovide, a directory listing can be taken for a file.
+- A chat panel, the built-in terminal, the search box and the commit box of an editor are treated like the open file.
 
 ### Correction learning
 

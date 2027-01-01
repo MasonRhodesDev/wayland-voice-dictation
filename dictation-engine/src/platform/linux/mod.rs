@@ -7,6 +7,7 @@ mod keyboard;
 mod text_writer;
 #[cfg(feature = "tray")]
 mod tray;
+mod window_picture;
 
 use anyhow::{Context, Result};
 use sd_notify::NotifyState;
@@ -29,6 +30,7 @@ pub use text_writer::text_writer_report;
 pub(crate) use text_writer::write_text;
 #[cfg(feature = "tray")]
 pub use tray::spawn_tray;
+pub(crate) use window_picture::read_window_picture;
 
 pub const SERVICE_STATUS_HINT: &str = "systemctl --user status voice-dictation";
 pub const TERMINAL_WORD_DELAY_MS: u64 = 0;

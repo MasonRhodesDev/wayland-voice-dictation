@@ -7,9 +7,6 @@ use super::words::{self, ContextWords};
 
 pub const PROVIDER_TIMEOUT: Duration = Duration::from_millis(300);
 
-#[cfg(all(feature = "correction", target_os = "linux"))]
-const MAX_FOCUSED_CHARS: usize = 2000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(not(all(feature = "correction", target_os = "linux")), allow(dead_code))]
 pub enum ContextKind {
@@ -24,6 +21,7 @@ pub struct ContextTarget {
     pub class: String,
     pub title: String,
     pub pid: Option<u32>,
+    pub area: Option<String>,
 }
 
 pub trait ContextProvider: Send + Sync {
@@ -157,7 +155,7 @@ fn pick_pane(panes: &[correction_engine::wezterm::PaneEntry], window_title: &str
 #[cfg(all(feature = "correction", target_os = "linux"))]
 #[derive(Default)]
 struct AtspiFocusProvider {
-    reader: tokio::sync::Mutex<Option<std::sync::Arc<correction_engine::FocusedTextReader>>>,
+    field: super::FocusedField,
 }
 
 #[cfg(all(feature = "correction", target_os = "linux"))]
@@ -167,34 +165,7 @@ impl ContextProvider for AtspiFocusProvider {
     }
 
     fn collect<'a>(&'a self, target: &'a ContextTarget) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let pid = target.pid?;
-            let reader = {
-                let mut slot = self.reader.lock().await;
-                if slot.is_none() {
-                    match correction_engine::FocusedTextReader::connect().await {
-                        Ok(r) => *slot = Some(std::sync::Arc::new(r)),
-                        Err(e) => {
-                            debug!("context: accessibility bus unavailable: {}", e);
-                            return None;
-                        }
-                    }
-                }
-                slot.clone()?
-            };
-            match reader.read(pid, MAX_FOCUSED_CHARS).await {
-                Ok(text) => text,
-                Err(e) => {
-                    debug!("context: focused field read failed, reconnecting next time: {}", e);
-                    let mut slot = self.reader.lock().await;
-                    if slot.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, &reader))
-                    {
-                        *slot = None;
-                    }
-                    None
-                }
-            }
-        })
+        Box::pin(self.field.around_caret(target.pid))
     }
 }
 

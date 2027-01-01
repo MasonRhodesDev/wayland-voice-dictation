@@ -50,7 +50,7 @@ pub use imp::{
     wezterm_install, ControlServer, FocusTarget, PausedMedia, SERVICE_RESTART_HINT,
     SERVICE_START_HINT, SERVICE_STATUS_HINT, TERMINAL_WORD_DELAY_MS,
 };
-pub(crate) use imp::{type_text_with_progress, write_text};
+pub(crate) use imp::{read_window_picture, type_text_with_progress, write_text};
 #[cfg(not(feature = "correction"))]
 pub use no_correction::CorrectionLearning;
 pub use typing::type_words;

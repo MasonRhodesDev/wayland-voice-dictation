@@ -1,3 +1,4 @@
+mod focused_field;
 mod sources;
 mod words;
 
@@ -7,6 +8,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+pub use focused_field::FocusedField;
 pub use sources::{ContextProvider, ContextTarget, SourceSwitches};
 pub use words::ContextWords;
 
@@ -175,7 +177,7 @@ mod tests {
     }
 
     fn target() -> Option<ContextTarget> {
-        Some(ContextTarget { class: "editor".into(), title: "notes".into(), pid: None })
+        Some(ContextTarget { class: "editor".into(), title: "notes".into(), ..Default::default() })
     }
 
     #[tokio::test]

@@ -51,6 +51,10 @@ pub fn copy_to_clipboard(_text: &str) -> Result<bool> {
     Ok(false)
 }
 
+pub(crate) async fn read_window_picture(_area: Option<&str>) -> Result<String> {
+    anyhow::bail!("window pictures are not supported on macOS yet")
+}
+
 pub(crate) async fn write_text(
     req: &WriteRequest<'_>,
     on_progress: impl FnMut(usize, usize),
