@@ -32,7 +32,9 @@ enum Commands {
     Stop,
     #[command(about = "Confirm and finalize transcription")]
     Confirm,
-    #[command(about = "Toggle recording (start if stopped, confirm if recording)")]
+    #[command(
+        about = "Toggle recording (start if stopped, keep a held one going, confirm otherwise)"
+    )]
     Toggle,
     #[command(
         about = "Push-to-talk release: confirm a held start, cancel a tap shorter than min_hold_ms"
@@ -358,6 +360,7 @@ fn toggle_recording() -> Result<(), Box<dyn std::error::Error>> {
     match request(ControlRequest::Toggle)? {
         ControlReply::Toggled { from: DaemonState::Idle } => println!("Recording"),
         ControlReply::Toggled { .. } => println!("Confirming transcription"),
+        ControlReply::HandsFree => println!("Recording hands-free"),
         ControlReply::Error(message) => return Err(message.into()),
         other => return Err(format!("Unexpected toggle reply: {:?}", other).into()),
     }
