@@ -70,7 +70,7 @@ impl DaemonCommand {
                     Ok(())
                 } else {
                     Err("a dictation is being recorded, not a command. Finish it with \
-                         `voice-dictation toggle` or cancel it with `voice-dictation stop`"
+                         `voice-dictation confirm` or cancel it with `voice-dictation stop`"
                         .into())
                 });
                 is_command_session
@@ -498,10 +498,8 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     }
     {
         let mut hold = ctx.hold.current.lock().await;
-        if matches!(
-            (hold.session_state(&ctx.state), &*hold),
-            (_, Hold::CancellingTap) | (DaemonState::Idle, Hold::HandsFree { .. })
-        ) {
+        let session = hold.session_state(&ctx.state);
+        if session == DaemonState::Idle || matches!(*hold, Hold::CancellingTap) {
             *hold = Hold::Released;
         }
     }
@@ -1108,14 +1106,31 @@ pub(crate) mod tests {
     async fn a_command_the_daemon_refuses_leaves_the_held_dictation_to_its_release() {
         let (mut ctx, mut rx, _state) = context(granted);
         ctx.command_mode = command_mode_on("some text", Arc::new(AtomicUsize::new(0)));
-        assert_eq!(handle(ControlRequest::StartRecording, &ctx).await, ControlReply::Ok);
-        assert_eq!(rx.try_recv().ok(), Some(DaemonCommand::StartHeld(PressTicket::default())));
+        let _starting = press_and_take(&ctx, &mut rx).await;
         let (reply, ()) = tokio::join!(handle(ControlRequest::Command, &ctx), async {
             assert!(matches!(rx.recv().await, Some(DaemonCommand::StartCommand { .. })));
         });
         assert!(matches!(reply, ControlReply::Error(_)));
         assert_eq!(handle(ControlRequest::Release, &ctx).await, ControlReply::Ok);
         assert_eq!(drain(&mut rx), vec![DaemonCommand::Confirm]);
+    }
+
+    #[tokio::test]
+    async fn toggle_confirms_a_loading_command_session_after_a_held_start_that_failed() {
+        let (mut ctx, mut rx, state) = context(granted);
+        ctx.command_mode = command_mode_on("some text", Arc::new(AtomicUsize::new(0)));
+        drop(press_and_take(&ctx, &mut rx).await);
+
+        let (_, while_loading) = tokio::join!(handle(ControlRequest::Command, &ctx), async {
+            let Some(DaemonCommand::StartCommand { reply, .. }) = rx.recv().await else {
+                panic!("expected a command start");
+            };
+            state.send(DaemonState::Recording).unwrap();
+            handle(ControlRequest::Toggle, &ctx).await;
+            reply.send(Ok(()));
+            drain(&mut rx)
+        });
+        assert_eq!(while_loading, [DaemonCommand::Confirm]);
     }
 
     #[tokio::test]
