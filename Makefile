@@ -45,7 +45,8 @@ UNIT    := $(UNITDIR)/voice-dictation.service
 
 install: build
 	install -Dm755 $(RELEASE) $(BIN)
-	install -Dm644 dist/voice-dictation.service $(UNIT)
+	sed 's|^ExecStart=/usr/bin/voice-dictation|ExecStart=$(abspath $(BIN))|' dist/voice-dictation.service \
+		| install -Dm644 /dev/stdin $(UNIT)
 	systemctl --user daemon-reload
 	@if [ -e "$(SHADOW)" ] && [ "$(SHADOW)" != "$(BIN)" ]; then \
 		echo ">> Removing stale shadow binary: $(SHADOW)"; \

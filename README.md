@@ -144,13 +144,7 @@ make install
 make install BINDIR=/usr/local/bin UNITDIR=/etc/systemd/user
 ```
 
-The unit runs `/usr/bin/voice-dictation daemon`, which is where the packages put the binary. For a source install, point it at your binary with a drop-in. Run `systemctl --user edit voice-dictation` and add:
-
-```ini
-[Service]
-ExecStart=
-ExecStart=%h/.local/bin/voice-dictation daemon
-```
+The installed unit starts the binary in `BINDIR`. A drop-in that sets `ExecStart` still takes precedence. If you added one for an earlier source install, run `systemctl --user edit voice-dictation` and remove both `ExecStart` lines.
 
 `make uninstall` stops the daemon and removes the binary and the unit. Your model and config under `~/.config/voice-dictation` are kept.
 
@@ -753,6 +747,7 @@ test-loop-ui/                 The test-loop window
 third_party/layer-shika-adapters/  Patched crate for overlay mouse passthrough and monitor changes
 third_party/parakeet-rs/  Patched parakeet-rs 0.2.7 that keeps speech after a pause
 tests/hyprland/               Overlay scenarios in a nested Hyprland
+tests/install/                Check that make install points the unit at the installed binary
 dist/
   voice-dictation.service     systemd user unit
   macos/                      LaunchAgent template and the Info.plist embedded in the binary
