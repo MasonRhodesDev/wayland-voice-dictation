@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
                 let _held = press_and_take(&ctx, &mut rx).await;
                 state.send(DaemonState::Recording).unwrap();
                 handle(ControlRequest::Release, &ctx).await;
-                assert_eq!(drain(&mut rx), [ended.clone()]);
+                assert_eq!(drain(&mut rx), std::slice::from_ref(&ended));
             }
         }
     }
