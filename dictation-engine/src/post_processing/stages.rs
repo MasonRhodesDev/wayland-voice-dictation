@@ -313,6 +313,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_acronyms_pass_the_rule_stages_unchanged() {
+        let ctx = StageContext {
+            user_dict: Some(Arc::new(UserDictionary::empty())),
+            word_sub: Some(WordSubstitutionProcessor::empty()),
+            ..StageContext::default()
+        };
+        let p = Pipeline::from_stages(LOCAL_MODEL_STAGES, &ctx, PipelinePass::Final);
+        for input in ["Use NOMA for that.", "Use JWKIA S for that."] {
+            assert_eq!(p.process(input).unwrap(), input);
+        }
+        assert_eq!(p.process("the a p i is down").unwrap(), "The API is down");
+    }
+
+    #[test]
     fn llm_format_follows_its_switch_only() {
         let on = StageSwitches { llm_format: true, ..StageSwitches::default() };
         assert!(!resolve_stages(LOCAL_MODEL_STAGES, None, StageSwitches::default())

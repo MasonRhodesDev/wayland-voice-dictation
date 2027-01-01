@@ -118,4 +118,51 @@ mod tests {
         let result = processor.process(input).unwrap();
         assert!(!result.is_empty());
     }
+
+    fn corrected(input: &str) -> String {
+        GrammarProcessor::new().process(input).unwrap()
+    }
+
+    #[test]
+    fn corrections_land_on_the_right_words_after_accented_letters() {
+        assert_eq!(corrected("The naïve chef ate a apple."), "The naïve chef ate an apple.");
+    }
+
+    #[test]
+    fn a_correction_right_after_an_accented_letter_does_not_panic() {
+        assert_eq!(corrected("I read her résumé an week ago."), "I read her résumé a week ago.");
+    }
+
+    #[test]
+    fn inserted_commas_keep_the_word_before_them() {
+        assert_eq!(
+            corrected("We bought apples, pears and plums."),
+            "We bought apples, pears, and plums."
+        );
+    }
+
+    #[test]
+    fn a_capital_article_keeps_its_second_letter_small() {
+        assert_eq!(corrected("A LLM job is waiting."), "An LLM job is waiting.");
+        assert_eq!(corrected("A apple fell."), "An apple fell.");
+    }
+
+    #[test]
+    fn words_in_capitals_are_not_read_as_ordinary_words() {
+        for input in [
+            "The WHO token is old.",
+            "Deploy LET and LET today.",
+            "Restart ASAP when it stops.",
+        ] {
+            assert_eq!(corrected(input), input);
+        }
+    }
+
+    #[test]
+    fn ordinary_words_are_still_corrected() {
+        assert_eq!(corrected("I ate a apple."), "I ate an apple.");
+        assert_eq!(corrected("An banana fell."), "A banana fell.");
+        assert_eq!(corrected("Use a LLM for that."), "Use an LLM for that.");
+        assert_eq!(corrected("The crutch let's him walk."), "The crutch lets him walk.");
+    }
 }
