@@ -1345,4 +1345,21 @@ mod tests {
         assert!(matches!(older.command, Commands::Retry { back: 3, .. }));
         assert!(Cli::try_parse_from(["voice-dictation", "retry", "--back", "0"]).is_err());
     }
+
+    #[test]
+    fn dict_and_subst_help_name_the_data_directory_of_each_platform() {
+        for (command, file) in [("dict", "user_words.txt"), ("subst", "substitutions.txt")] {
+            let help = match Cli::try_parse_from(["voice-dictation", command, "--help"]) {
+                Err(shown) => shown.to_string(),
+                Ok(_) => panic!("{command} --help ran a command"),
+            };
+            for expected in [
+                file,
+                "~/.local/share/voice-dictation/",
+                "~/Library/Application Support/voice-dictation/",
+            ] {
+                assert!(help.contains(expected), "{command} help lacks {expected:?}:\n{help}");
+            }
+        }
+    }
 }
