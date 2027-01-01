@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.11.0
+Version:        0.12.0
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -85,6 +85,43 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Thu Dec 31 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.12.0-1
+- A dictation no longer replaces your clipboard. On Linux the text goes in
+  through the Wayland input method, or through a paste that puts your
+  clipboard back, or it is typed with wtype. Terminals still get typed
+  text. Under [daemon], text_writer = "wtype" always types, and
+  keep_result_in_clipboard = true also leaves each result on the
+  clipboard.
+- The daemon cannot tell when a window ignores the paste. If no text
+  appears, press your retry key, which always types on Linux.
+- Konsole, GNOME Terminal, Ptyxis, Tilix, XTerm and other terminals are
+  recognised as terminals.
+- On Hyprland, text dictated into a code editor fits the open file. In a
+  code file a single sentence loses its final period, and in the middle of
+  a line it starts in lowercase if the editor shares its text with
+  accessibility. Text files such as notes.md stay as before. In VS Code,
+  VSCodium and Cursor this needs an open folder. In other editors, when
+  the title names no file, the daemon takes a picture of the window and
+  reads it with grim and tesseract if both are installed. Nothing it reads
+  for this leaves your machine. Under [app_styles], editor_context = false
+  turns all of this off, and editor_window_picture = false only the
+  picture.
+- On Hyprland with a Lua config, the text goes back to the window you
+  started in when you switched windows in the meantime.
+- voice-dictation config changes only the setting you edit. It keeps
+  comments and values it cannot edit, and restores the terminal when it
+  ends. It no longer writes defaults into the file, so a setting you never
+  set follows the new default when a later release changes it.
+- New option enable_context_biasing under [daemon], off by default: unusual
+  words in the window you dictate into help recognition and keep their
+  spelling. The list of words stays in memory on your machine.
+- The overlay shows "Formatting..." while LLM formatting waits for the
+  model.
+- To keep LLM formatting away from apps the daemon does not recognise, add
+  general to skip_categories under [llm_format].
+- The Arch package for x86_64 depends on onnxruntime.
+- zbus 5.19.3 closes RUSTSEC-2026-0752.
+
 * Wed Dec 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.11.0-1
 - Long dictations keep every sentence. The default Parakeet engine lost
   whole sentences and repeated phrases in recordings of about a minute.
