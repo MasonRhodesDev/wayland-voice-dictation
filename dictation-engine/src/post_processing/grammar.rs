@@ -3,7 +3,7 @@ use anyhow::Result;
 use harper_core::linting::{Lint, LintGroup, LintKind, Linter, Suggestion};
 use harper_core::parsers::PlainEnglish;
 use harper_core::spell::MutableDictionary;
-use harper_core::{Dialect, Document};
+use harper_core::{remove_overlaps, Dialect, Document, Span, TokenStringExt};
 use std::sync::Arc;
 
 pub struct GrammarProcessor {
@@ -29,36 +29,52 @@ impl TextProcessor for GrammarProcessor {
 
         let lints = linter.lint(&document);
 
-        let mut sorted_lints: Vec<Lint> = lints.into_iter().collect();
-        sorted_lints.sort_by_key(|l| std::cmp::Reverse(l.span.start));
+        let capitalized_words: Vec<Span<char>> = document
+            .iter_words()
+            .map(|word| word.span)
+            .filter(|span| is_all_capitals(document.get_span_content(span)))
+            .collect();
 
-        let mut result = text.to_string();
+        let mut edits: Vec<Lint> = lints
+            .into_iter()
+            .filter(|lint| !matches!(lint.lint_kind, LintKind::Spelling))
+            .filter(|lint| {
+                !rewrites_capitalized_word(lint, document.get_source(), &capitalized_words)
+            })
+            .collect();
+        remove_overlaps(&mut edits);
 
-        for lint in sorted_lints {
-            if matches!(lint.lint_kind, LintKind::Spelling) {
-                continue;
-            }
-
-            if let Some(suggestion) = lint.suggestions.first().map(suggestion_to_string) {
-                let span = lint.span;
-                let start = span.start;
-                let end = span.end;
-
-                if start <= result.len() && end <= result.len() && start <= end {
-                    result.replace_range(start..end, &suggestion);
-                }
+        let mut result: Vec<char> = text.chars().collect();
+        for lint in edits.iter().rev() {
+            if let Some(suggestion) = lint.suggestions.first() {
+                with_article_case(suggestion, lint.span.get_content(document.get_source()))
+                    .apply(lint.span, &mut result);
             }
         }
 
-        Ok(result)
+        Ok(result.into_iter().collect())
     }
 }
 
-fn suggestion_to_string(suggestion: &Suggestion) -> String {
-    match suggestion {
-        Suggestion::ReplaceWith(chars) => chars.iter().collect(),
-        Suggestion::Remove => String::new(),
-        Suggestion::InsertAfter(chars) => chars.iter().collect(),
+fn is_all_capitals(word: &[char]) -> bool {
+    word.iter().filter(|c| c.is_alphabetic()).count() > 1
+        && word.iter().all(|c| !c.is_alphabetic() || c.is_uppercase())
+}
+
+fn rewrites_capitalized_word(lint: &Lint, source: &[char], capitalized: &[Span<char>]) -> bool {
+    let inserts_only = matches!(lint.suggestions.first(), Some(Suggestion::InsertAfter(_)));
+    let changes_a_word = lint.span.get_content(source).iter().any(|c| c.is_alphabetic());
+    changes_a_word
+        && !inserts_only
+        && capitalized.iter().any(|word| word.start <= lint.span.end && lint.span.start <= word.end)
+}
+
+fn with_article_case(suggestion: &Suggestion, original: &[char]) -> Suggestion {
+    match (suggestion, original) {
+        (Suggestion::ReplaceWith(chars), ['A']) if chars == &['A', 'N'] => {
+            Suggestion::ReplaceWith(vec!['A', 'n'])
+        }
+        _ => suggestion.clone(),
     }
 }
 
@@ -149,11 +165,9 @@ mod tests {
 
     #[test]
     fn words_in_capitals_are_not_read_as_ordinary_words() {
-        for input in [
-            "The WHO token is old.",
-            "Deploy LET and LET today.",
-            "Restart ASAP when it stops.",
-        ] {
+        for input in
+            ["The WHO token is old.", "Deploy LET and LET today.", "Restart ASAP when it stops."]
+        {
             assert_eq!(corrected(input), input);
         }
     }
