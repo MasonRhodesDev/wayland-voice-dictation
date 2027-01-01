@@ -3,7 +3,7 @@
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
 Name:           wayland-voice-dictation
-Version:        0.12.0
+Version:        0.12.1
 Release:        1%{?dist}
 Obsoletes:      hyprland-voice-dictation < 0.6.0
 Provides:       hyprland-voice-dictation = %{version}-%{release}
@@ -85,6 +85,16 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 %{_datadir}/%{name}/download-parakeet-model.sh
 
 %changelog
+* Fri Jan 01 2027 Mason Rhodes <mrhodesdev@gmail.com> - 0.12.1-1
+- 0.12.0 was never published. This version brings everything listed under
+  0.12.0 below.
+- After make install on Linux, the service starts the binary that was just
+  installed. If you made a drop-in for this before, remove it, because it
+  still takes precedence. The README says how.
+- When a dictation goes in through a paste, the text is on the clipboard
+  for a moment, so a clipboard history tool can record it.
+- ammonia 4.2.9 closes RUSTSEC-2026-0756.
+
 * Thu Dec 31 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.12.0-1
 - A dictation no longer replaces your clipboard. On Linux the text goes in
   through the Wayland input method, or through a paste that puts your
