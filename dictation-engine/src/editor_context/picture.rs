@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::file_kind::{self, FileKind};
-use super::placement::Placement;
 
 const TITLE_AND_TABS_PERCENT: u32 = 15;
 const STATUS_BAR_PERCENT: u32 = 8;
@@ -62,29 +61,6 @@ impl WindowPicture {
         may_be_the_open_file.then_some(kind)
     }
 
-    pub fn placement(&self) -> Option<Placement> {
-        let (line_number, column) = self
-            .lines
-            .iter()
-            .filter(|line| self.is_status_bar(line))
-            .find_map(|line| cursor_position(&line.words))?;
-        if column == 1 {
-            return Some(Placement::SentenceStart);
-        }
-        let mut numbered = self
-            .lines
-            .iter()
-            .filter(|line| !self.is_frame(line))
-            .filter(|line| line.words.first().is_some_and(|w| w.parse() == Ok(line_number)));
-        let line = numbered.next()?;
-        if numbered.next().is_some() {
-            return None;
-        }
-        let text = line.words[1..].join(" ");
-        let cursor_is_at_the_end = column > text.chars().count();
-        cursor_is_at_the_end.then(|| Placement::after(&text))
-    }
-
     fn is_frame(&self, line: &Line) -> bool {
         line.bottom.saturating_mul(100) <= self.height.saturating_mul(TITLE_AND_TABS_PERCENT)
             || self.is_status_bar(line)
@@ -95,34 +71,12 @@ impl WindowPicture {
     }
 }
 
-fn cursor_position(words: &[String]) -> Option<(usize, usize)> {
-    labelled_position(words).or_else(|| words.iter().find_map(|word| colon_position(word)))
-}
-
-fn colon_position(word: &str) -> Option<(usize, usize)> {
-    let (line, column) = word.split_once(':')?;
-    Some((line.parse().ok()?, column.parse().ok()?))
-}
-
-fn labelled_position(words: &[String]) -> Option<(usize, usize)> {
-    words.windows(4).find_map(|part| {
-        let line = matches!(part[0].as_str(), "Ln" | "Line");
-        let column = matches!(part[2].as_str(), "Col" | "Column");
-        if !line || !column {
-            return None;
-        }
-        let number = |word: &str| word.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok();
-        Some((number(&part[1])?, number(&part[3])?))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const TAB: u32 = 20;
     const BODY: u32 = 500;
-    const STATUS: u32 = 980;
 
     fn picture(lines: &[(u32, &str)]) -> WindowPicture {
         let mut tsv = String::from(
@@ -196,35 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn the_status_bar_and_line_numbers_place_the_cursor() {
-        for (text, status, want) in [
-            ("12 // TODO: first", "Ln 12, Col 20", Some(Placement::MidSentence)),
-            ("12 // TODO: first", "12:20 Rust", Some(Placement::MidSentence)),
-            ("12 //", "Ln 12, Col 8", Some(Placement::SentenceStart)),
-            ("12 // TODO: first", "Ln 12, Col 1", Some(Placement::SentenceStart)),
-            ("12 // TODO: first", "Ln 12, Col 5", None),
-            ("13 // TODO: first", "Ln 12, Col 20", None),
-            ("12 // TODO: first", "UTF-8 Rust", None),
-        ] {
-            let window = picture(&[(BODY, text), (STATUS, status)]);
-            assert_eq!(window.placement(), want, "{text} | {status}");
-        }
-    }
-
-    #[test]
-    fn two_lines_with_the_same_number_place_nothing() {
-        let window = picture(&[(BODY, "12 // a"), (BODY + 40, "12 b"), (STATUS, "Ln 12, Col 20")]);
-        assert_eq!(window.placement(), None);
-    }
-
-    #[test]
     fn broken_output_names_nothing() {
         for tsv in
             ["", "Error opening data file", "5\t1\t1", "5\t1\t1\t1\t1\t1\t0\tx\t1\t1\t9\tmain.rs"]
         {
             let window = WindowPicture::from_tesseract_tsv(tsv);
             assert_eq!(window.file(""), None);
-            assert_eq!(window.placement(), None);
         }
     }
 }

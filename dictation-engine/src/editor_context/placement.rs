@@ -31,6 +31,23 @@ impl Placement {
     }
 }
 
+const LOOKS_LIKE_A_MARKER: &str = "/\\|17lI!-<*~#";
+
+impl Placement {
+    pub fn after_picture_text(text_before_cursor: &str) -> Option<Self> {
+        let placement = Self::after(text_before_cursor);
+        if placement == Placement::SentenceStart {
+            return Some(placement);
+        }
+        let has_a_clear_word = text_before_cursor
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| word.chars().count() >= 3);
+        let last_word = text_before_cursor.split_whitespace().last().unwrap_or_default();
+        let may_be_a_marker = last_word.chars().all(|c| LOOKS_LIKE_A_MARKER.contains(c));
+        (has_a_clear_word && !may_be_a_marker).then_some(placement)
+    }
+}
+
 fn is_comment_tag(word: &str) -> bool {
     word.strip_suffix(':').is_some_and(|tag| {
         let tag = tag.trim_start_matches(['/', '#', '*', '-']);
@@ -145,5 +162,18 @@ mod tests {
             typed("Rename it. Then test it.", FileKind::Code, "// first "),
             "rename it. Then test it."
         );
+    }
+
+    #[test]
+    fn a_misread_comment_marker_never_counts_as_the_middle_of_a_line() {
+        for misread in ["/7", "77", "11/", "~ *", "<!l--", "let position = 0; /7", "- -"] {
+            assert_eq!(Placement::after_picture_text(misread), None, "{misread}");
+        }
+        for start in ["", "//", "// It works.", "// TODO:"] {
+            assert_eq!(Placement::after_picture_text(start), Some(Placement::SentenceStart));
+        }
+        for middle in ["// TODO: first", "let total =", "parse(first,", "// The parser"] {
+            assert_eq!(Placement::after_picture_text(middle), Some(Placement::MidSentence));
+        }
     }
 }
