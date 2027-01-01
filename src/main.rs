@@ -144,8 +144,10 @@ enum Commands {
     #[command(
         about = "Manage the user dictionary (words exempt from spell checking)",
         long_about = "Manage the user dictionary (words exempt from spell checking).\n\n\
-                      Edits ~/.local/share/voice-dictation/user_words.txt directly. The running\n\
-                      daemon hot-reloads the file via its watcher — no restart needed."
+                      Edits user_words.txt directly. The file is in\n\
+                      ~/.local/share/voice-dictation/ on Linux and in\n\
+                      ~/Library/Application Support/voice-dictation/ on macOS. The running daemon\n\
+                      reloads the file when it changes, so no restart is needed."
     )]
     Dict {
         #[command(subcommand)]
@@ -154,8 +156,10 @@ enum Commands {
     #[command(
         about = "Manage word substitutions (spoken phrase -> replacement)",
         long_about = "Manage word substitutions (spoken phrase -> replacement).\n\n\
-                      Edits ~/.local/share/voice-dictation/substitutions.txt directly. The running\n\
-                      daemon hot-reloads the file via its watcher — no restart needed."
+                      Edits substitutions.txt directly. The file is in\n\
+                      ~/.local/share/voice-dictation/ on Linux and in\n\
+                      ~/Library/Application Support/voice-dictation/ on macOS. The running daemon\n\
+                      reloads the file when it changes, so no restart is needed."
     )]
     Subst {
         #[command(subcommand)]
@@ -1344,5 +1348,22 @@ mod tests {
         let older = Cli::try_parse_from(["voice-dictation", "retry", "--back", "3"]).unwrap();
         assert!(matches!(older.command, Commands::Retry { back: 3, .. }));
         assert!(Cli::try_parse_from(["voice-dictation", "retry", "--back", "0"]).is_err());
+    }
+
+    #[test]
+    fn dict_and_subst_help_name_the_data_directory_of_each_platform() {
+        for (command, file) in [("dict", "user_words.txt"), ("subst", "substitutions.txt")] {
+            let help = match Cli::try_parse_from(["voice-dictation", command, "--help"]) {
+                Err(shown) => shown.to_string(),
+                Ok(_) => panic!("{command} --help ran a command"),
+            };
+            for expected in [
+                file,
+                "~/.local/share/voice-dictation/",
+                "~/Library/Application Support/voice-dictation/",
+            ] {
+                assert!(help.contains(expected), "{command} help lacks {expected:?}:\n{help}");
+            }
+        }
     }
 }
