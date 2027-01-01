@@ -8,6 +8,7 @@ use crate::control::{handle, ControlContext, ControlReply, ControlRequest};
 const SERVICE_NAME: &str = "com.voicedictation.Daemon";
 const OBJECT_PATH: &str = "/com/voicedictation/Control";
 const INTERFACE_NAME: &str = "com.voicedictation.Control";
+const HANDS_FREE: &str = "hands-free";
 
 pub struct ControlServer {
     _connection: zbus::Connection,
@@ -35,6 +36,7 @@ impl VoiceDictationService {
     async fn toggle(&self) -> zbus::fdo::Result<String> {
         match handle(ControlRequest::Toggle, &self.ctx).await {
             ControlReply::Toggled { from } => Ok(from.to_string()),
+            ControlReply::HandsFree => Ok(HANDS_FREE.to_string()),
             ControlReply::Error(message) => Err(zbus::fdo::Error::Failed(message)),
             other => Err(unexpected(other)),
         }
@@ -174,8 +176,11 @@ async fn request_on(connection: &zbus::Connection, req: ControlRequest) -> Resul
             ControlReply::Health { gui, engine, audio }
         }
         ControlRequest::Toggle | ControlRequest::Command => {
-            let from: String = reply.body().deserialize()?;
-            ControlReply::Toggled { from: from.parse()? }
+            let outcome: String = reply.body().deserialize()?;
+            match outcome.as_str() {
+                HANDS_FREE => ControlReply::HandsFree,
+                from => ControlReply::Toggled { from: from.parse()? },
+            }
         }
         ControlRequest::Retry { .. } => ControlReply::Retried { text: reply.body().deserialize()? },
         _ => ControlReply::Ok,
@@ -299,6 +304,29 @@ mod tests {
         let proxy = proxy(&client).await.unwrap();
         let () = proxy.call("Release", &()).await.unwrap();
         assert!(commands.try_recv().is_err(), "an unpaired release queues nothing");
+    }
+
+    #[tokio::test]
+    async fn dbus_toggle_during_a_hold_answers_hands_free_then_recording() {
+        let (ctx, _commands, state) = context(Vec::new);
+        let (_server, client) = connected(ctx).await;
+        request_on(&client, ControlRequest::StartRecording).await.unwrap();
+        state.send(DaemonState::Recording).unwrap();
+        assert_eq!(
+            request_on(&client, ControlRequest::Toggle).await.unwrap(),
+            ControlReply::HandsFree
+        );
+        assert_eq!(
+            request_on(&client, ControlRequest::Toggle).await.unwrap(),
+            ControlReply::Toggled { from: DaemonState::Recording }
+        );
+
+        state.send(DaemonState::Idle).unwrap();
+        request_on(&client, ControlRequest::StartRecording).await.unwrap();
+        state.send(DaemonState::Recording).unwrap();
+        let proxy = proxy(&client).await.unwrap();
+        let raw: String = proxy.call("Toggle", &()).await.unwrap();
+        assert_eq!(raw, "hands-free");
     }
 
     #[tokio::test]

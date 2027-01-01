@@ -154,6 +154,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn toggle_during_a_starting_hold_answers_hands_free_then_recording_over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (ctx, mut commands, _state) = context(Vec::new);
+        let _server = serve(&path, ctx).await.unwrap();
+
+        assert_eq!(request(&path, ControlRequest::StartRecording).await.unwrap(), ControlReply::Ok);
+        let _starting = commands.recv().await;
+        assert_eq!(request(&path, ControlRequest::Toggle).await.unwrap(), ControlReply::HandsFree);
+        assert_eq!(
+            request(&path, ControlRequest::Toggle).await.unwrap(),
+            ControlReply::Toggled { from: DaemonState::Recording }
+        );
+    }
+
+    #[tokio::test]
     async fn a_stale_socket_is_replaced_and_a_live_one_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");

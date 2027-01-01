@@ -317,6 +317,7 @@ pub enum ControlReply {
     Retried { text: String },
     Status { state: DaemonState, session_active: bool },
     Toggled { from: DaemonState },
+    HandsFree,
     Health { gui: String, engine: String, audio: String },
     Error(String),
 }
@@ -348,12 +349,25 @@ pub struct CommandModeHooks {
 enum Hold {
     Released,
     Pressed { at: Instant, queued: Weak<()> },
+    HandsFree { queued: Weak<()> },
     CancellingTap,
 }
 
 impl Hold {
     fn is_waiting_for_its_start(&self) -> bool {
-        matches!(self, Hold::Pressed { queued, .. } if queued.strong_count() > 0)
+        match self {
+            Hold::Pressed { queued, .. } | Hold::HandsFree { queued } => queued.strong_count() > 0,
+            Hold::Released | Hold::CancellingTap => false,
+        }
+    }
+
+    fn session_state(&self, daemon: &watch::Receiver<DaemonState>) -> DaemonState {
+        let is_starting = self.is_waiting_for_its_start();
+        let reported = *daemon.borrow();
+        match reported {
+            DaemonState::Idle if is_starting => DaemonState::Recording,
+            _ => reported,
+        }
     }
 }
 
@@ -484,7 +498,10 @@ async fn start_command(ctx: &ControlContext) -> ControlReply {
     }
     {
         let mut hold = ctx.hold.current.lock().await;
-        if matches!(*hold, Hold::CancellingTap) {
+        if matches!(
+            (hold.session_state(&ctx.state), &*hold),
+            (_, Hold::CancellingTap) | (DaemonState::Idle, Hold::HandsFree { .. })
+        ) {
             *hold = Hold::Released;
         }
     }
@@ -539,16 +556,21 @@ async fn ask(
 
 async fn toggle(ctx: &ControlContext) -> ControlReply {
     let mut hold = ctx.hold.current.lock().await;
-    let from = *ctx.state.borrow();
-    let reply = match from {
-        DaemonState::Idle => {
+    let from = hold.session_state(&ctx.state);
+    let reply = match (from, &*hold) {
+        (DaemonState::Idle, _) => {
             start(ctx, &mut hold, DaemonCommand::StartRecording, Hold::Released).await
         }
-        DaemonState::Recording => {
+        (DaemonState::Recording, Hold::Pressed { queued, .. }) => {
+            info!("Keeping the held recording going after its release");
+            *hold = Hold::HandsFree { queued: queued.clone() };
+            ControlReply::HandsFree
+        }
+        (DaemonState::Recording, _) => {
             *hold = Hold::Released;
             forward(ctx, DaemonCommand::Confirm).await
         }
-        DaemonState::Processing => {
+        (DaemonState::Processing, _) => {
             ControlReply::Error("still processing the last dictation".into())
         }
     };
@@ -561,20 +583,19 @@ async fn toggle(ctx: &ControlContext) -> ControlReply {
 async fn press(ctx: &ControlContext) -> ControlReply {
     let pressed_at = Instant::now();
     let mut hold = ctx.hold.current.lock().await;
-    let is_starting = hold.is_waiting_for_its_start();
-    let state = *ctx.state.borrow();
+    let state = hold.session_state(&ctx.state);
     match (state, &*hold) {
-        (DaemonState::Idle, _) if is_starting => {
-            debug!("Ignoring a press because an earlier press is still starting");
-            ControlReply::Ok
-        }
         (DaemonState::Idle, _) | (DaemonState::Recording, Hold::CancellingTap) => {
             let ticket = PressTicket::default();
             let pressed = Hold::Pressed { at: pressed_at, queued: ticket.watch() };
             start(ctx, &mut hold, DaemonCommand::StartHeld(ticket), pressed).await
         }
+        (DaemonState::Recording, Hold::HandsFree { .. }) => {
+            *hold = Hold::Released;
+            forward(ctx, DaemonCommand::Confirm).await
+        }
         _ => {
-            debug!("Ignoring a press because the daemon is {}", state);
+            debug!("Ignoring a press because the session is {}", state);
             ControlReply::Ok
         }
     }
