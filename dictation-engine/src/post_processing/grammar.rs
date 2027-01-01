@@ -38,6 +38,7 @@ impl TextProcessor for GrammarProcessor {
         let mut edits: Vec<Lint> = lints
             .into_iter()
             .filter(|lint| !matches!(lint.lint_kind, LintKind::Spelling))
+            .filter(|lint| !lint.suggestions.is_empty())
             .filter(|lint| {
                 !rewrites_capitalized_word(lint, document.get_source(), &capitalized_words)
             })
