@@ -188,7 +188,7 @@ Pausing media uses AppleScript for Music and Spotify, so macOS may also ask for 
 
 #### Hotkey
 
-macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation release` on release (see [Push to talk](#push-to-talk)). Bind `voice-dictation retry` to a second key to type the last dictation again (see [Retry](#retry)).
+macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation release` on release. Pressing the `toggle` key during a hold keeps the recording going (see [Push to talk](#push-to-talk)). Bind `voice-dictation retry` to a second key to type the last dictation again (see [Retry](#retry)).
 
 ## Download the model
 
@@ -232,11 +232,11 @@ bind = SUPER SHIFT, V, exec, voice-dictation retry
 
 Press `Super+V` to start recording and again to type the transcription. `Super+Shift+V` types the last dictation again into the window that has focus (see [Retry](#retry)). On other compositors, bind `voice-dictation toggle` and `voice-dictation retry` with the compositor's own keybind setting.
 
-`toggle` is one request to the daemon, which starts a recording when idle and confirms it when recording. Capture starts as soon as the request arrives.
+`toggle` is one request to the daemon, which starts a recording when idle and confirms it when recording. During a push to talk hold, it keeps the recording going instead (see [Push to talk](#push-to-talk)). Capture starts as soon as the request arrives.
 
 ### Push to talk
 
-Hold a key to dictate and let go to type. Bind `voice-dictation start` to the key press and `voice-dictation release` to the key release. For hands-free dictation, bind `voice-dictation toggle` to a second key.
+Hold a key to dictate and let go to type. Bind `voice-dictation start` to the key press and `voice-dictation release` to the key release. For hands-free dictation, bind `voice-dictation toggle` to a second key. Press that key on its own to record without holding anything, or press it during a hold to keep that recording going after you let go.
 
 On Hyprland, these lines put push to talk on `Super+V` and hands-free dictation on `Super+B`. Remove the `toggle` bind on `Super+V` from the section above first.
 
@@ -246,19 +246,29 @@ bindr = SUPER, V, exec, voice-dictation release
 bind = SUPER, B, exec, voice-dictation toggle
 ```
 
-On Sway, use the same two keys. Keep `--no-repeat`, because Sway otherwise runs `start` again and again while you hold the key.
+If your Hyprland reads `~/.config/hypr/hyprland.lua`, use these lines instead:
+
+```lua
+hl.bind("SUPER + V", hl.dsp.exec_cmd("voice-dictation start"))
+hl.bind("SUPER + V", hl.dsp.exec_cmd("voice-dictation release"), { release = true })
+hl.bind("SUPER + B", hl.dsp.exec_cmd("voice-dictation toggle"))
+```
+
+On Sway, use the same two keys. Keep `--no-repeat` on both, because Sway otherwise runs the command again and again while you hold the key, and a repeated `toggle` ends the recording it has just kept going.
 
 ```
 bindsym --no-repeat $mod+v exec voice-dictation start
 bindsym --release $mod+v exec voice-dictation release
-bindsym $mod+b exec voice-dictation toggle
+bindsym --no-repeat $mod+b exec voice-dictation toggle
 ```
 
-- **Short taps:** if you let go sooner than `min_hold_ms` after the press (250 ms by default), the daemon cancels the recording, types nothing, and resumes any media it paused. Set `min_hold_ms = 0` under `[daemon]` to turn this off. `toggle` and `confirm` ignore this setting.
-- **Other sessions:** `release` only ends a recording that `start` began. It does nothing to a recording started by `toggle`, `command` or the tray.
+With these binds, hold `Super+V`, press `Super+B`, then let go of both keys. The recording keeps going and nothing is typed yet. It does not matter whether the compositor still runs `release`, because Hyprland and Sway both skip it once `Super+B` is pressed. The next press of `Super+V` or `Super+B` types the text, and letting go of that key does nothing more. `voice-dictation stop` cancels the recording as usual.
+
+- **Short taps:** if you let go sooner than `min_hold_ms` after the press (250 ms by default), the daemon cancels the recording, types nothing, and resumes any media it paused. Set `min_hold_ms = 0` under `[daemon]` to turn this off. `toggle` and `confirm` ignore this setting, and so does a hold that the second key keeps going.
+- **Other sessions:** `release` only ends a recording that `start` began. It does nothing to a recording started by `toggle`, `command` or the tray, or to one that the second key keeps going.
 - **While a dictation is processing:** a press is ignored, and so is its release. Press again when the text has been typed.
 - **After an upgrade:** restart the daemon before you add these binds. An older daemon that is still running starts the recording but does not know `release`, so the recording continues until `voice-dictation stop`.
-- **A missed release:** if the compositor does not run `release`, for example because you let go of the modifier first, the recording continues. Press and release the key again to type the text, or run `voice-dictation stop` to cancel.
+- **A missed release:** if the compositor does not run `release`, for example because you let go of the modifier first, the recording continues. Press and release the key again to type the text, or run `voice-dictation stop` to cancel. The daemon cannot tell a missed release from a key that is still down, so the second key then keeps the recording going, and the press after it types the text.
 
 ## Commands
 
@@ -267,8 +277,8 @@ bindsym $mod+b exec voice-dictation toggle
 | Command | What it does |
 |---|---|
 | `daemon` | Run the daemon in the foreground. The systemd unit and the LaunchAgent run this. |
-| `toggle` | Start recording when idle, confirm when recording |
-| `start` | Start recording |
+| `toggle` | Start recording when idle, confirm when recording. During a push to talk hold, keep the recording going after the release (see [Push to talk](#push-to-talk)). |
+| `start` | Start recording, or type the text of a hold that `toggle` keeps going |
 | `confirm` | Stop recording, transcribe and type the text |
 | `release` | End a recording that `start` began: type the text, or cancel after a short tap (see [Push to talk](#push-to-talk)) |
 | `stop` | Cancel the recording without typing anything, also while it is still starting. In [command mode](#command-mode) it also cancels a rewrite you have confirmed, and stops the typing of the reply. |
