@@ -188,7 +188,7 @@ Pausing media uses AppleScript for Music and Spotify, so macOS may also ask for 
 
 #### Hotkey
 
-macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation release` on release. Pressing the `toggle` key during a hold keeps the recording going (see [Push to talk](#push-to-talk)). Bind `voice-dictation retry` to a second key to type the last dictation again (see [Retry](#retry)).
+macOS has no built-in keybind for this. Use any hotkey tool that can run a command, and bind `voice-dictation toggle` to one key. For push to talk, run `voice-dictation start` on key press and `voice-dictation release` on release. Use a tool that runs `start` once per press and does not repeat it while you hold the key. Pressing the `toggle` key during a hold keeps the recording going (see [Push to talk](#push-to-talk)). Bind `voice-dictation retry` to a second key to type the last dictation again (see [Retry](#retry)).
 
 ## Download the model
 
@@ -262,7 +262,7 @@ bindsym --release $mod+v exec voice-dictation release
 bindsym --no-repeat $mod+b exec voice-dictation toggle
 ```
 
-With these binds, hold `Super+V`, press `Super+B`, then let go of both keys. The recording keeps going and nothing is typed yet. It does not matter whether the compositor still runs `release`, because Hyprland and Sway both skip it once `Super+B` is pressed. The next press of `Super+V` or `Super+B` types the text, and letting go of that key does nothing more. `voice-dictation stop` cancels the recording as usual.
+With these binds, hold `Super+V`, press `Super+B`, then let go of both keys. The recording keeps going and nothing is typed yet. The daemon ignores the `release` of that hold, and it does not matter if the compositor never runs it. The next press of `Super+V` or `Super+B` types the text, and letting go of that key does nothing more. `voice-dictation stop` cancels the recording as usual.
 
 - **Short taps:** if you let go sooner than `min_hold_ms` after the press (250 ms by default), the daemon cancels the recording, types nothing, and resumes any media it paused. Set `min_hold_ms = 0` under `[daemon]` to turn this off. `toggle` and `confirm` ignore this setting, and so does a hold that the second key keeps going.
 - **Other sessions:** `release` only ends a recording that `start` began. It does nothing to a recording started by `toggle`, `command` or the tray, or to one that the second key keeps going.
