@@ -31,7 +31,13 @@ impl Placement {
     }
 }
 
-const LOOKS_LIKE_A_MARKER: &str = "/\\|17lI!-<*~#";
+const DIFF_SIGNS: &[char] = &['+', '-', '\u{2013}', '\u{2014}'];
+
+pub fn is_line_number(word: &str) -> bool {
+    word.trim_end_matches(DIFF_SIGNS).parse::<u32>().is_ok()
+}
+
+const LOOKS_LIKE_A_MARKER: &str = "/\\|17lI!-<*~#,;:'`";
 
 impl Placement {
     pub fn after_picture_text(text_before_cursor: &str) -> Option<Self> {
@@ -44,7 +50,7 @@ impl Placement {
             .any(|word| word.chars().count() >= 3);
         let last_word = text_before_cursor.split_whitespace().last().unwrap_or_default();
         let may_be_a_marker = last_word.chars().all(|c| LOOKS_LIKE_A_MARKER.contains(c));
-        (has_a_clear_word && !may_be_a_marker).then_some(placement)
+        (has_a_clear_word && !may_be_a_marker && !is_line_number(last_word)).then_some(placement)
     }
 }
 
@@ -165,8 +171,23 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_line_beside_other_text_never_counts_as_the_middle_of_a_line() {
+        for beside in [
+            "fn main() { 40",
+            "let total = count; 40",
+            "days ago 40",
+            "hours ago 40",
+            "keep this 2+",
+        ] {
+            assert_eq!(Placement::after_picture_text(beside), None, "{beside}");
+        }
+    }
+
+    #[test]
     fn a_misread_comment_marker_never_counts_as_the_middle_of_a_line() {
-        for misread in ["/7", "77", "11/", "~ *", "<!l--", "let position = 0; /7", "- -"] {
+        for misread in
+            ["/7", "77", "11/", "~ *", "<!l--", "let position = 0; /7", "let limit = 42; /,", "- -"]
+        {
             assert_eq!(Placement::after_picture_text(misread), None, "{misread}");
         }
         for start in ["", "//", "// It works.", "// TODO:"] {

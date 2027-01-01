@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::ops::{Range, RangeInclusive};
 
-const LINE_HEIGHTS: std::ops::RangeInclusive<usize> = 14..=90;
+use super::placement::is_line_number;
+
+const LINE_HEIGHTS: RangeInclusive<usize> = 14..=90;
 const MAX_CARET_WIDTH: usize = 6;
 const SAME_COLOUR: u32 = 12;
 const OTHER_COLOUR: u32 = 90;
@@ -8,6 +11,7 @@ const FAINTEST_INK: u32 = 20;
 const FAINTEST_FULL_INK: u32 = 40;
 const WIDEST_GAP_IN_LINE_HEIGHTS: usize = 8;
 const STEADY_CARETS_TO_TRY: usize = 3;
+const EDGE_REACH_IN_LINE_HEIGHTS: usize = 2;
 
 pub struct Screen {
     width: usize,
@@ -31,6 +35,52 @@ impl Caret {
     }
 }
 
+pub struct LineBeforeCaret {
+    pub image: Vec<u8>,
+    edges: Vec<usize>,
+}
+
+impl LineBeforeCaret {
+    pub fn text_after_line_number(&self, tsv: &str) -> Option<String> {
+        let words = words_with_position(tsv);
+        let mut sections: Vec<Vec<&str>> = vec![Vec::new(); self.edges.len() + 1];
+        for (left, word) in words {
+            sections[self.edges.partition_point(|edge| *edge <= left)].push(word);
+        }
+        let last = sections.len() - 1;
+        let pane = sections[..last]
+            .iter()
+            .rposition(|section| ends_a_pane(section))
+            .map_or(0, |before| before + 1);
+        after_line_number(&sections[pane..].concat())
+    }
+}
+
+fn words_with_position(tsv: &str) -> Vec<(usize, &str)> {
+    tsv.lines()
+        .filter_map(|row| {
+            let columns: Vec<&str> = row.splitn(12, '\t').collect();
+            let word = columns.get(11)?.trim();
+            (columns[0] == "5" && !word.is_empty()).then_some(())?;
+            Some((columns[6].parse().ok()?, word))
+        })
+        .collect()
+}
+
+fn ends_a_pane(section: &[&str]) -> bool {
+    let has_letters = |word: &&str| word.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+    match section {
+        [] => false,
+        [first, rest @ ..] if is_line_number(first) => rest.iter().any(has_letters),
+        _ => true,
+    }
+}
+
+fn after_line_number(words: &[&str]) -> Option<String> {
+    let number = words.iter().position(|word| is_line_number(word))?;
+    Some(words[number + 1..].join(" "))
+}
+
 #[derive(Default)]
 pub struct CaretSearch {
     pictures: usize,
@@ -38,7 +88,7 @@ pub struct CaretSearch {
 }
 
 impl CaretSearch {
-    pub fn lines_before_caret(&mut self, screen: &Screen, is_last: bool) -> Vec<Vec<u8>> {
+    pub fn lines_before_caret(&mut self, screen: &Screen, is_last: bool) -> Vec<LineBeforeCaret> {
         self.add(&screen.carets());
         let carets = match self.blinking() {
             Some(caret) => vec![caret],
@@ -160,7 +210,7 @@ impl Screen {
         (red * 3 + green * 6 + blue) / 10
     }
 
-    fn line_before(&self, caret: &Caret) -> Vec<u8> {
+    fn line_before(&self, caret: &Caret) -> LineBeforeCaret {
         let (width, height) = (caret.x.saturating_sub(1).max(1), caret.height);
         let ink = self.ink_before(caret, width);
         let full_ink = full_ink(&ink) as f32;
@@ -188,7 +238,32 @@ impl Screen {
         }
         let mut image = format!("P5\n{out_width} {out_height}\n255\n").into_bytes();
         image.extend(grey);
-        image
+        let edges = self.edges_before(caret, width).iter().map(|x| margin + x * enlarged).collect();
+        LineBeforeCaret { image, edges }
+    }
+
+    fn edges_before(&self, caret: &Caret, width: usize) -> Vec<usize> {
+        let reach = caret.height * EDGE_REACH_IN_LINE_HEIGHTS;
+        let bottom = caret.top + caret.height;
+        let with_lines_above = caret.top.saturating_sub(reach)..bottom;
+        let with_lines_below = caret.top..(bottom + reach).min(self.height);
+        (1..width)
+            .filter(|&x| {
+                self.is_edge(x, with_lines_above.clone())
+                    || self.is_edge(x, with_lines_below.clone())
+            })
+            .collect()
+    }
+
+    fn is_edge(&self, x: usize, rows: Range<usize>) -> bool {
+        let colour = self.colour(x, rows.start);
+        let is_even = rows.clone().all(|y| difference(self.colour(x, y), colour) <= SAME_COLOUR);
+        let different_on_the_left = || {
+            rows.clone()
+                .filter(|&y| difference(self.colour(x - 1, y), colour) > SAME_COLOUR)
+                .count()
+        };
+        is_even && different_on_the_left() * 10 >= rows.len() * 9
     }
 
     fn ink_before(&self, caret: &Caret, width: usize) -> Vec<u32> {
@@ -215,12 +290,6 @@ fn full_ink(ink: &[u32]) -> u32 {
     let mut visible: Vec<u32> = ink.iter().copied().filter(|ink| *ink > FAINTEST_INK).collect();
     visible.sort_unstable();
     visible.get(visible.len() * 8 / 10).copied().unwrap_or(u32::MAX).max(FAINTEST_FULL_INK)
-}
-
-pub fn after_line_number(line: &str) -> Option<String> {
-    let mut words = line.split_whitespace();
-    words.find(|word| word.parse::<u32>().is_ok())?;
-    Some(words.collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(test)]
@@ -308,7 +377,7 @@ mod tests {
     fn the_line_before_the_caret_is_dark_ink_without_guide_lines() {
         let screen = screen(120, 120, &[(10, 0, 1, 120), (30, 45, 8, 8), (60, 40, 2, 20)]);
         let caret = screen.carets()[0];
-        let image = screen.line_before(&caret);
+        let image = screen.line_before(&caret).image;
         let header = b"P5\n316 160\n255\n";
         assert!(image.starts_with(header));
         let grey = |x: usize, y: usize| image[header.len() + y * 316 + x];
@@ -322,7 +391,7 @@ mod tests {
     fn a_caret_at_the_left_edge_gives_an_image() {
         let screen = screen(40, 60, &[(1, 20, 2, 20)]);
         for caret in screen.carets() {
-            assert!(screen.line_before(&caret).starts_with(b"P5\n"));
+            assert!(screen.line_before(&caret).image.starts_with(b"P5\n"));
         }
     }
 
@@ -337,10 +406,72 @@ mod tests {
 
     #[test]
     fn only_a_numbered_line_is_a_line_of_the_file() {
-        assert_eq!(after_line_number("12 // TODO: first").as_deref(), Some("// TODO: first"));
-        assert_eq!(after_line_number("parser.rs 12 let a = 3").as_deref(), Some("let a = 3"));
-        assert_eq!(after_line_number("24").as_deref(), Some(""));
-        assert_eq!(after_line_number("Plan, search, build"), None);
-        assert_eq!(after_line_number(""), None);
+        for (sections, want) in [
+            (&["12 // TODO: first"][..], Some("// TODO: first")),
+            (&["parser.rs 12 let a = 3"], Some("let a = 3")),
+            (&["24"], Some("")),
+            (&["Plan, search, build"], None),
+            (&[""], None),
+        ] {
+            assert_eq!(read(sections).as_deref(), want, "{sections:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_pane_of_the_caret_is_read() {
+        for (sections, want) in [
+            (&["17 fn main() {", "40"][..], Some("")),
+            (&["17 let total = count;", "40"], Some("")),
+            (&["17 let total = count;", "40 // TODO: first"], Some("// TODO: first")),
+            (&["parser.rs", "17 let total = count;", "40 //"], Some("//")),
+            (&["17 let total = count;", ""], None),
+            (&["17 let total = count;", "Plan, search"], None),
+            (&["17", "40 let sum ="], Some("40 let sum =")),
+            (&["2- // keep this value", "2+"], Some("")),
+            (&["2\u{2014} // keep this value", "2+ let sum ="], Some("let sum =")),
+        ] {
+            assert_eq!(read(sections).as_deref(), want, "{sections:?}");
+        }
+    }
+
+    #[test]
+    fn a_guide_line_in_the_indent_does_not_end_the_pane() {
+        for (sections, want) in [
+            (&["12", "", "// TODO: first"][..], "// TODO: first"),
+            (&["parser.rs", "12 +", "", "let sum ="], "+ let sum ="),
+            (&["12", "", ""], ""),
+        ] {
+            assert_eq!(read(sections).as_deref(), Some(want), "{sections:?}");
+        }
+    }
+
+    #[test]
+    fn a_pane_border_is_an_edge_and_a_letter_is_not() {
+        let screen = screen(200, 120, &[(40, 0, 1, 120), (70, 44, 2, 12), (100, 40, 2, 20)]);
+        let caret = screen.carets()[0];
+        let margin = 40;
+        assert_eq!(screen.line_before(&caret).edges, [margin + 40 * 4, margin + 41 * 4]);
+    }
+
+    #[test]
+    fn a_pane_border_counts_on_the_first_and_the_last_line_of_a_pane() {
+        for (top, tall) in [(40, 80), (0, 60)] {
+            let screen = screen(200, 120, &[(40, top, 1, tall), (100, 40, 2, 20)]);
+            let caret = *screen.carets().last().unwrap();
+            assert_eq!(caret.x, 100);
+            assert_eq!(screen.line_before(&caret).edges.len(), 2, "{top}");
+        }
+    }
+
+    fn read(sections: &[&str]) -> Option<String> {
+        let mut tsv = String::from("level\tpage_num\n");
+        for (section, text) in sections.iter().enumerate() {
+            for (at, word) in text.split_whitespace().enumerate() {
+                let left = section * 1000 + at * 50 + 10;
+                tsv += &format!("5\t1\t1\t1\t1\t{at}\t{left}\t40\t45\t60\t91.5\t{word}\n");
+            }
+        }
+        let edges = (1..sections.len()).map(|section| section * 1000).collect();
+        LineBeforeCaret { image: Vec::new(), edges }.text_after_line_number(&tsv)
     }
 }

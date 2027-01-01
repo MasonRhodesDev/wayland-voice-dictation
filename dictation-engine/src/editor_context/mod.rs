@@ -145,8 +145,8 @@ async fn placement_from_picture(target: &ContextTarget) -> Result<Option<Placeme
         }
     }
     for line in lines {
-        let text = platform::read_picture(&line, PictureText::OneLine).await?;
-        if let Some(before_cursor) = caret::after_line_number(&text) {
+        let text = platform::read_picture(&line.image, PictureText::OneLine).await?;
+        if let Some(before_cursor) = line.text_after_line_number(&text) {
             return Ok(Placement::after_picture_text(&before_cursor));
         }
     }

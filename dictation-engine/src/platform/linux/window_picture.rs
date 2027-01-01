@@ -39,7 +39,7 @@ pub(crate) async fn read_picture(picture: &[u8], text: PictureText) -> Result<St
 async fn tesseract(picture: &[u8], text: PictureText) -> Result<String> {
     let layout: &[&str] = match text {
         PictureText::WordPositions => &["--psm", "6", "tsv"],
-        PictureText::OneLine => &["--psm", "7"],
+        PictureText::OneLine => &["--psm", "7", "tsv"],
     };
     let mut tesseract = Command::new("tesseract")
         .args(["stdin", "stdout"])
