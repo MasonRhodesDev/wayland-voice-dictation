@@ -120,6 +120,7 @@ install -Dpm0755 scripts/download-parakeet-model.sh %{buildroot}%{_datadir}/%{na
 - To keep LLM formatting away from apps the daemon does not recognise, add
   general to skip_categories under [llm_format].
 - The Arch package for x86_64 depends on onnxruntime.
+- zbus 5.19.3 closes RUSTSEC-2026-0752.
 
 * Wed Dec 30 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.11.0-1
 - Long dictations keep every sentence. The default Parakeet engine lost
