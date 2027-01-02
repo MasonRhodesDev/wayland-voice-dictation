@@ -349,6 +349,11 @@ mod tests {
     }
 
     #[test]
+    fn words_that_may_follow_themselves_are_kept() {
+        assert_kept(&["She had had enough.", "He said that that is fine."]);
+    }
+
+    #[test]
     fn words_that_differ_in_capitals_are_not_repetitions() {
         assert_eq!(corrected("I got a A on the test."), "I got an A on the test.");
         assert_kept(&["Tell us US prices.", "Buy A A batteries."]);
