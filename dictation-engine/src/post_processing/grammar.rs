@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 const MAX_PASSES: usize = 8;
+const MAY_FOLLOW_THEMSELVES: [&str; 2] = ["had", "that"];
 
 pub struct GrammarProcessor {
     dictionary: Arc<MutableDictionary>,
@@ -78,8 +79,8 @@ fn is_certain(lint: &Lint, document: &Document) -> bool {
         Some(Suggestion::ReplaceWith(new)) if is_article(original) && is_article(new) => {
             is_certain_article(lint.span, document)
         }
-        Some(Suggestion::ReplaceWith(new)) => match repeated_word(original, new) {
-            Some((first, second)) => is_certain_repetition(first, second),
+        Some(Suggestion::ReplaceWith(new)) => match repeated_word(original) {
+            Some((first, second)) => new == first && is_certain_repetition(first, second),
             None => !changes_capitalized_word(lint.span, document),
         },
         Some(Suggestion::Remove) => !changes_capitalized_word(lint.span, document),
@@ -142,12 +143,10 @@ fn can_be_said_two_ways(word: &[char]) -> bool {
         )
 }
 
-fn repeated_word<'a>(original: &'a [char], new: &[char]) -> Option<(&'a [char], &'a [char])> {
+fn repeated_word(original: &[char]) -> Option<(&[char], &[char])> {
     let mut words = original.split(|c| c.is_whitespace()).filter(|word| !word.is_empty());
     match (words.next(), words.next(), words.next()) {
-        (Some(first), Some(second), None)
-            if new == first && lowercase(first) == lowercase(second) =>
-        {
+        (Some(first), Some(second), None) if lowercase(first) == lowercase(second) => {
             Some((first, second))
         }
         _ => None,
@@ -158,7 +157,9 @@ fn is_certain_repetition(first: &[char], second: &[char]) -> bool {
     let same_word = second == first || second == lowercase(first);
     let spelled_letter = first.len() == 1 && !matches!(first, ['a' | 'i' | 'I']);
     let stuttered_article = first == ['A'] && second == ['a'];
-    same_word && (!spelled_letter || stuttered_article)
+    let may_be_meant =
+        MAY_FOLLOW_THEMSELVES.contains(&String::from_iter(lowercase(first)).as_str());
+    same_word && !may_be_meant && (!spelled_letter || stuttered_article)
 }
 
 fn lowercase(word: &[char]) -> Vec<char> {
