@@ -189,4 +189,77 @@ mod tests {
         assert_eq!(corrected("Use a LLM for that."), "Use an LLM for that.");
         assert_eq!(corrected("The crutch let's him walk."), "The crutch lets him walk.");
     }
+
+    fn assert_kept(inputs: &[&str]) {
+        for input in inputs {
+            assert_eq!(corrected(input), *input);
+        }
+    }
+
+    #[test]
+    fn a_letter_used_as_a_name_is_not_an_article() {
+        assert_kept(&[
+            "Vitamin A is good.",
+            "Plan A or plan B.",
+            "Grade A eggs are fine.",
+            "Option a is better.",
+            "A is better than B.",
+            "The J W K I A S token is old.",
+            "Use N O M A and restart it.",
+        ]);
+    }
+
+    #[test]
+    fn a_sentence_in_capitals_keeps_its_articles() {
+        assert_kept(&["I ATE A APPLE.", "A APPLE FELL."]);
+    }
+
+    #[test]
+    fn an_article_stays_when_the_acronym_can_be_said_two_ways() {
+        assert_kept(&[
+            "Use a US server.",
+            "We saw a UFO and an UFO.",
+            "Plug in a USB drive.",
+            "This is an LED lamp.",
+            "This is a SAML token.",
+            "This is an SAML token.",
+        ]);
+    }
+
+    #[test]
+    fn an_article_is_corrected_when_the_acronym_has_one_sound() {
+        assert_eq!(corrected("Use a API key."), "Use an API key.");
+        assert_eq!(corrected("Buy an CPU today."), "Buy a CPU today.");
+        assert_eq!(corrected("Open a HTML page."), "Open an HTML page.");
+    }
+
+    #[test]
+    fn repeated_words_are_reduced_to_one() {
+        assert_eq!(corrected("Deploy API API today."), "Deploy API today.");
+        assert_eq!(corrected("The the the API is down."), "The API is down.");
+        assert_eq!(corrected("I ate a a apple."), "I ate an apple.");
+    }
+
+    #[test]
+    fn words_that_differ_in_capitals_are_not_repetitions() {
+        assert_eq!(corrected("I got a A on the test."), "I got an A on the test.");
+        assert_kept(&["Tell us US prices.", "Buy A A batteries."]);
+    }
+
+    #[test]
+    fn a_long_correction_keeps_the_ones_inside_it() {
+        assert_eq!(
+            corrected("I threw a apple and a old orange and all the other rubbish."),
+            "I threw away an apple and an old orange and all the other rubbish."
+        );
+    }
+
+    #[test]
+    fn a_correction_is_judged_again_after_its_neighbor_changed() {
+        assert_eq!(
+            corrected("I cant believe its not a orange."),
+            "I can't believe it's not an orange."
+        );
+        assert_eq!(corrected("That is good advise."), "That is good advice.");
+    }
 }
