@@ -658,7 +658,7 @@ The daemon uses these sources:
 
 1. The window title, read at the place where VS Code, VSCodium, Cursor, Zed, Sublime Text and Neovide put the file. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
 2. Pictures of the window, if `grim` and `tesseract` are installed. This is best effort.
-   - **Cursor:** in a code file whose editor does not share its text, such as Zed and Cursor by default, the daemon takes a picture every tenth of a second until it sees the thin bar that blinks, or for a bit more than a second if none blinks. It then reads the one line up to that bar, from the line number in the same pane. If no line number stands there, or the text is not clear, the cursor position stays unknown.
+   - **Cursor:** in a code file whose editor does not share its text, such as Zed and Cursor by default, the daemon takes a picture every tenth of a second at most 12 times, until it sees the thin bar that blinks. It then reads the one line up to that bar, from the line number in the same pane. If no line number stands there, or the text is not clear, the cursor position stays unknown.
    - **File:** if the title does not show which file is open, it reads the file name. It accepts a name only if it stands in two rows at the edge of the window, such as the tab and the path below it, and not in the window title. It does not do this for VS Code, VSCodium and Cursor. By default their title names the open file, and a name in the title does not count in the picture.
 
 It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, only what is known by then counts. After a very short dictation that can be the file without the cursor position.
@@ -673,7 +673,7 @@ This works on Hyprland only, because the title and position of the window come f
 
 Limits:
 
-- The cursor is found in a picture only if it is a thin upright bar and the editor shows line numbers. With a block cursor, without line numbers, or on the second row of a wrapped line, the position stays unknown, so the capital stays.
+- The cursor is found in a picture only if it is a thin upright bar that blinks and the editor shows line numbers. With a block cursor, with blinking switched off, without line numbers, or on the second row of a wrapped line, the position stays unknown, so the capital stays.
 - A word at the end of the text before the cursor can be misread, for example a lost final period. The first word can then start in lowercase where it should not.
 - VS Code, VSCodium and Cursor count a file only if one of the folders they have opened stands after it in the title, because a folder and a profile look like a file and its folder there. The daemon reads those folder names from the editor's own `storage.json`. A file opened without a folder, a portable install, a sandboxed install such as Flatpak, `--user-data-dir` and a temporary profile therefore count as no known file.
 - A name in the picture that also stands in the window title does not count, because it can be the project. For an app you set to `editor` in `overrides`, a file named in its title is therefore not found.

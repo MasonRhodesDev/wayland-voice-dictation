@@ -9,8 +9,7 @@ const SAME_COLOUR: u32 = 12;
 const OTHER_COLOUR: u32 = 90;
 const FAINTEST_INK: u32 = 20;
 const FAINTEST_FULL_INK: u32 = 40;
-const WIDEST_GAP_IN_LINE_HEIGHTS: usize = 8;
-const STEADY_CARETS_TO_TRY: usize = 3;
+const LEAST_REACH_BELOW_THE_NUMBER_IN_PERCENT: usize = 5;
 const EDGE_REACH_IN_LINE_HEIGHTS: usize = 2;
 
 pub struct Screen {
@@ -38,47 +37,63 @@ impl Caret {
 pub struct LineBeforeCaret {
     pub image: Vec<u8>,
     edges: Vec<usize>,
+    top: usize,
+    bottom: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Word<'a> {
+    left: usize,
+    bottom: usize,
+    text: &'a str,
 }
 
 impl LineBeforeCaret {
     pub fn text_after_line_number(&self, tsv: &str) -> Option<String> {
         let words = words_with_position(tsv);
-        let mut sections: Vec<Vec<&str>> = vec![Vec::new(); self.edges.len() + 1];
-        for (left, word) in words {
-            sections[self.edges.partition_point(|edge| *edge <= left)].push(word);
+        let mut sections: Vec<Vec<Word>> = vec![Vec::new(); self.edges.len() + 1];
+        for word in words {
+            sections[self.edges.partition_point(|edge| *edge <= word.left)].push(word);
         }
         let last = sections.len() - 1;
         let pane = sections[..last]
             .iter()
             .rposition(|section| ends_a_pane(section))
             .map_or(0, |before| before + 1);
-        after_line_number(&sections[pane..].concat())
+        let words = sections[pane..].concat();
+        let number = words.iter().position(|word| is_line_number(word.text))?;
+        self.reaches_below(&words[number]).then(|| joined(&words[number + 1..]))
+    }
+
+    fn reaches_below(&self, number: &Word) -> bool {
+        let reach = self.bottom.saturating_sub(number.bottom);
+        reach * 100 >= (self.bottom - self.top) * LEAST_REACH_BELOW_THE_NUMBER_IN_PERCENT
     }
 }
 
-fn words_with_position(tsv: &str) -> Vec<(usize, &str)> {
+fn words_with_position(tsv: &str) -> Vec<Word<'_>> {
     tsv.lines()
         .filter_map(|row| {
             let columns: Vec<&str> = row.splitn(12, '\t').collect();
-            let word = columns.get(11)?.trim();
-            (columns[0] == "5" && !word.is_empty()).then_some(())?;
-            Some((columns[6].parse().ok()?, word))
+            let text = columns.get(11)?.trim();
+            (columns[0] == "5" && !text.is_empty()).then_some(())?;
+            let number = |at: usize| columns[at].parse::<usize>().ok();
+            Some(Word { left: number(6)?, bottom: number(7)? + number(9)?, text })
         })
         .collect()
 }
 
-fn ends_a_pane(section: &[&str]) -> bool {
-    let has_letters = |word: &&str| word.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+fn ends_a_pane(section: &[Word]) -> bool {
+    let has_letters = |word: &Word| word.text.chars().filter(|c| c.is_alphabetic()).count() >= 2;
     match section {
         [] => false,
-        [first, rest @ ..] if is_line_number(first) => rest.iter().any(has_letters),
+        [first, rest @ ..] if is_line_number(first.text) => rest.iter().any(has_letters),
         _ => true,
     }
 }
 
-fn after_line_number(words: &[&str]) -> Option<String> {
-    let number = words.iter().position(|word| is_line_number(word))?;
-    Some(words[number + 1..].join(" "))
+fn joined(words: &[Word]) -> String {
+    words.iter().map(|word| word.text).collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Default)]
@@ -88,14 +103,9 @@ pub struct CaretSearch {
 }
 
 impl CaretSearch {
-    pub fn lines_before_caret(&mut self, screen: &Screen, is_last: bool) -> Vec<LineBeforeCaret> {
+    pub fn line_before_caret(&mut self, screen: &Screen) -> Option<LineBeforeCaret> {
         self.add(&screen.carets());
-        let carets = match self.blinking() {
-            Some(caret) => vec![caret],
-            None if is_last => self.steady(screen),
-            None => Vec::new(),
-        };
-        carets.iter().map(|caret| screen.line_before(caret)).collect()
+        self.blinking().map(|caret| screen.line_before(&caret))
     }
 
     fn add(&mut self, carets: &[Caret]) {
@@ -111,18 +121,6 @@ impl CaretSearch {
             .filter(|(_, times)| (2..self.pictures).contains(*times))
             .map(|(caret, _)| *caret)
             .max_by_key(|caret| (caret.height, caret.top, caret.x))
-    }
-
-    fn steady(&self, screen: &Screen) -> Vec<Caret> {
-        let mut steady: Vec<Caret> = self
-            .seen
-            .iter()
-            .filter(|(caret, times)| **times == self.pictures && screen.follows_text(caret))
-            .map(|(caret, _)| *caret)
-            .collect();
-        steady.sort_by_key(|caret| std::cmp::Reverse((caret.height, caret.top, caret.x)));
-        steady.truncate(STEADY_CARETS_TO_TRY);
-        steady
     }
 }
 
@@ -166,18 +164,6 @@ impl Screen {
         let stands_alone =
             |caret: &Caret| !carets.iter().any(|other| caret.is_in_a_row_with(other));
         carets.iter().filter(|caret| stands_alone(caret)).copied().collect()
-    }
-
-    fn follows_text(&self, caret: &Caret) -> bool {
-        let width = caret.x.saturating_sub(1).max(1);
-        let ink = self.ink_before(caret, width);
-        let nearest_text = ink
-            .iter()
-            .enumerate()
-            .filter(|(_, ink)| **ink > FAINTEST_INK)
-            .map(|(at, _)| at % width)
-            .max();
-        nearest_text.is_some_and(|x| caret.x - x <= caret.height * WIDEST_GAP_IN_LINE_HEIGHTS)
     }
 
     fn is_thin_bar(&self, caret: &Caret) -> bool {
@@ -239,7 +225,7 @@ impl Screen {
         let mut image = format!("P5\n{out_width} {out_height}\n255\n").into_bytes();
         image.extend(grey);
         let edges = self.edges_before(caret, width).iter().map(|x| margin + x * enlarged).collect();
-        LineBeforeCaret { image, edges }
+        LineBeforeCaret { image, edges, top: margin, bottom: margin + height * enlarged }
     }
 
     fn edges_before(&self, caret: &Caret, width: usize) -> Vec<usize> {
@@ -359,18 +345,85 @@ mod tests {
         assert_eq!(search.blinking(), None);
     }
 
+    const LETTER_B: [&str; 20] = [
+        "##........",
+        "##........",
+        "##........",
+        "##........",
+        "##........",
+        "##........",
+        "##.#####..",
+        "##.######.",
+        "###...###.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##.....##.",
+        "##....###.",
+        "########..",
+        "##.#####..",
+    ];
+
+    fn letters(places: &[(usize, usize)]) -> Vec<(usize, usize, usize, usize)> {
+        let pixels = LETTER_B.iter().enumerate().flat_map(|(y, row)| {
+            row.char_indices().filter(|(_, ink)| *ink == '#').map(move |(x, _)| (x, y))
+        });
+        let pixels: Vec<_> = pixels.collect();
+        let at = |(left, top): &(usize, usize)| {
+            let (left, top) = (*left, *top);
+            pixels.iter().map(move |(x, y)| (left + x, top + y, 1, 1)).collect::<Vec<_>>()
+        };
+        places.iter().flat_map(at).collect()
+    }
+
     #[test]
-    fn a_steady_caret_has_to_stand_near_text() {
-        let near = screen(400, 120, &[(20, 45, 8, 8), (60, 40, 2, 20)]);
-        let far = screen(400, 120, &[(20, 45, 8, 8), (360, 40, 2, 20)]);
-        for (screen, want) in [(&near, 1), (&far, 0)] {
+    fn letters_that_stay_are_no_caret_without_a_bar_that_blinks() {
+        let text = letters(&[(20, 10), (110, 60)]);
+        let block = (60, 100, 16, 36);
+        let steady_bar = (60, 100, 2, 30);
+        for extra in [None, Some(block), Some(steady_bar)] {
+            let bars: Vec<_> = text.iter().copied().chain(extra).collect();
+            let screen = screen(220, 150, &bars);
+            assert!(screen.carets().len() >= 2, "the stems look like bars");
             let mut search = CaretSearch::default();
-            let carets = screen.carets();
-            assert_eq!(carets.len(), 1);
-            search.add(&carets);
-            search.add(&carets);
-            assert_eq!(search.steady(screen).len(), want);
+            for _ in 0..12 {
+                assert!(search.line_before_caret(&screen).is_none(), "{extra:?}");
+            }
         }
+    }
+
+    #[test]
+    fn the_bar_that_blinks_is_found_among_letters() {
+        let text = letters(&[(20, 10), (110, 60)]);
+        let with_bar: Vec<_> = text.iter().copied().chain([(60, 100, 2, 30)]).collect();
+        let (on, off) = (screen(220, 150, &with_bar), screen(220, 150, &text));
+        let mut search = CaretSearch::default();
+        assert!(search.line_before_caret(&on).is_none());
+        assert!(search.line_before_caret(&on).is_none());
+        let line = search.line_before_caret(&off).unwrap();
+        assert_eq!(line.bottom - line.top, 30 * 2);
+    }
+
+    #[test]
+    fn a_bar_that_ends_with_its_line_number_is_a_letter() {
+        for (number_bottom, want) in [(100, Some("let a")), (112, Some("let a")), (118, None)] {
+            let tsv = format!(
+                "5\t1\t1\t1\t1\t1\t10\t50\t45\t{}\t91.5\t12\n\
+                 5\t1\t1\t1\t1\t2\t90\t50\t45\t50\t91.5\tlet\n\
+                 5\t1\t1\t1\t1\t3\t150\t50\t45\t50\t91.5\ta\n",
+                number_bottom - 50
+            );
+            let read = line_with_edges(Vec::new()).text_after_line_number(&tsv);
+            assert_eq!(read.as_deref(), want, "{number_bottom}");
+        }
+    }
+
+    fn line_with_edges(edges: Vec<usize>) -> LineBeforeCaret {
+        LineBeforeCaret { image: Vec::new(), edges, top: 40, bottom: 120 }
     }
 
     #[test]
@@ -472,6 +525,6 @@ mod tests {
             }
         }
         let edges = (1..sections.len()).map(|section| section * 1000).collect();
-        LineBeforeCaret { image: Vec::new(), edges }.text_after_line_number(&tsv)
+        line_with_edges(edges).text_after_line_number(&tsv)
     }
 }

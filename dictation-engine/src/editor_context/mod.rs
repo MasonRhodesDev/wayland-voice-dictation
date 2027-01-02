@@ -129,25 +129,20 @@ async fn placement_from_picture(target: &ContextTarget) -> Result<Option<Placeme
     let mut search = CaretSearch::default();
     let mut interval = tokio::time::interval(CARET_PICTURE_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut lines = Vec::new();
-    for pictures_left in (0..CARET_PICTURES).rev() {
+    for _ in 0..CARET_PICTURES {
         interval.tick().await;
         let picture = platform::take_window_picture(target.area.as_deref()).await?;
-        (search, lines) = spawn_blocking(move || {
-            let lines = Screen::from_ppm(&picture)
-                .map(|screen| search.lines_before_caret(&screen, pictures_left == 0))
-                .unwrap_or_default();
-            (search, lines)
+        let (searched, line) = spawn_blocking(move || {
+            let line =
+                Screen::from_ppm(&picture).and_then(|screen| search.line_before_caret(&screen));
+            (search, line)
         })
         .await?;
-        if !lines.is_empty() {
-            break;
-        }
-    }
-    for line in lines {
-        let text = platform::read_picture(&line.image, PictureText::OneLine).await?;
-        if let Some(before_cursor) = line.text_after_line_number(&text) {
-            return Ok(Placement::after_picture_text(&before_cursor));
+        search = searched;
+        if let Some(line) = line {
+            let text = platform::read_picture(&line.image, PictureText::OneLine).await?;
+            let before_cursor = line.text_after_line_number(&text);
+            return Ok(before_cursor.as_deref().and_then(Placement::after_picture_text));
         }
     }
     Ok(None)
