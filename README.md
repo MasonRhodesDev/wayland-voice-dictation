@@ -47,7 +47,7 @@ flowchart TD
 - **Default:** audio and text stay on your machine. Parakeet transcribes locally, and every default stage is local.
 - **Opt-in hosted engine:** `model = "openai:<model>"` sends your audio to OpenAI, plus your user-dictionary words as keyword hints.
 - **Opt-in context biasing:** with `enable_context_biasing = true`, the daemon reads unusual words from the window you dictate into and uses them on your machine only. They are not sent to OpenAI or to an LLM as hints. A word you dictate can take its on-screen spelling, and that text goes wherever your dictated text goes (see [Context biasing](#context-biasing)).
-- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open and `grim` and `tesseract` are installed, it also takes a picture of the part of the screen where that window is and reads it with `tesseract`. For VS Code, VSCodium and Cursor it reads the names of the folders they have opened from their own `storage.json`, and it checks the command line of the editor process for `--user-data-dir`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the picture (see [Code editors](#code-editors)).
+- **Code editors:** on Hyprland, when you dictate into a code editor, the daemon reads the window title and the text before the cursor to fit capitals and the final period to the file. If the title does not show which file is open, or the editor does not share the text before the cursor of a code file, and `grim` and `tesseract` are installed, it also takes pictures of the part of the screen where that window is, up to 13 in about two seconds, and reads them with `tesseract`. For VS Code, VSCodium and Cursor it reads the names of the folders they have opened from their own `storage.json`, and it checks the command line of the editor process for `--user-data-dir`. All of this stays in memory on your machine. It is never sent, logged or written to a file. Set `editor_context = false` in `[app_styles]` to turn it off, or `editor_window_picture = false` to turn off only the pictures (see [Code editors](#code-editors)).
 - **Opt-in LLM stage:** adding `llm_correction` to a `[pipeline]` list sends the final text to Amazon Bedrock.
 - **Opt-in LLM formatting:** with `enabled = true` in `[llm_format]`, the daemon sends the final text of each dictation, the kind of app you dictate into and the user-dictionary words found in the text to the `endpoint` in `[command_mode]`, with the bearer token if you set `api_key_env`. It does this whatever `backend` is, also when command mode is `off`. The text stays on your machine only if that endpoint is on your machine. The proxy rules under command mode below apply here too.
 - **Opt-in command mode:** each time you run `voice-dictation command` and confirm it, the daemon sends the selected text, the transcribed instruction and a fixed system prompt to the backend you set in `[command_mode]`. That is either the `endpoint` you name, which also gets the bearer token if you set `api_key_env`, or Amazon Bedrock. The selected text can be old text or come from another window. The overlay shows up to its first 30 characters before you confirm, but the daemon sends all of it. If the daemon's environment sets a proxy such as `HTTP_PROXY`, a request to an `http://` endpoint on another host goes through that proxy, unless `NO_PROXY` excludes the host. The proxy can then read the selected text and the bearer token. A request to `localhost`, a name under `.localhost` or a loopback address such as `127.0.0.1` or `::1` never goes through a proxy. While `backend` is `off`, command mode neither reads the selection nor sends anything.
@@ -66,7 +66,7 @@ flowchart TD
 Optional:
 
 - `playerctl` to pause and resume media
-- `grim` and `tesseract` with its English data, to read the file name from a picture of a [code editor](#code-editors) window when its title does not show it
+- `grim` and `tesseract` with its English data, to read the file name and the text before the cursor from a picture of a [code editor](#code-editors) window when the editor does not give them
 - `wl-clipboard` to paste text into windows that take no input-method text, and, if you turn that on, to keep a copy of each result on the clipboard (see [Text writers](#text-writers)). [Command mode](#command-mode) needs it, because it reads the selected text with `wl-paste`.
 - Hyprland (`hyprctl`) for window refocus and per-app detection. [Command mode](#command-mode) works only on Hyprland, because it must know which window to type into.
 - AT-SPI2 and `gsettings` for correction learning in GTK and Qt apps
@@ -654,12 +654,14 @@ In an app of the editor category, the daemon fits the final text to the open fil
 
 Text with more than one sentence keeps its periods. Only a plain capitalised first word becomes lowercase, so `I`, `API` and `HashMap` stay. A name you say first in the middle of a line, such as "Anna", becomes lowercase too.
 
-The daemon uses the first source that shows which file is open:
+The daemon uses these sources:
 
 1. The window title, read at the place where VS Code, VSCodium, Cursor, Zed, Sublime Text and Neovide put the file. The text before the cursor comes from accessibility (AT-SPI), if the editor shares it.
-2. A picture of the window, if the title does not show which file is open and `grim` and `tesseract` are installed. It is never taken for VS Code, VSCodium and Cursor. By default their title names the open file, and a name in the title does not count in the picture. This is best effort. It accepts a file name only if the name stands in two rows at the edge of the window, such as the tab and the path below it, and not in the window title. It reads the cursor position from the status bar and the line numbers.
+2. Pictures of the window, if `grim` and `tesseract` are installed. This is best effort.
+   - **Cursor:** in a code file whose editor does not share its text, such as Zed and Cursor by default, the daemon takes a picture every tenth of a second at most 12 times, until it sees the thin bar that blinks. It then reads the one line up to that bar, from the line number in the same pane. If no line number stands there, or the text is not clear, the cursor position stays unknown.
+   - **File:** if the title does not show which file is open, it reads the file name. It accepts a name only if it stands in two rows at the edge of the window, such as the tab and the path below it, and not in the window title. It does not do this for VS Code, VSCodium and Cursor. By default their title names the open file, and a name in the title does not count in the picture.
 
-It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, the text stays as it is.
+It reads when recording starts, so a cursor you move while speaking is not noticed. If a source is still not ready half a second after you stop, only what is known by then counts. After a very short dictation that can be the file without the cursor position.
 
 ```toml
 [app_styles]
@@ -671,7 +673,8 @@ This works on Hyprland only, because the title and position of the window come f
 
 Limits:
 
-- Zed and Cursor gave no text over AT-SPI while accessibility was off on the desktop. The cursor position is then not known, so text in the middle of a line in a code file loses its final period but keeps its capital. No picture is taken to find the position when the title already names the file.
+- The cursor is found in a picture only if it is a thin upright bar that blinks and the editor shows line numbers. With a block cursor, with blinking switched off, without line numbers, or on the second row of a wrapped line, the position stays unknown, so the capital stays.
+- A word at the end of the text before the cursor can be misread, for example a lost final period. The first word can then start in lowercase where it should not.
 - VS Code, VSCodium and Cursor count a file only if one of the folders they have opened stands after it in the title, because a folder and a profile look like a file and its folder there. The daemon reads those folder names from the editor's own `storage.json`. A file opened without a folder, a portable install, a sandboxed install such as Flatpak, `--user-data-dir` and a temporary profile therefore count as no known file.
 - A name in the picture that also stands in the window title does not count, because it can be the project. For an app you set to `editor` in `overrides`, a file named in its title is therefore not found.
 - If the window title does not show the project, and the project is named like a code file, such as `next.js`, the picture can still take the project for the open file. The same can happen with a file or folder that stands in two rows at the edge of the window.

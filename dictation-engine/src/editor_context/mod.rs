@@ -1,22 +1,28 @@
+mod caret;
 mod file_kind;
 mod picture;
 mod placement;
 mod vscode_folders;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::task::JoinHandle;
+use anyhow::Result;
+use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::time::MissedTickBehavior;
 use tracing::debug;
 
 use crate::context::{ContextTarget, FocusedField};
-use crate::platform;
+use crate::platform::{self, PictureText};
 use crate::window_detect::AppCategory;
+use caret::{CaretSearch, Screen};
 use file_kind::{FileKind, TitleFile};
 use picture::WindowPicture;
 use placement::Placement;
 
 const CURSOR_TIMEOUT: Duration = Duration::from_millis(300);
+const CARET_PICTURES: usize = 12;
+const CARET_PICTURE_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,14 +35,6 @@ impl EditorContext {
     pub fn format(self, text: &str) -> String {
         placement::format(text, self.file, self.placement)
     }
-
-    fn or_from_picture(self, tsv: &str, title: &str) -> Self {
-        let picture = WindowPicture::from_tesseract_tsv(tsv);
-        Self {
-            file: self.file.or_else(|| picture.file(title)),
-            placement: self.placement.or_else(|| picture.placement()),
-        }
-    }
 }
 
 pub struct EditorReader {
@@ -45,7 +43,12 @@ pub struct EditorReader {
     field: Arc<FocusedField>,
 }
 
-pub struct EditorReading(JoinHandle<EditorContext>);
+type Known = Arc<Mutex<EditorContext>>;
+
+pub struct EditorReading {
+    known: Known,
+    task: JoinHandle<()>,
+}
 
 impl EditorReader {
     pub fn new(enabled: bool, picture: bool) -> Self {
@@ -64,11 +67,16 @@ impl EditorReader {
         let target = target?;
         let field = Arc::clone(&self.field);
         let picture = self.picture;
-        Some(EditorReading(tokio::spawn(async move { read(&field, &target, picture).await })))
+        let known = Known::default();
+        let task = tokio::spawn({
+            let known = Arc::clone(&known);
+            async move { read(&field, &target, picture, &known).await }
+        });
+        Some(EditorReading { known, task })
     }
 }
 
-async fn read(field: &FocusedField, target: &ContextTarget, picture: bool) -> EditorContext {
+async fn read(field: &FocusedField, target: &ContextTarget, picture: bool, known: &Known) {
     let before_cursor = tokio::time::timeout(CURSOR_TIMEOUT, field.before_caret(target.pid));
     let folders = async {
         if file_kind::needs_vscode_folders(&target.class) {
@@ -79,40 +87,79 @@ async fn read(field: &FocusedField, target: &ContextTarget, picture: bool) -> Ed
     };
     let (before_cursor, folders) = tokio::join!(before_cursor, folders);
     let title = file_kind::from_title(&target.class, &target.title, &folders);
-    let known = EditorContext {
+    let mut context = EditorContext {
         file: match title {
             TitleFile::Open(kind) => kind,
             TitleFile::NotShown => None,
         },
         placement: before_cursor.ok().flatten().as_deref().map(Placement::after),
     };
-    if title != TitleFile::NotShown || !picture {
-        return known;
+    store(known, context);
+    if !picture {
+        return;
     }
-    match platform::read_window_picture(target.area.as_deref()).await {
-        Ok(tsv) => known.or_from_picture(&tsv, &target.title),
-        Err(e) => {
-            debug!("Editor context: no window picture: {:#}", e);
-            known
+    if title == TitleFile::NotShown {
+        context.file = or_none(file_from_picture(target).await);
+        store(known, context);
+    }
+    if context.file == Some(FileKind::Code) && context.placement.is_none() {
+        context.placement = or_none(placement_from_picture(target).await);
+        store(known, context);
+    }
+}
+
+fn store(known: &Known, context: EditorContext) {
+    *known.lock().unwrap_or_else(|e| e.into_inner()) = context;
+}
+
+fn or_none<T>(read: Result<Option<T>>) -> Option<T> {
+    read.unwrap_or_else(|e| {
+        debug!("Editor context: no window picture: {:#}", e);
+        None
+    })
+}
+
+async fn file_from_picture(target: &ContextTarget) -> Result<Option<FileKind>> {
+    let picture = platform::take_window_picture(target.area.as_deref()).await?;
+    let words = platform::read_picture(&picture, PictureText::WordPositions).await?;
+    Ok(WindowPicture::from_tesseract_tsv(&words).file(&target.title))
+}
+
+async fn placement_from_picture(target: &ContextTarget) -> Result<Option<Placement>> {
+    let mut search = CaretSearch::default();
+    let mut interval = tokio::time::interval(CARET_PICTURE_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    for _ in 0..CARET_PICTURES {
+        interval.tick().await;
+        let picture = platform::take_window_picture(target.area.as_deref()).await?;
+        let (searched, line) = spawn_blocking(move || {
+            let line =
+                Screen::from_ppm(&picture).and_then(|screen| search.line_before_caret(&screen));
+            (search, line)
+        })
+        .await?;
+        search = searched;
+        if let Some(line) = line {
+            let text = platform::read_picture(&line.image, PictureText::OneLine).await?;
+            let before_cursor = line.text_after_line_number(&text);
+            return Ok(before_cursor.as_deref().and_then(Placement::after_picture_text));
         }
     }
+    Ok(None)
 }
 
 impl EditorReading {
     pub async fn settle(mut self) -> EditorContext {
-        match tokio::time::timeout(SETTLE_TIMEOUT, &mut self.0).await {
-            Ok(read) => read.unwrap_or_default(),
-            Err(_) => {
-                debug!("Editor context: still reading at stop, the text stays as it is");
-                EditorContext::default()
-            }
+        if tokio::time::timeout(SETTLE_TIMEOUT, &mut self.task).await.is_err() {
+            debug!("Editor context: still reading at stop, only what is known so far counts");
         }
+        *self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Drop for EditorReading {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -159,24 +206,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_reading_does_not_hold_the_text_back() {
-        let reading = EditorReading(tokio::spawn(std::future::pending()));
+    async fn a_slow_reading_keeps_what_is_known_and_does_not_hold_the_text_back() {
+        let file = EditorContext { file: Some(FileKind::Code), placement: None };
+        let reading = EditorReading {
+            known: Arc::new(Mutex::new(file)),
+            task: tokio::spawn(std::future::pending()),
+        };
         let started = std::time::Instant::now();
-        assert_eq!(reading.settle().await, EditorContext::default());
+        assert_eq!(reading.settle().await.format(SPOKEN), "Rename the parser function");
         assert!(started.elapsed() < SETTLE_TIMEOUT + Duration::from_secs(1));
-    }
-
-    #[test]
-    fn the_picture_fills_only_what_is_missing() {
-        let tsv = "1\t1\t0\t0\t0\t0\t0\t0\t1600\t1000\t-1\t\n\
-                   5\t1\t1\t1\t1\t1\t10\t20\t40\t15\t90\tmain.rs\n\
-                   5\t1\t1\t1\t2\t1\t10\t50\t40\t15\t90\tmain.rs\n";
-        let unnamed = EditorContext { file: None, placement: Some(Placement::MidSentence) };
-        assert_eq!(
-            unnamed.or_from_picture(tsv, "scratch").format(SPOKEN),
-            "rename the parser function"
-        );
-        let named = EditorContext { file: Some(FileKind::Prose), placement: None };
-        assert_eq!(named.or_from_picture(tsv, "scratch").format(SPOKEN), SPOKEN);
     }
 }
